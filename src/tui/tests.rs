@@ -8244,6 +8244,18 @@ fn turn_filter_is_independent_and_consumes_shortcuts_while_editing() {
     assert_eq!(app.selected_task_turn_count(), 1);
     assert!(app.selected_turn_record().unwrap().is_fast());
     assert_eq!(app.task_search, "task");
+
+    app.snapshot.turns[3].service_tier = Some("ultrafast".to_string());
+    handle_key_event(&mut app, key_event(KeyCode::Delete));
+    handle_key_event(&mut app, key_event(KeyCode::Char('/')));
+    for character in "ULTRA".chars() {
+        handle_key_event(&mut app, key_event(KeyCode::Char(character)));
+    }
+    handle_key_event(&mut app, key_event(KeyCode::Enter));
+    assert_eq!(app.focus, Focus::Turns);
+    assert_eq!(app.selected_task_turn_count(), 1);
+    assert_eq!(app.selected_turn_record().unwrap().turn_id, "turn-0-3");
+    assert_eq!(app.task_search, "task");
 }
 
 #[test]
@@ -8842,6 +8854,56 @@ fn fast_turns_are_badged_without_changing_ordinary_turns() {
     assert!(
         compact_row.contains("… FAST"),
         "compact long-model row was {compact_row:?}"
+    );
+}
+
+#[test]
+fn ultrafast_turns_keep_the_badge_in_wide_and_compact_rows() {
+    let mut app = interaction_test_app(1, 2);
+    let turn = &mut app.snapshot.turns[1];
+    turn.service_tier = Some(" UlTrAfAsT ".to_string());
+    turn.model = Some("gpt-6.2-astra".to_string());
+    app.focus_turns();
+
+    let mut terminal = Terminal::new(TestBackend::new(180, 40)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let hitbox = app.turn_table_hitbox.unwrap();
+    let row_text = |buffer: &ratatui::buffer::Buffer, hitbox: TableHitbox, index: usize| {
+        let y = hitbox.rows.y + u16::try_from(index - hitbox.offset).unwrap();
+        (hitbox.rows.x..hitbox.rows.right())
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+    };
+    let buffer = terminal.backend().buffer();
+    let ordinary_row = row_text(buffer, hitbox, 0);
+    assert!(ordinary_row.contains("model-0"), "{ordinary_row:?}");
+    assert!(!ordinary_row.contains("ULTRA"), "{ordinary_row:?}");
+    let ultrafast_row = row_text(buffer, hitbox, 1);
+    assert!(
+        ultrafast_row.contains("g…stra ULTRAFAST"),
+        "{ultrafast_row:?}"
+    );
+    let (before_badge, _) = ultrafast_row.split_once("ULTRAFAST").unwrap();
+    let badge_x = hitbox.rows.x + u16::try_from(UnicodeWidthStr::width(before_badge)).unwrap();
+    let y = hitbox.rows.y + u16::try_from(1 - hitbox.offset).unwrap();
+    let badge = &buffer[(badge_x, y)];
+    assert_eq!(badge.fg, app.theme.palette().warning);
+    assert!(badge.modifier.contains(Modifier::BOLD));
+
+    assert!(app.select_turn(1, true));
+    app.turn_reveal_pending = true;
+    let mut compact_terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    compact_terminal
+        .draw(|frame| render(frame, &mut app))
+        .unwrap();
+    let compact_row = row_text(
+        compact_terminal.backend().buffer(),
+        app.turn_table_hitbox.unwrap(),
+        1,
+    );
+    assert!(
+        compact_row.contains("high/gpt-6… ULTRA "),
+        "{compact_row:?}"
     );
 }
 

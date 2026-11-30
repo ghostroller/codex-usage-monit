@@ -113,6 +113,7 @@ use crate::history_query::{
     HistorySourceUnavailableReason, UnifiedHistoryBackend,
 };
 use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+use crate::model_catalog::PricingTier;
 use crate::open_config::{OpenConfig, OpenConfigStore};
 use crate::perf::{HistoryMetrics, PerfLog};
 use crate::project_mapping::{
@@ -4398,7 +4399,8 @@ impl App {
                 .as_deref()
                 .is_some_and(|message| message.to_lowercase().contains(query))
             || turn.status.label().to_lowercase().contains(query)
-            || (turn.is_fast() && "fast".contains(query))
+            || turn_speed_label(turn, false)
+                .is_some_and(|label| label.to_ascii_lowercase().contains(query))
     }
 
     fn filtered_turn_indices(&self) -> Vec<usize> {
@@ -8512,13 +8514,35 @@ fn tab_label_hitbox(
     }
 }
 
-fn fast_model_line(value: &str, column_width: usize, theme: Theme) -> Line<'static> {
-    const SUFFIX: &str = " FAST";
-    let value_width = column_width.saturating_sub(UnicodeWidthStr::width(SUFFIX));
+fn turn_speed_label(turn: &TurnRecord, compact: bool) -> Option<&'static str> {
+    match PricingTier::from_recorded(turn.service_tier.as_deref())? {
+        PricingTier::Standard => None,
+        PricingTier::Fast => Some("FAST"),
+        PricingTier::Ultrafast if compact => Some("ULTRA"),
+        PricingTier::Ultrafast => Some("ULTRAFAST"),
+    }
+}
+
+fn turn_model_line(
+    value: String,
+    speed_label: Option<&str>,
+    column_width: usize,
+    theme: Theme,
+) -> Line<'static> {
+    let Some(speed_label) = speed_label else {
+        return Line::from(value);
+    };
+    let suffix = format!(" {speed_label}");
+    let value_width = column_width.saturating_sub(UnicodeWidthStr::width(suffix.as_str()));
+    let value = if speed_label == "ULTRAFAST" {
+        truncate_middle_display_text(&value, value_width)
+    } else {
+        truncate_display_text(&value, value_width)
+    };
     Line::from(vec![
-        Span::raw(truncate_display_text(value, value_width)),
+        Span::raw(value),
         Span::styled(
-            SUFFIX,
+            suffix,
             Style::default()
                 .fg(theme.palette().warning)
                 .add_modifier(Modifier::BOLD),
@@ -21109,34 +21133,21 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
                 format!("{} {message}", status_marker(tone))
             };
             let mut cells = Vec::new();
-            let model = if turn.is_fast() {
-                fast_model_line(&model, model_column_width, theme)
+            let model = if show_effort_column {
+                model
             } else {
-                Line::from(model)
+                format!("{effort}/{model}")
             };
+            cells.push(Cell::from(turn_model_line(
+                model,
+                turn_speed_label(turn, !show_effort_column),
+                model_column_width,
+                theme,
+            )));
             if show_effort_column {
-                cells.push(Cell::from(model));
                 cells.push(Cell::from(effort));
-                cells.push(Cell::from(message));
-            } else {
-                let compact_model = if turn.is_fast() {
-                    fast_model_line(
-                        &format!(
-                            "{effort}/{}",
-                            terminal_safe_text(turn.model.as_deref().unwrap_or("unknown"))
-                        ),
-                        model_column_width,
-                        theme,
-                    )
-                } else {
-                    Line::from(format!(
-                        "{effort}/{}",
-                        terminal_safe_text(turn.model.as_deref().unwrap_or("unknown"))
-                    ))
-                };
-                cells.push(Cell::from(compact_model));
-                cells.push(Cell::from(message));
             }
+            cells.push(Cell::from(message));
             if visible_columns.tokens {
                 cells.push(Cell::from(format!(
                     "{} {}",
@@ -21331,9 +21342,9 @@ fn render_turn_detail(
         format!(" {model} · {effort}"),
         Style::default().fg(theme.palette().muted),
     )];
-    if turn.is_fast() {
+    if let Some(speed_label) = turn_speed_label(turn, false) {
         bottom_title.push(Span::styled(
-            " · FAST",
+            format!(" · {speed_label}"),
             Style::default()
                 .fg(theme.palette().warning)
                 .add_modifier(Modifier::BOLD),

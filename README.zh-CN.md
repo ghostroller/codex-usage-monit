@@ -403,6 +403,7 @@ TUI 中的重置和 turn 时间使用本地时间；Collection/Snapshot 的 `asO
 | Summary 中的 `~EST CR.` | 所选任意时间区间内可累加的 Codex credit 费率等价值；从估算权重归一化后以 credits 显示，适合比较相对消耗，但不是账户额度百分比或订阅账单。 |
 | `EFFORT` | Codex 记录的 reasoning-effort 值。 |
 | `FAST` | rollout 使用了可识别的 Fast 服务层（`serviceTier=fast` 或兼容的 `priority`）；归因会应用官方 Fast credit 倍率。 |
+| `ULTRAFAST` / `ULTRA` | 该 turn 记录了 `serviceTier=ultrafast`。紧凑 Turns 表格显示 `ULTRA`，可用 `ultrafast` 或 `ultra` 筛选。 |
 | `MESSAGE` | turn 消息的本地短摘要，最多 72 个字符。对话详情折叠时仍保留一行预览；展开 Message preview 可查看匹配到的本地已保留用户正文。 |
 | `SOURCE` | 记录的任务来源。TUI 筛选器包括 All（不限制来源）、Desktop（包含 `vscode`）、Subagent 和 CLI。 |
 

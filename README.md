@@ -421,6 +421,7 @@ Reset and turn timestamps in the TUI are shown in local time; Collection/Snapsho
 | `~EST CR.` on Summary | Additive Codex credit-rate equivalent for the selected arbitrary time range, normalized from estimator weight units and shown in credits. It is useful for relative comparison, not an account quota percentage or subscription invoice. |
 | `EFFORT` | The reasoning-effort value recorded by Codex. |
 | `FAST` | The rollout used a recognized Fast tier (`serviceTier=fast` or the compatible `priority` value); attribution applies the published Fast credit multiplier. |
+| `ULTRAFAST` / `ULTRA` | The turn recorded `serviceTier=ultrafast`. The compact Turns table shows `ULTRA`. Filter by `ultrafast` or `ultra`. |
 | `MESSAGE` | A short local preview of the turn message, up to 72 characters. Turn details retain one preview line while collapsed; expand Message preview to read its matching retained local user text when available. |
 | `SOURCE` | The recorded task source. TUI filters include All (no source filter), Desktop (including `vscode`), Subagent, and CLI. |
 
