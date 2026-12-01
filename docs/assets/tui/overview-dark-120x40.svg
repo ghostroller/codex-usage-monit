@@ -105,8 +105,9 @@
 <rect x="21" y="174" width="540" height="18" fill="#363018"/>
 <rect x="561" y="174" width="9" height="18" fill="#121417"/>
 <rect x="570" y="174" width="9" height="18" fill="#121417"/>
-<rect x="579" y="174" width="117" height="18" fill="#182a2f"/>
-<rect x="696" y="174" width="45" height="18" fill="#182a2f"/>
+<rect x="579" y="174" width="72" height="18" fill="#182a2f"/>
+<rect x="651" y="174" width="72" height="18" fill="#182a2f"/>
+<rect x="723" y="174" width="18" height="18" fill="#182a2f"/>
 <rect x="741" y="174" width="342" height="18" fill="#182a2f"/>
 <rect x="1083" y="174" width="9" height="18" fill="#121417"/>
 <rect x="12" y="192" width="9" height="18" fill="#121417"/>
@@ -1108,15 +1109,15 @@
 <text x="624" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">u</text>
 <text x="633" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">m</text>
 <text x="642" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">/</text>
-<text x="651" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">g</text>
-<text x="660" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">p</text>
-<text x="669" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">t</text>
-<text x="678" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">-</text>
-<text x="687" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">…</text>
-<text x="705" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">F</text>
-<text x="714" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">A</text>
-<text x="723" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">S</text>
-<text x="732" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">T</text>
+<text x="651" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">g</text>
+<text x="660" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">p</text>
+<text x="669" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">t</text>
+<text x="678" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">-</text>
+<text x="687" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">5</text>
+<text x="696" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">.</text>
+<text x="705" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">3</text>
+<text x="714" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">…</text>
+<text x="732" y="188" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">F</text>
 <text x="750" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">I</text>
 <text x="759" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">n</text>
 <text x="768" y="188" fill="#d2d6dc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400">s</text>
