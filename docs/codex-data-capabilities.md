@@ -154,7 +154,7 @@ Rollout JSONL 中可利用以下事件重建历史：
 - `task_complete`：完成时间和耗时；
 - `turn_aborted`：中断原因和时间。
 
-近期 rollout 的 `turn_context.effort` 通常可提供 `low/medium/high/xhigh/ultra`；部分旧版本没有该字段，只能显示 unknown。`thread_settings_applied.thread_settings.service_tier` 为 `fast` 或兼容的 `priority` 时，可以为下一次激活的 turn 提供 Fast 标识。TUI 把 `FAST` 放在模型名称后，普通 turn 不显示。Desktop 的 `session_meta.source` 当前仍可能是底层兼容值 `vscode`，具体客户端应优先读取 `originator=Codex Desktop`；子代理角色则优先由结构化 source/thread source 判断。
+近期 rollout 的 `turn_context.effort` 通常可提供 `low/medium/high/xhigh/ultra`，缺少该字段的旧版本显示 unknown。Turns 表格根据该轮记录的 `thread_settings_applied.thread_settings.service_tier` 显示速度标识。`fast` 或兼容的 `priority` 对应黄色模型名和 `F` 后缀，`ultrafast` 对应紫色模型名和 `U` 后缀。轮次详情底栏使用全称 `Fast` 和 `Ultrafast`。Desktop 的 `session_meta.source` 当前仍可能是底层兼容值 `vscode`，具体客户端应优先读取 `originator=Codex Desktop`，子代理角色则优先由结构化 source/thread source 判断。
 
 subagent 的 owning `session_meta` 通常提供直接父 thread：新版位于 `source.subagent.thread_spawn.parent_thread_id`，旧版可回退到顶层 `parent_thread_id` / `forked_from_id`。`forked_from_id` 也可能出现在普通 resume/fork，因此只有 metadata 已确认 subagent 身份时才能建立父子关系；`session_id` 表示根会话，不可代替直接父节点。旧日志缺少父标识、父 rollout 不在扫描范围或父任务被 TUI 过滤时，只能把该 subagent 作为当前视图的根节点。Tree 模式收起父节点时，父行会在渲染层汇总当前过滤树内隐藏后代的 token、所选 reset cycle `TOKEN%`、estimated quota 与 `API EQ.`；展开后恢复逐会话值。该显示层汇总不改变底层 task/turn 归属，也不会影响一次性输出。
 
@@ -162,15 +162,15 @@ Summary 的用户轮次归属采用更严格的事件外键：父 rollout 中 `s
 
 工具最多保留每个 turn 首条用户消息的 72 字符摘要。有显式 `turn_id` 时直接归属；没有时只归入当前 active turn，若当前没有 active turn，则不猜测归属。部分 subagent turn 没有明文 `user_message`，摘要显示 `-`，不会从注入上下文反推。
 
-优先使用 owner thread 一致且 breakdown 有效的 `token_usage_record`，按 thread + response id 去重，包括重复 rollout 文件；同一请求身份出现冲突时排除该请求并报告 partial。只有原生请求的 turn 累计值证明完整前缀覆盖，或明确匹配紧随其后的 last usage 时，才跳过对应的旧 `token_count` 镜像。未覆盖的旧格式仍使用累计计数的安全单调增量。子代理没有可信父计数基线时，只计入明确报告且有效的 last request，不把继承的未知累计差额归给子代理。
+优先使用 owner thread 一致且 breakdown 有效的 `token_usage_record`，按 thread + response id 去重，包括重复 rollout 文件；同一请求身份出现冲突时排除该请求并报告 partial。只有原生请求的 turn 累计值证明完整前缀覆盖，或明确匹配紧随其后的 last usage 时，才跳过对应的旧 `token_count` 镜像。未覆盖的旧格式仍使用累计计数的安全单调增量。解析 fork 日志时，显式 thread ID 优先于 turn 的 UUIDv7 时间，只有两者都无法判定归属时才回退到启动时间。复制来的父计数可作为累计基线。子代理没有可信父计数基线时，只计入明确报告且有效的 last request。
 
 对话详情中的 `Estimated output speed` 用可确认的单次请求用量和估算时间窗计算。起点来自该轮的请求上下文、用户输入或工具结果，终点优先用逐请求用量记录。旧版 `token_count` 如果紧随工具结果在 100 毫秒内写入，使用工具结果之前记录的最后一个模型输出时间。只纳入输出至少 200 token、耗时至少 1 秒且速率不超过 10,000 tok/s 的样本。输出 token 用量可能包含推理 token。
 
-对话和本机会话各自按 `Σ 样本输出 token ÷ Σ 样本耗时` 展示带 `≈` 的速率和样本请求数。请求耗时包含首 token 等待，无法从普通日志中分辨的重连时间也可能留在估算区间内。子代理消息如果打断了仍在估算的请求，后续需要新的请求上下文、用户输入或工具结果才能建起计时窗口。缺少可用样本时显示不可用。 [CC Switch 的历史请求计时](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/services/session_usage_codex.rs#L303-L325)
+对话和本机会话各自按 `Σ 样本输出 token ÷ Σ 样本耗时` 展示带 `≈` 的速率和样本请求数。请求耗时包含首 token 等待，无法从普通日志中分辨的重连时间也可能留在估算区间内。上下文压缩或子代理消息打断请求后，需要新的请求上下文、用户输入或工具结果才能继续计时。内层轮次结束或中止后，恢复外层轮次也需要新的计时起点。缺少可用样本时显示不可用。 [CC Switch 的历史请求计时](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/services/session_usage_codex.rs#L303-L325)
 
 会话详情还会在有子代理样本时显示 `Combined output speed (incl. subagents)`。它使用已关联的本机子代理及其后代的独立请求样本，分子汇总本会话和子代理的样本输出，分母使用这些请求时间窗的并集。并行重叠区间只计算一次，日志中可以分辨的请求间空档不会进入分母。合计速率衡量整个协作的吞吐量，并行时可以高于单个代理的速率。
 
-对话详情的合计速率使用子代理 `task_started.turn_attribution.parent_turn_id` 在本机父子会话关系中建立回合关联。缺少明确关联或关联冲突时，该子回合只保留自身速率。后续指派可以把同一子代理的新回合归到另一条父回合。已归属的子回合继续执行到父回合结束之后时，仍按完整请求时间窗汇总对应 token。 [Codex 回合事件](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/protocol.rs#L2357-L2372)
+对话详情的合计速率使用子代理 `task_started.turn_attribution.parent_turn_id` 在本机父子会话关系中建立回合关联。缺少明确的回合关联或关联冲突时，这些样本仍可计入子回合自身和已确认的会话合计，但不会归入某一父回合。后续指派可以把同一子代理的新回合归到另一条父回合。已归属的子回合继续执行到父回合结束之后时，仍按完整请求时间窗汇总对应 token。合计速率只覆盖计时样本，因此详情可以显示合计速率，同时将缺少完整用量的 `Delegated token total` 标为不可用。 [Codex 回合事件](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/protocol.rs#L2357-L2372)
 
 只有 total 而没有 input/output 的用量保存为 `unclassifiedTokens`。它与已知 breakdown 混合后仍满足 input + output + unclassified = total，不再使整批会话摘要校验失败；单个会话/日期的坏摘要也不会丢弃其他有效摘要。此类扫描保持 incomplete，不能据此删除暂未生成的历史证据。EST 对 unknown 部分保留既有 uncached-input 降级与 partial 标记，API 等价费用不猜测 unknown 的价格。
 

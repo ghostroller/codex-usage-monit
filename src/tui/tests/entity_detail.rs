@@ -3243,10 +3243,7 @@ fn entity_detail_turn_shows_exact_token_components_and_api_pricing_coverage() {
                 "a turn has only its Own column"
             );
         }
-        assert!(
-            content
-                .contains("Delegated turn usage: unavailable (no exact turn linkage in snapshot)")
-        );
+        assert!(content.contains("Delegated token total: unavailable in this snapshot"));
         assert!(content.contains("% of Own"));
         assert!(!content.contains("% of Total"));
         assert!(content.contains("Lifetime usage (same as current cycle)"));
@@ -3350,6 +3347,7 @@ fn entity_detail_uses_exact_local_turn_for_combined_output_speed() {
     let content = popup_text(&harness.app);
     assert!(content.contains("Estimated output speed: ≈ 100.0 tok/s (2 requests)"));
     assert!(content.contains(&format!("{COMBINED_LABEL}: ≈ 187.5 tok/s (4 requests)")));
+    assert!(content.contains("Delegated token total: unavailable in this snapshot"));
     scroll_to_body_marker(&mut harness, "187.5 tok/s");
 
     harness.key(KeyCode::Esc);

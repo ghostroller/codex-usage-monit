@@ -1695,10 +1695,7 @@ fn turn_detail(app: &App, turn: &TurnRecord) -> EntityDetailPopup {
         vec![("Own".into(), turn.token_usage)],
         vec![("Own".into(), detail_turn_window_usage(app, turn))],
     );
-    lines.field(
-        "Delegated turn usage",
-        "unavailable (no exact turn linkage in snapshot)",
-    );
+    lines.field("Delegated token total", "unavailable in this snapshot");
     lines.section("Related");
     if let Some(task) = task {
         lines.field("Session title", &task.title);
