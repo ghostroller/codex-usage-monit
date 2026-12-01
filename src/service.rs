@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::atomic_file::replace_file;
-use crate::history::HistoryStore;
+use crate::history::ObservationBuffer;
 #[cfg(windows)]
 use crate::source_identity::validate_windows_private_file;
 use crate::time::UtcTimestamp;
@@ -1069,8 +1069,8 @@ fn recorder_matches_service_definition(
 }
 
 fn expected_history_namespace(options: &ServiceOptions) -> String {
-    HistoryStore::new_with_redaction(
-        options.history_dir.clone(),
+    ObservationBuffer::new(
+        Some(&options.history_dir),
         &options.codex_home,
         options.redact_content,
     )

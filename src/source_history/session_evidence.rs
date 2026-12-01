@@ -1282,17 +1282,15 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         records: &[SourceSessionDigestRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        self.sqlite_database()
-            .expect("source history is SQL-only")
-            .write(|_| {
-                self.load_source_metadata(source_id)?;
-                self.record_source_session_digest_changes_in_directory_unfenced(
-                    source_id,
-                    redaction_profile,
-                    &self.source_digests_directory(source_id, redaction_profile),
-                    records,
-                )
-            })
+        self.sqlite_database().write(|_| {
+            self.load_source_metadata(source_id)?;
+            self.record_source_session_digest_changes_in_directory_unfenced(
+                source_id,
+                redaction_profile,
+                &self.source_digests_directory(source_id, redaction_profile),
+                records,
+            )
+        })
     }
 
     pub(super) fn record_source_session_digest_changes_in_directory_unfenced(
@@ -2657,7 +2655,7 @@ mod tests {
         let staging = store
             .source_fact_staging_directory(&source_id(), RedactionProfile::Redacted)
             .join(batch_id.as_str());
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let descriptor_key = database
             .namespace(&staging.join(STAGED_BATCH_FILE))
             .unwrap();
@@ -3578,7 +3576,7 @@ mod tests {
         replica: &SessionReplicaKey,
         generation: &FactBatchId,
     ) -> Vec<UsageEventFactRecord> {
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let namespace = database
             .namespace(
                 &store
@@ -3599,7 +3597,7 @@ mod tests {
         store: &SourceHistoryStore,
         batch_id: &FactBatchId,
     ) -> Option<StagedFactBatch> {
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let key = database
             .namespace(
                 &store
@@ -3970,7 +3968,7 @@ mod tests {
             )
             .unwrap();
         let orphan_id = FactBatchId::generate().unwrap();
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let namespace = database
             .namespace(
                 &store
@@ -4196,7 +4194,7 @@ mod tests {
                 .records,
             vec![crossing]
         );
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         assert_eq!(
             database
                 .read(|connection| database::state::<u64>(
@@ -4326,7 +4324,7 @@ mod tests {
                         .all(|record| record.occurred_at() >= at(8, 1, 0))
                 );
             }
-            let database = sql.sqlite_database().unwrap();
+            let database = sql.sqlite_database();
             let progress = database
                 .read(|connection| database::state::<serde_json::Value>(connection, &progress_key))
                 .unwrap();
@@ -4408,7 +4406,7 @@ mod tests {
             .prepare_detached_ssh_source_for_purge(&source_id())
             .unwrap();
         writer.purge_detached_ssh_source(&source_id()).unwrap();
-        let database = sql.sqlite_database().unwrap();
+        let database = sql.sqlite_database();
         let error = database
             .write(|connection| prepared.publish(&sql, &database, connection))
             .err()
@@ -4442,7 +4440,7 @@ mod tests {
             .unwrap();
         sql.activate_staged_fact_batch(&source_id(), RedactionProfile::Redacted, &id)
             .unwrap();
-        let database = sql.sqlite_database().unwrap();
+        let database = sql.sqlite_database();
         let prefix = format!("sources/{}/redacted/", source_id().as_str());
         let cap: i64 = database.read(|connection| connection.query_row("SELECT (SELECT COALESCE(sum(length(payload)),0) FROM history_records WHERE substr(namespace,1,length(?1))=?1 AND substr(namespace,length(?1)+1,6)='facts/') + (SELECT COALESCE(sum(length(payload)),0) FROM history_state WHERE substr(state_key,1,length(?1))=?1 AND (substr(state_key,length(?1)+1,15)='fact-manifests/' OR substr(state_key,length(?1)+1,13)='fact-staging/'))", [&prefix], |row| row.get(0)).map_err(database::sql_error)).unwrap();
         database
@@ -4545,7 +4543,7 @@ mod tests {
     fn sqlite_gc_day_statistics_are_bounded_without_blocking_retention() {
         let root = tempdir().unwrap();
         let sql = store(root.path());
-        let database = sql.sqlite_database().unwrap();
+        let database = sql.sqlite_database();
         let namespace = database
             .namespace(&sql.source_digests_directory(&source_id(), RedactionProfile::Redacted))
             .unwrap();

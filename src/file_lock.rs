@@ -1,5 +1,85 @@
 use std::fs::File;
+use std::io;
 use std::ops::{Deref, DerefMut};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+impl LockMode {
+    pub(crate) fn try_lock(self, file: &File) -> Result<(), std::fs::TryLockError> {
+        match self {
+            Self::Shared => File::try_lock_shared(file),
+            Self::Exclusive => File::try_lock(file),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum LockWait {
+    #[default]
+    Block,
+    Try,
+    UntilCancelled(Arc<AtomicBool>),
+}
+
+impl LockWait {
+    /// Acquires the opened file before the store revalidates its path identity.
+    /// Cancellation after acquisition hands an unmodified file back to the OS.
+    pub(crate) fn acquire(&self, file: File, mode: LockMode) -> io::Result<FileLock> {
+        self.acquire_with_retry(file, mode, std::thread::sleep)
+    }
+
+    fn acquire_with_retry(
+        &self,
+        file: File,
+        mode: LockMode,
+        mut wait: impl FnMut(Duration),
+    ) -> io::Result<FileLock> {
+        if matches!(self, Self::Block) {
+            match mode {
+                LockMode::Shared => File::lock_shared(&file)?,
+                LockMode::Exclusive => File::lock(&file)?,
+            }
+            return Ok(FileLock::from_locked(file));
+        }
+        loop {
+            self.check_cancelled()?;
+            match mode.try_lock(&file) {
+                Ok(()) => {
+                    let guard = FileLock::from_locked(file);
+                    self.check_cancelled()?;
+                    return Ok(guard);
+                }
+                Err(std::fs::TryLockError::WouldBlock)
+                    if matches!(self, Self::UntilCancelled(_)) =>
+                {
+                    wait(Duration::from_millis(20));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub(crate) fn check_cancelled(&self) -> io::Result<()> {
+        if let Self::UntilCancelled(flag) = self
+            && flag.load(Ordering::Acquire)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "settings work cancelled",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Owns an already acquired OS file lock through every subsequent error path.
 /// Explicit unlock releases Unix flock even while a concurrent fork retains a
@@ -62,6 +142,25 @@ mod tests {
             .truncate(false)
             .open(path)
             .unwrap()
+    }
+
+    #[test]
+    fn settings_io_cancel_after_os_contention_does_not_enter_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.lock");
+        let file = open(&path);
+        File::lock(&file).unwrap();
+        let mut holder = Some(FileLock::from_locked(file));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let wait = LockWait::UntilCancelled(Arc::clone(&cancelled));
+        let result = wait.acquire_with_retry(open(&path), LockMode::Exclusive, |_| {
+            // This hook runs only after the kernel actually returned WouldBlock.
+            cancelled.store(true, Ordering::Release);
+            assert!(holder.take().is_some());
+        });
+        assert!(holder.is_none());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        open(&path).try_lock().unwrap();
     }
 
     #[test]

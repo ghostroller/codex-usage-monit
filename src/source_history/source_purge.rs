@@ -68,10 +68,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         source_id: &NodeId,
     ) -> io::Result<()> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
             database.write(|_| {
@@ -87,10 +84,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         source_id: &NodeId,
     ) -> io::Result<SourceHistoryPurgeReport> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
             database.write(|_| {
@@ -107,7 +101,7 @@ impl SourceHistoryStore {
     /// claimed before a crash. Callers that mutate the allowlist must hold the
     /// remotes config lock before entering this source lock.
     pub(crate) fn ensure_source_not_pending_purge(&self, source_id: &NodeId) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         if !database.exists()? {
             return Ok(());
@@ -124,7 +118,7 @@ impl SourceHistoryStore {
     }
 
     fn prepare_detached_ssh_source_for_purge_unfenced(&self, source_id: &NodeId) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|connection| {
             let marker = sqlite_purge_marker(self, &database, connection, source_id)?;
@@ -149,7 +143,7 @@ impl SourceHistoryStore {
         &self,
         source_id: &NodeId,
     ) -> io::Result<SourceHistoryPurgeReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|connection| {
             // A pre-existing claim is validated even though the source
@@ -241,7 +235,7 @@ pub(super) fn reject_source_metadata_update_during_purge(
     _directory: &Path,
     source_id: &NodeId,
 ) -> io::Result<()> {
-    let database = store.sqlite_database().expect("SQLite history backend");
+    let database = store.sqlite_database();
 
     if !database.exists()? {
         return Ok(());
@@ -328,14 +322,12 @@ mod tests {
     #[test]
     fn sqlite_purge_claim_survives_restart_and_removal_is_atomic_and_source_scoped() {
         let (_directory, legacy, remote) = fixture();
-        let store = SourceHistoryStore::new_sqlite(
-            legacy.state_root().to_owned(),
-            legacy.profile_id().clone(),
-        );
+        let store =
+            SourceHistoryStore::new(legacy.state_root().to_owned(), legacy.profile_id().clone());
         let other: NodeId = OTHER.parse().unwrap();
         save_source(&store, &remote, SourceKind::Ssh, true);
         save_source(&store, &other, SourceKind::Ssh, true);
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let removed = database
             .namespace(
                 &store
@@ -357,10 +349,8 @@ mod tests {
         store
             .prepare_detached_ssh_source_for_purge_unfenced(&remote)
             .unwrap();
-        let restarted = SourceHistoryStore::new_sqlite(
-            store.state_root().to_owned(),
-            store.profile_id().clone(),
-        );
+        let restarted =
+            SourceHistoryStore::new(store.state_root().to_owned(), store.profile_id().clone());
         assert_eq!(
             restarted
                 .ensure_source_not_pending_purge(&remote)

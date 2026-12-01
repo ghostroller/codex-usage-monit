@@ -25,7 +25,7 @@ use crate::domain::Provenance;
 use crate::event_log::{EventLog, LogLevel};
 use crate::health_report::HealthReport;
 #[cfg(test)]
-use crate::history::HistoryStore;
+use crate::history::ObservationBuffer;
 use crate::history::default_history_root;
 #[cfg(test)]
 use crate::history::{HistoryData, HistoryObservation};
@@ -2463,7 +2463,7 @@ fn ensure_remote_sync_runtime_v2(host_id: &str, runtime: &mut HistoryRuntime) ->
             "remote sync for {host_id:?} could not inspect local history ownership: {error}; no SSH connection was opened"
         )
     })? {
-        runtime.refresh_active_sqlite_backend().map_err(|error| {
+        runtime.validate_active_sqlite_receipt().map_err(|error| {
             anyhow::anyhow!("remote sync for {host_id:?} could not verify active history storage: {error}; no SSH connection was opened")
         })?;
         return Ok(());
@@ -9920,7 +9920,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         let revision_key = database
             .namespace(
                 &runtime
@@ -10068,7 +10068,7 @@ mod tests {
             ..CollectConfig::default()
         };
         let result = report_history_collection_result(Provenance::ServerSnapshot);
-        let namespace = HistoryStore::memory_only(&codex_home, false)
+        let namespace = ObservationBuffer::new(None, &codex_home, false)
             .namespace()
             .to_owned();
         let hidden_v1_shard = history_root
@@ -10184,7 +10184,7 @@ mod tests {
         };
         fs::create_dir_all(&config.codex_home).unwrap();
         let result = report_history_collection_result(Provenance::ServerSnapshot);
-        let probe = HistoryStore::memory_only(&config.codex_home, false);
+        let probe = ObservationBuffer::new(None, &config.codex_home, false);
         let namespace_dir = history_root.join(probe.namespace());
         std::fs::create_dir_all(&namespace_dir).unwrap();
         let shard_path = namespace_dir.join(format!("{}.json", result.snapshot.as_of.utc_date()));
@@ -10244,7 +10244,7 @@ mod tests {
             let mut runtime =
                 HistoryRuntime::new(history_root.clone(), &config.codex_home, false).unwrap();
             runtime.ensure_v2_active().unwrap();
-            let namespace = HistoryStore::memory_only(&config.codex_home, false)
+            let namespace = ObservationBuffer::new(None, &config.codex_home, false)
                 .namespace()
                 .to_owned();
             let shard = history_root.join(namespace).join(format!(
@@ -10300,7 +10300,7 @@ mod tests {
             ..CollectConfig::default()
         };
         let result = report_history_collection_result(Provenance::ServerSnapshot);
-        let namespace = HistoryStore::memory_only(&codex_home, false)
+        let namespace = ObservationBuffer::new(None, &codex_home, false)
             .namespace()
             .to_owned();
         let hidden_v1_shard = history_root

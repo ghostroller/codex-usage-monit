@@ -110,7 +110,7 @@ struct RemoteQuota {
 
 /// The caller holds both ownership leases and a single SQLite transaction.
 pub(crate) fn retain_required_state(store: &SourceHistoryStore) -> io::Result<()> {
-    let database = store.sqlite_database().expect("initialization uses SQLite");
+    let database = store.sqlite_database();
     let identity =
         SourceIdentityStore::at_path(store.state_root().join("source-identity.json")).load()?;
     let mut budget = InputBudget::default();

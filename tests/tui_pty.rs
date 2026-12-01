@@ -31,6 +31,10 @@ impl PtySession {
     }
 
     fn spawn_with_mock_ssh(mock_ssh: bool) -> Self {
+        Self::spawn_in(tempfile::tempdir().unwrap(), mock_ssh)
+    }
+
+    fn spawn_in(temp: tempfile::TempDir, mock_ssh: bool) -> Self {
         // NativePtySystem uses ConPTY on Windows, so the same interaction
         // contract is exercised by all three platform verification jobs.
         let system = NativePtySystem::default();
@@ -41,7 +45,6 @@ impl PtySession {
             .join("fixtures")
             .join("codex-home")
             .join("normal");
-        let temp = tempfile::tempdir().unwrap();
         command.args([
             "--codex-home",
             fixture_home.to_str().unwrap(),
@@ -388,6 +391,76 @@ fn line_contains(screen: &vt100::Screen, label: &str, value: &str) -> bool {
         .contents()
         .lines()
         .any(|line| line.contains(label) && line.contains(value))
+}
+
+#[test]
+fn restored_settings_handles_navigation_and_quit_while_store_is_locked() {
+    use codex_usage_monit::project_mapping::ProjectMappingStore;
+    use codex_usage_monit::remote_bandwidth_budget::RemoteBandwidthBudgetStore;
+    use codex_usage_monit::remote_sync_health::{RemoteSyncErrorCategory, RemoteSyncHealthStore};
+    use codex_usage_monit::remotes_config::RemotesConfigStore;
+    use codex_usage_monit::time::UtcTimestamp;
+    use codex_usage_monit::ui_state::{UiState, UiStateStore, UiView};
+
+    for relative in [
+        "state/remote-sync-health-v3/health.lock",
+        "state/remote-bandwidth-v1/ledger.lock",
+        "config/remotes.lock",
+        "config/project-mappings.lock",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let config = temp.path().join("config");
+        let now = UtcTimestamp::now();
+        RemoteSyncHealthStore::new(state.clone())
+            .record_failure(
+                "fixture",
+                None,
+                now,
+                RemoteSyncErrorCategory::Transport,
+                None,
+            )
+            .unwrap();
+        RemoteBandwidthBudgetStore::new(state.clone())
+            .usage("fixture", None, now)
+            .unwrap()
+            .unwrap();
+        RemotesConfigStore::new(config.join("remotes.json"))
+            .load_or_create()
+            .unwrap();
+        ProjectMappingStore::new(config.join("project-mappings.json"))
+            .load_or_create()
+            .unwrap();
+        assert!(
+            UiStateStore::new(state.join("tui-state.json"))
+                .save(&UiState {
+                    view: UiView::Settings,
+                    ..UiState::default()
+                })
+                .unwrap()
+        );
+
+        // This harness owns the real store lock before the separate TUI
+        // process starts, and releases it only after that process has exited.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path().join(relative))
+            .unwrap();
+        holder.lock().unwrap();
+        let mut session = PtySession::spawn_in(temp, false);
+        session.wait_for(
+            &format!("restored Settings while holding {relative}"),
+            |screen| label_is_bold(screen, "Settings"),
+        );
+        session.send(b"1");
+        session.wait_for(&format!("navigation while holding {relative}"), |screen| {
+            label_is_bold(screen, "Overview")
+        });
+        session.send(b"q");
+        session.wait_for_exit();
+        drop(holder);
+    }
 }
 
 #[test]

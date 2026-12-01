@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::atomic_file::replace_file;
-use crate::file_lock::FileLock;
+use crate::file_lock::{FileLock, LockMode, LockWait};
 use crate::remote_protocol::{
     GitRepositoryFingerprint, RemoteGitRepositoryEvidence, RemoteProjectDescriptor,
 };
@@ -819,6 +819,7 @@ impl LogicalMergeResult {
 
 #[derive(Clone, Debug)]
 pub struct ProjectMappingStore {
+    lock_wait: LockWait,
     path: Option<PathBuf>,
 }
 
@@ -900,14 +901,23 @@ impl Default for ProjectMappingStore {
 }
 
 impl ProjectMappingStore {
+    pub(crate) fn with_lock_wait(mut self, wait: LockWait) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
     pub fn discover() -> Self {
         Self {
+            lock_wait: LockWait::Block,
             path: default_project_mapping_path(),
         }
     }
 
     pub fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self {
+            path: Some(path),
+            lock_wait: LockWait::Block,
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -925,7 +935,7 @@ impl ProjectMappingStore {
         let path = self.required_path()?;
         let parent = mapping_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = open_lock_with_wait(parent, LockMode::Exclusive, &self.lock_wait)?;
         load_or_create_locked(path)
     }
 
@@ -1397,7 +1407,8 @@ impl ProjectMappingStore {
         let path = self.required_path()?;
         let parent = mapping_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = open_lock_with_wait(parent, LockMode::Exclusive, &self.lock_wait)?;
+        self.lock_wait.check_cancelled()?;
         let mut mappings = load_or_create_locked(path)?;
         ensure_expected_revision(expected_revision, mappings.revision)?;
         let (result, changed) = operation(&mut mappings)?;
@@ -1405,7 +1416,9 @@ impl ProjectMappingStore {
             mappings.advance_revision()?;
             canonicalize(&mut mappings);
             mappings.validate()?;
-            write_mappings_atomically(path, &serialize_mappings(&mappings)?)?;
+            let contents = serialize_mappings(&mappings)?;
+            self.lock_wait.check_cancelled()?;
+            write_mappings_atomically(path, &contents)?;
         }
         Ok((mappings, result))
     }
@@ -2092,12 +2105,6 @@ fn ensure_private_directory(
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LockMode {
-    Shared,
-    Exclusive,
-}
-
 fn open_lock_file(directory: &Path) -> io::Result<File> {
     validate_private_directory(directory)?;
     let path = directory.join(LOCK_FILE);
@@ -2138,12 +2145,15 @@ fn open_lock_file(directory: &Path) -> io::Result<File> {
 }
 
 fn open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<FileLock> {
-    let file = open_lock_file(directory)?;
-    match mode {
-        LockMode::Shared => std::fs::File::lock_shared(&file)?,
-        LockMode::Exclusive => std::fs::File::lock(&file)?,
-    }
-    let file = FileLock::from_locked(file);
+    open_lock_with_wait(directory, mode, &LockWait::Block)
+}
+
+fn open_lock_with_wait(directory: &Path, mode: LockMode, wait: &LockWait) -> io::Result<FileLock> {
+    let file = wait.acquire(open_lock_file(directory)?, mode)?;
+    validate_locked_lock_file(directory, file)
+}
+
+fn validate_locked_lock_file(directory: &Path, file: FileLock) -> io::Result<FileLock> {
     validate_private_directory(directory)?;
     let path = directory.join(LOCK_FILE);
     let path_metadata = fs::symlink_metadata(&path)?;
@@ -2163,29 +2173,8 @@ fn open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<FileLoc
 
 fn try_open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<Option<FileLock>> {
     let file = open_lock_file(directory)?;
-    let result = match mode {
-        LockMode::Shared => std::fs::File::try_lock_shared(&file),
-        LockMode::Exclusive => std::fs::File::try_lock(&file),
-    };
-    match result {
-        Ok(()) => {
-            let file = FileLock::from_locked(file);
-            validate_private_directory(directory)?;
-            let path = directory.join(LOCK_FILE);
-            let path_metadata = fs::symlink_metadata(&path)?;
-            validate_lock_metadata(&path_metadata)?;
-            let opened_metadata = file.metadata()?;
-            validate_lock_metadata(&opened_metadata)?;
-            ensure_private_file(&path, &file, &opened_metadata, "project mapping lock")?;
-            ensure_opened_file_matches_path(
-                &path,
-                &file,
-                &path_metadata,
-                &opened_metadata,
-                "project mapping lock",
-            )?;
-            Ok(Some(file))
-        }
+    match mode.try_lock(&file) {
+        Ok(()) => validate_locked_lock_file(directory, FileLock::from_locked(file)).map(Some),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
     }

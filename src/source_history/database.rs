@@ -1335,8 +1335,7 @@ mod tests {
     fn read_if_exists_facade_does_not_create_a_missing_database() {
         let directory = tempfile::tempdir().unwrap();
         let database = database(directory.path());
-        let store =
-            SourceHistoryStore::new_sqlite(database.state_root.clone(), database.profile.clone());
+        let store = SourceHistoryStore::new(database.state_root.clone(), database.profile.clone());
         let (revision, stats) = database.measure_io(|| store.load_facts_projection_revision());
         assert_eq!(revision.unwrap(), 0);
         assert_eq!(stats.existence_checks, 1);
@@ -1353,7 +1352,7 @@ mod tests {
         initial.write(|_| Ok(())).unwrap();
         let canonical_root = fs::canonicalize(&initial.state_root).unwrap();
         let canonical_store =
-            SourceHistoryStore::new_sqlite(canonical_root.clone(), initial.profile.clone());
+            SourceHistoryStore::new(canonical_root.clone(), initial.profile.clone());
         initial
             .write(|connection| canonical_store.advance_facts_projection_revision(connection))
             .unwrap();
@@ -1363,7 +1362,7 @@ mod tests {
             (initial.state_root.join("..").join("state"), 1),
         ] {
             let database = HistoryDatabase::new(&root, &initial.profile);
-            let store = SourceHistoryStore::new_sqlite(root, initial.profile.clone());
+            let store = SourceHistoryStore::new(root, initial.profile.clone());
             let (revision, stats) =
                 database.measure_io(|| database.read(|_| store.load_facts_projection_revision()));
             assert_eq!(revision.unwrap(), 1);
@@ -1756,10 +1755,8 @@ mod tests {
                 &fs::canonicalize(&database.state_root).unwrap(),
                 &database.profile,
             );
-            let store = SourceHistoryStore::new_sqlite(
-                database.state_root.clone(),
-                database.profile.clone(),
-            );
+            let store =
+                SourceHistoryStore::new(database.state_root.clone(), database.profile.clone());
             let alias = database.profile_root.join("untrusted-alias");
             let result = database.write(|connection| {
                 set_state(connection, "uncommitted", &true)?;
@@ -1846,10 +1843,8 @@ mod tests {
                 &fs::canonicalize(&initial.state_root).unwrap(),
                 &initial.profile,
             );
-            let store = SourceHistoryStore::new_sqlite(
-                database.state_root.clone(),
-                database.profile.clone(),
-            );
+            let store =
+                SourceHistoryStore::new(database.state_root.clone(), database.profile.clone());
             let displaced = database.profile_root.join("displaced.sqlite3");
             let result = database.write(|connection| {
                 set_state(connection, "uncommitted", &true)?;

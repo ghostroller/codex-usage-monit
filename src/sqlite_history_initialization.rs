@@ -31,7 +31,7 @@ pub(crate) fn activate_sqlite_history(
     lease: &HistoryWriterLease,
     expected: &HistoryOwnershipManifest,
     store: &SourceHistoryStore,
-) -> io::Result<(HistoryOwnershipManifest, SourceHistoryStore)> {
+) -> io::Result<HistoryOwnershipManifest> {
     activate_sqlite_history_with_hook(ownership, lease, expected, store, || Ok(()))
 }
 
@@ -41,16 +41,12 @@ fn activate_sqlite_history_with_hook(
     expected: &HistoryOwnershipManifest,
     store: &SourceHistoryStore,
     before_activation: impl FnOnce() -> io::Result<()>,
-) -> io::Result<(HistoryOwnershipManifest, SourceHistoryStore)> {
+) -> io::Result<HistoryOwnershipManifest> {
     ownership.validate_writer_lease(lease)?;
-    let target =
-        SourceHistoryStore::new_sqlite(store.state_root().to_owned(), store.profile_id().clone());
-    let db = target
-        .sqlite_database()
-        .ok_or_else(|| io::Error::other("SQLite target has no database"))?;
+    let db = store.sqlite_database();
     if expected.is_sqlite_backend() && expected.state() == HistoryOwnershipState::V2Active {
         validate_receipt(&db, expected)?;
-        return Ok((expected.clone(), target));
+        return Ok(expected.clone());
     }
     // The profile database contains both privacy namespaces. Fence every
     // privacy namespace before its contents become authoritative in SQL.
@@ -133,7 +129,7 @@ fn activate_sqlite_history_with_hook(
         let retained_key = "database/retained-state-completed";
         match database::state::<bool>(connection, retained_key)? {
             None => {
-                crate::sqlite_retained_state::retain_required_state(&target)?;
+                crate::sqlite_retained_state::retain_required_state(store)?;
                 database::set_state(connection, retained_key, &true)?;
             }
             Some(true) => {}
@@ -200,7 +196,7 @@ fn activate_sqlite_history_with_hook(
     }
     let active = complete_if_needed(ownership, lease, &current)?;
     validate_receipt(&db, &active)?;
-    Ok((active, target))
+    Ok(active)
 }
 
 fn begin_if_needed(
@@ -320,11 +316,12 @@ pub(crate) fn initialize_for_test(
             | crate::history_ownership::InitializeV1Outcome::Existing(manifest) => manifest,
         },
     };
-    let store = SourceHistoryStore::new_sqlite(
+    let store = SourceHistoryStore::new(
         ownership.state_root().to_owned(),
         ownership.profile_id().clone(),
     );
-    activate_sqlite_history(ownership, &lease, &manifest, &store)
+    let active = activate_sqlite_history(ownership, &lease, &manifest, &store)?;
+    Ok((active, store))
 }
 
 #[cfg(test)]
@@ -363,7 +360,7 @@ mod tests {
             profile.clone(),
             RedactionProfile::PreviewEnabled,
         );
-        let store = SourceHistoryStore::new_sqlite(root, profile);
+        let store = SourceHistoryStore::new(root, profile);
         (temp, ownership, store, identity)
     }
 
@@ -444,11 +441,11 @@ mod tests {
         old_v1_quota(&store);
         let lease = ownership.acquire_writer_lease().unwrap();
         let expected = begin(&ownership, &lease);
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
 
         let (result, io) =
             database.measure_io(|| activate_sqlite_history(&ownership, &lease, &expected, &store));
-        let (active, initialized) = result.unwrap();
+        let active = result.unwrap();
         assert_eq!(active.state(), HistoryOwnershipState::V2Active);
         validate_receipt(&database, &active).unwrap();
         let other = HistoryOwnershipStore::new(
@@ -463,7 +460,7 @@ mod tests {
         assert_eq!(other_active.state(), HistoryOwnershipState::V2Active);
         validate_receipt(&database, &other_active).unwrap();
         assert_eq!(
-            initialized.load_account_since(at()).unwrap().quota_points,
+            store.load_account_since(at()).unwrap().quota_points,
             vec![point()],
         );
         assert_eq!(
@@ -614,10 +611,11 @@ mod tests {
         assert_eq!(pending.state(), HistoryOwnershipState::Migrating);
         assert!(pending.is_sqlite_backend());
         fs::remove_file(&old_quota).unwrap();
-        let (active, sql) = activate_sqlite_history(&ownership, &lease, &pending, &store).unwrap();
-        validate_receipt(&sql.sqlite_database().unwrap(), &active).unwrap();
+        let active = activate_sqlite_history(&ownership, &lease, &pending, &store).unwrap();
+        validate_receipt(&store.sqlite_database(), &active).unwrap();
         assert_eq!(
-            sql.load_account_since(at() - Duration::days(1))
+            store
+                .load_account_since(at() - Duration::days(1))
                 .unwrap()
                 .quota_points,
             vec![point()]
@@ -627,7 +625,7 @@ mod tests {
             &old_quota,
             b"invalid old copy must never be reopened",
         );
-        activate_sqlite_history(&ownership, &lease, &active, &sql).unwrap();
+        activate_sqlite_history(&ownership, &lease, &active, &store).unwrap();
         drop(lease);
         let other = HistoryOwnershipStore::new(
             store.state_root().to_owned(),
@@ -667,7 +665,7 @@ mod tests {
             else {
                 panic!("other privacy namespace must have been fenced");
             };
-            let database = store.sqlite_database().unwrap();
+            let database = store.sqlite_database();
             validate_receipt(&database, &pending).unwrap();
             validate_receipt(&database, &other_pending).unwrap();
             let receipts = database
@@ -950,7 +948,7 @@ mod tests {
         let _busy = other.acquire_writer_lease().unwrap();
         let error = initialize_for_test(&ownership).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(!store.sqlite_database().unwrap().exists().unwrap());
+        assert!(!store.sqlite_database().exists().unwrap());
     }
 
     #[test]
@@ -958,7 +956,7 @@ mod tests {
         let (_temp, ownership, store, _identity) = fixture();
         old_v1_quota(&store);
         initialize_for_test(&ownership).unwrap();
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         fs::remove_file(db.path()).unwrap();
         let error = initialize_for_test(&ownership).unwrap_err();
         assert!(matches!(

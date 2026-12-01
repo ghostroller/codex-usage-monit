@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::atomic_file::replace_file;
-use crate::file_lock::FileLock;
+use crate::file_lock::{FileLock, LockWait};
 #[cfg(windows)]
 use crate::source_identity::{validate_windows_private_directory, validate_windows_private_file};
 
@@ -26,11 +26,7 @@ const TEMP_FILE_ATTEMPTS: usize = 128;
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum LockMode {
-    Shared,
-    Exclusive,
-}
+pub(crate) use crate::file_lock::LockMode;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LockFilePolicy {
@@ -152,6 +148,16 @@ impl PrivateStoreLayout {
         mode: LockMode,
         policy: LockFilePolicy,
     ) -> io::Result<FileLock> {
+        self.open_lock_with_wait(directory, mode, policy, &LockWait::Block)
+    }
+
+    pub(crate) fn open_lock_with_wait(
+        &self,
+        directory: &Path,
+        mode: LockMode,
+        policy: LockFilePolicy,
+        wait: &LockWait,
+    ) -> io::Result<FileLock> {
         self.validate_private_directory(directory)?;
         let path = directory.join(self.lock_file_name);
         match fs::symlink_metadata(&path) {
@@ -187,11 +193,7 @@ impl PrivateStoreLayout {
             .map_err(|error| map_nofollow_error(error, self.lock_subject))?;
         validate_opened_private_file(&path, &file, self.lock_subject)?;
 
-        match mode {
-            LockMode::Shared => std::fs::File::lock_shared(&file)?,
-            LockMode::Exclusive => std::fs::File::lock(&file)?,
-        }
-        let file = FileLock::from_locked(file);
+        let file = wait.acquire(file, mode)?;
 
         // Revalidate both the containing directory and the opened path after
         // lock acquisition. This ordering is intentional: a replacement that

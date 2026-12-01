@@ -610,7 +610,7 @@ pub fn summary_backfill_scan_complete(snapshot: &Snapshot) -> bool {
 /// Retain only reconstructed buckets backed by actual usage evidence.
 ///
 /// A complete filesystem walk cannot prove that an absent rollout never
-/// existed. Prospective zero buckets already in HistoryStore are preserved by
+/// existed. Prospective zero buckets already in ObservationBuffer are preserved by
 /// its merge; synthesized backfill zeros are discarded here. Spark contributes
 /// a project group but no bucket-level Codex call count, so either signal is
 /// sufficient evidence.

@@ -5,7 +5,7 @@
 
 use crate::config::CollectConfig;
 use crate::domain::{Provenance, TaskRecord};
-use crate::history::{HistoryData, HistoryObservation, HistoryStore, SummaryBackfillAttempt};
+use crate::history::{HistoryData, HistoryObservation, ObservationBuffer, SummaryBackfillAttempt};
 use crate::history_ownership::{HistoryOwnershipState, OwnershipManifestStatus};
 use crate::history_profile_lease::{
     HistoryProfileLeaseGuard, TryHistoryProfileLease, try_acquire_history_profile_lease,
@@ -14,7 +14,7 @@ use crate::history_query::{
     HistoryQueryContext, HistorySourceSelection, HistorySourceSelector,
     SOURCE_SELECTION_UNAVAILABLE_WARNING, UnifiedHistorySnapshot,
 };
-use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+use crate::history_runtime::HistoryRuntime;
 use crate::perf::HistoryMetrics;
 use crate::service::{
     TryRecorderInstanceLock, default_status_file, incompatible_recorder_for_cutover,
@@ -23,7 +23,8 @@ use crate::service::{
 use crate::snapshot::{CollectionResult, collect_snapshot};
 use crate::source_export::LocalSessionDigestEvidence;
 use crate::source_history::{
-    RedactionProfile, SourceHistoryRemoteActiveRef, SourceKind, SourceMetadata,
+    LocalObservationWriteReport, RedactionProfile, SourceHistoryRemoteActiveRef, SourceKind,
+    SourceMetadata,
 };
 use crate::summary_report::{
     history_view_since, retain_summary_backfill_evidence_buckets, summary_backfill_config,
@@ -41,7 +42,7 @@ pub(crate) enum ReportHistoryStore {
         profile_lease: Option<HistoryProfileLeaseGuard>,
     },
     MemoryFallback {
-        store: Box<HistoryStore>,
+        store: Box<ObservationBuffer>,
     },
 }
 
@@ -121,12 +122,7 @@ pub(crate) fn runtime_history_write_permitted(runtime: &HistoryRuntime) -> io::R
             if manifest.state() == HistoryOwnershipState::V2Active
                 && manifest.is_sqlite_backend() =>
         {
-            let database = runtime.source_history().sqlite_database().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "history runtime is not bound to SQLite",
-                )
-            })?;
+            let database = runtime.source_history().sqlite_database();
             crate::sqlite_history_initialization::validate_receipt(&database, &manifest)?;
             Ok(true)
         }
@@ -318,7 +314,7 @@ pub(crate) fn stage_calls() -> usize {
 }
 
 pub(crate) fn query_runtime_history(
-    runtime: &mut HistoryRuntime,
+    runtime: &HistoryRuntime,
     selection: &HistorySourceSelection,
     since: UtcTimestamp,
     context: Option<&mut HistoryQueryContext>,
@@ -330,9 +326,9 @@ pub(crate) fn query_runtime_history(
                 "history request query range changed",
             ));
         }
-        runtime.query_history_with_staged_selected(selection, context)
+        runtime.query_history_selected(selection, context)
     } else {
-        runtime.query_history_with_staged_selected(selection, &mut HistoryQueryContext::new(since))
+        runtime.load_unified_history_since_selected(selection, since)
     }
 }
 
@@ -393,7 +389,7 @@ fn report_history_store(
             )
         }
         Err(error) => {
-            let store = HistoryStore::memory_only(&config.codex_home, config.redact_content);
+            let store = ObservationBuffer::new(None, &config.codex_home, config.redact_content);
             (
                 ReportHistoryStore::MemoryFallback {
                     store: Box::new(store),
@@ -410,7 +406,7 @@ fn prepare_report_history_runtime(runtime: &mut HistoryRuntime) -> Vec<String> {
     let mut warnings = Vec::new();
     match runtime_requires_sqlite_initialization(runtime) {
         Ok(false) => {
-            if let Err(error) = runtime.refresh_active_sqlite_backend() {
+            if let Err(error) = runtime.validate_active_sqlite_receipt() {
                 warnings.push(format!(
                     "active history storage could not be verified: {error}"
                 ));
@@ -487,10 +483,10 @@ fn prepare_report_history_runtime(runtime: &mut HistoryRuntime) -> Vec<String> {
 
 pub(crate) fn apply_runtime_write_metrics(
     metrics: &mut HistoryMetrics,
-    write_result: &io::Result<Option<HistoryRuntimeWriteReport>>,
+    write_result: &io::Result<Option<LocalObservationWriteReport>>,
 ) {
     match write_result {
-        Ok(Some(HistoryRuntimeWriteReport::V2(report))) => {
+        Ok(Some(report)) => {
             metrics.shards_written = u64::try_from(
                 report
                     .account
@@ -535,14 +531,13 @@ pub(crate) fn report_history_observation(
 
 pub(crate) fn merge_runtime_history_write_result(
     history: &mut HistoryData,
-    write_result: &io::Result<Option<HistoryRuntimeWriteReport>>,
+    write_result: &io::Result<Option<LocalObservationWriteReport>>,
     operation: &str,
 ) {
-    match write_result {
-        Ok(Some(HistoryRuntimeWriteReport::V2(_))) | Ok(None) => {}
-        Err(error) => history
+    if let Err(error) = write_result {
+        history
             .warnings
-            .push(format!("{operation} failed: {error}")),
+            .push(format!("{operation} failed: {error}"));
     }
 }
 
@@ -665,7 +660,7 @@ pub(crate) fn backfill_summary_history_selected(
             history
         }
         ReportHistoryStore::MemoryFallback { store } => {
-            store.stage_full_observation(&observation);
+            store.stage(&observation);
             memory_history_for_source_selector(store.load_since_with_staged(since), source_selector)
         }
     };
@@ -750,12 +745,7 @@ pub(crate) fn history_projection_revision(
     ) {
         return Ok(None);
     }
-    let database = runtime.source_history().sqlite_database().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "history runtime is not bound to SQLite",
-        )
-    })?;
+    let database = runtime.source_history().sqlite_database();
     // All SQL stamps and source policy belong to one short read snapshot.
     // Facade reads retain their path/permission checks but share this open
     // connection instead of opening a database for every individual stamp.
@@ -800,12 +790,7 @@ fn history_projection_external_inputs(
         return Ok(None);
     }
     if let OwnershipManifestStatus::Initialized(manifest) = &ownership {
-        let database = runtime.source_history().sqlite_database().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "history runtime is not bound to SQLite",
-            )
-        })?;
+        let database = runtime.source_history().sqlite_database();
         crate::sqlite_history_initialization::validate_receipt(&database, manifest)?;
     }
     let project_mapping_revision = match runtime.project_mapping_store().load() {
@@ -955,7 +940,7 @@ mod tests {
         let active = runtime.ensure_v2_active().unwrap();
         let observed_at = UtcTimestamp::parse_from_rfc3339("2026-10-03T10:00:00Z").unwrap();
         record_projection_observation(&runtime, observed_at);
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         let (revision, reads) = database.measure_io(|| {
             history_projection_revision(&runtime, &HistorySourceSelection::AllIncluded)
         });
@@ -1025,7 +1010,6 @@ mod tests {
             !runtime
                 .source_history()
                 .sqlite_database()
-                .unwrap()
                 .is_transaction_active()
         );
         assert!(
@@ -1104,7 +1088,6 @@ mod tests {
             !runtime
                 .source_history()
                 .sqlite_database()
-                .unwrap()
                 .is_transaction_active(),
             "the cache probe must release its read snapshot"
         );
@@ -1164,7 +1147,7 @@ mod tests {
     #[test]
     fn projection_revision_does_not_initialize_or_recreate_a_database() {
         let (_directory, mut runtime) = projection_runtime();
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         assert!(!database.path().exists());
         assert!(
             history_projection_revision(&runtime, &HistorySourceSelection::AllIncluded)

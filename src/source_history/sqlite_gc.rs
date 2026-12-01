@@ -310,7 +310,7 @@ pub(super) fn collect_unit_with_budget(
     mut budget: Budget,
     fence: impl Fn() -> io::Result<()>,
 ) -> io::Result<SourceHistoryGcReport> {
-    let database = store.sqlite_database().expect("SQLite backend");
+    let database = store.sqlite_database();
     let key = progress_key(&database, store, redactions)?;
     let result = collect_prepared_unit(
         store,
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn first_gc_preparation_uses_two_read_connections_and_resumes() {
         let temporary = tempfile::tempdir().unwrap();
-        let store = SourceHistoryStore::new_sqlite(
+        let store = SourceHistoryStore::new(
             temporary.path().join("state"),
             "0123456789abcdef".parse().unwrap(),
         );
@@ -687,7 +687,7 @@ mod tests {
         store
             .record_account_points(std::slice::from_ref(&point))
             .unwrap();
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let (result, io) = database.measure_io(|| {
             collect_unit(
                 &store,
@@ -701,10 +701,8 @@ mod tests {
         assert_eq!(first.trusted_at, Some(observed_at));
         assert_eq!(first.shards_pruned, 0);
 
-        let reopened = SourceHistoryStore::new_sqlite(
-            store.state_root().to_owned(),
-            store.profile_id().clone(),
-        );
+        let reopened =
+            SourceHistoryStore::new(store.state_root().to_owned(), store.profile_id().clone());
         let mut completed = false;
         for _ in 0..16 {
             let report = collect_unit(

@@ -190,8 +190,7 @@ fn live_db_wal_shm_dacl_broadening_refuses_nested_use_and_rolls_back() {
             &fs::canonicalize(&database.state_root).unwrap(),
             &database.profile,
         );
-        let store =
-            SourceHistoryStore::new_sqlite(database.state_root.clone(), database.profile.clone());
+        let store = SourceHistoryStore::new(database.state_root.clone(), database.profile.clone());
         let result = database.write(|connection| {
             set_state(connection, "uncommitted", &true)?;
             let object = side_file_path(database.path(), suffix);

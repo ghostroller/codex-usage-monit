@@ -33,7 +33,7 @@ impl SourceHistoryStore {
         for point in points {
             validate_account_quota_point(point)?;
         }
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
         database.write(|connection| {
             if self.load_source_metadata(source)?.kind() != SourceKind::Ssh {
                 return Err(invalid_data("retained remote quota requires an SSH source"));
@@ -78,7 +78,7 @@ impl SourceHistoryStore {
             if metadata.kind() != SourceKind::Ssh {
                 return Err(invalid_data("remote quota requires an SSH source"));
             }
-            let database = self.sqlite_database().expect("SQLite history backend");
+            let database = self.sqlite_database();
             database.read(|connection| {
                 let namespace =
                     database.namespace(&self.retained_remote_quota_directory(source, redaction))?;
@@ -173,7 +173,7 @@ pub(super) fn read_remote_quota(
     budget: &mut SourceHistoryReadBudget,
 ) -> io::Result<Vec<crate::remote_quota::RemoteQuotaPoint>> {
     let path = directory.join(REMOTE_QUOTA_FILE);
-    let database = store.sqlite_database().expect("SQLite history backend");
+    let database = store.sqlite_database();
 
     database.read(|connection| {
         let namespace = database.namespace(&path)?;
@@ -235,7 +235,7 @@ pub(super) fn apply_remote_quota(
         days: BTreeMap::new(),
     };
     let path = directory.join(REMOTE_QUOTA_FILE);
-    let database = store.sqlite_database().expect("SQLite history backend");
+    let database = store.sqlite_database();
 
     database.write(|connection| {
         let key = database.namespace(&path)?;
@@ -346,10 +346,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let store = SourceHistoryStore::new_sqlite(
-            root.path().to_owned(),
-            "0123456789abcdef".parse().unwrap(),
-        );
+        let store =
+            SourceHistoryStore::new(root.path().to_owned(), "0123456789abcdef".parse().unwrap());
         let source: NodeId = "node-11111111111111111111111111111111".parse().unwrap();
         let directory = store.profile_directory().join("quota-test");
         let base = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
@@ -418,7 +416,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(points, second.quota.points);
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         db.read(|connection| {
             let key = db.namespace(&directory.join(REMOTE_QUOTA_FILE))?;
             let header: RemoteQuotaHistory = database::state(connection, &key)?.unwrap();
@@ -647,7 +645,7 @@ mod tests {
             .unwrap()
             .purge_detached_ssh_source(&source)
             .unwrap();
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         assert!(
             db.read(|connection| database::records::<QuotaPoint>(
                 connection,

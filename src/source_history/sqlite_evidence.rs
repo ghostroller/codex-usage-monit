@@ -197,7 +197,7 @@ impl SourceHistoryStore {
         directory: &Path,
         records: &[SourceSessionDigestRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
         let additions = group_digest_records_by_day(source_id, records)?;
         if additions.is_empty() {
             return Ok(SourceHistoryWriteReport::default());
@@ -255,7 +255,7 @@ impl SourceHistoryStore {
         directory: &Path,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<SourceSessionDigestRecord>> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -288,7 +288,7 @@ impl SourceHistoryStore {
         shard_key: &ThreadShardKey,
         budget: Option<&mut SourceHistoryReadBudget>,
     ) -> io::Result<Option<ActiveFactManifest>> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -321,7 +321,7 @@ impl SourceHistoryStore {
         manifest: &ActiveFactManifest,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<UsageEventFactRecord>> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
         database.read(|connection| {
             let namespace = generation_namespace(
                 self,
@@ -374,7 +374,7 @@ impl SourceHistoryStore {
         thread_id: &ThreadId,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Option<ActiveFactSet>> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
         database.read(|_| {
             let source = self.load_source_metadata_with_budget(source_id, budget)?;
             let replica = SessionReplicaKey::new(source_id.clone(), thread_id.clone());
@@ -420,7 +420,7 @@ impl SourceHistoryStore {
                 "fact batch source does not match its namespace",
             ));
         }
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
         let shard_key = ThreadShardKey::from_replica(&batch.replica);
         // Read and prove the candidate outside the writer/config fences. The
         // publication transaction rechecks the complete active version.
@@ -591,7 +591,7 @@ impl SourceHistoryStore {
         redaction: RedactionProfile,
         batch_id: &FactBatchId,
     ) -> io::Result<PrevalidatedFactPublication> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
         let (descriptor, current, manifest) = database.read(|connection| {
             let source = self.load_source_metadata(source_id)?;
             let descriptor =
@@ -705,7 +705,7 @@ impl SourceHistoryStore {
         &self,
         publication: &PrevalidatedFactPublication,
     ) -> io::Result<FactActivationReport> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
         let descriptor = &publication.descriptor;
         database.write_nowait(|connection| {
             let source = self.load_source_metadata(&descriptor.source_id)?;
@@ -834,7 +834,7 @@ impl SourceHistoryStore {
         &self,
         publication: &PrevalidatedFactPublication,
     ) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite backend");
+        let database = self.sqlite_database();
         let descriptor = &publication.descriptor;
         database.write(|connection| {
             let current = self.sqlite_read_fact_manifest(
@@ -911,7 +911,7 @@ pub(super) fn garbage_collect_session_evidence(
     cutoff_day: UtcDay,
     trusted_at: UtcTimestamp,
 ) -> io::Result<(usize, bool)> {
-    let database = store.sqlite_database().expect("SQLite backend");
+    let database = store.sqlite_database();
     let cutoff = cutoff_day.start();
     let mut pruned = 0;
     let mut changed = false;

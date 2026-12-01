@@ -313,7 +313,7 @@ pub(super) struct TuiHarness {
     pub(super) app: App,
     terminal: Terminal<TestBackend>,
     rendered_buffer: Buffer,
-    _mapping_directory: tempfile::TempDir,
+    store_directory: tempfile::TempDir,
 }
 
 impl TuiHarness {
@@ -339,21 +339,35 @@ impl TuiHarness {
             },
             theme,
         );
-        let mapping_directory =
-            tempfile::tempdir().expect("test mapping directory must initialize");
-        app.project_mapping_store = ProjectMappingStore::new(
-            mapping_directory
-                .path()
-                .join("config/project-mappings.json"),
-        );
+        let store_directory = tempfile::tempdir().expect("test settings directory must initialize");
+        app.project_mapping_store =
+            ProjectMappingStore::new(store_directory.path().join("config/project-mappings.json"));
         let terminal =
             Terminal::new(TestBackend::new(width, height)).expect("test terminal must initialize");
         let mut harness = Self {
             app,
             terminal,
             rendered_buffer: Buffer::empty(Rect::new(0, 0, width, height)),
-            _mapping_directory: mapping_directory,
+            store_directory,
         };
+        harness.render();
+        harness
+    }
+
+    pub(super) fn with_empty_settings(width: u16, height: u16, theme: Theme) -> Self {
+        let mut harness = Self::from_fixture("normal", width, height, theme);
+        let root = harness.store_directory.path();
+        harness.app.remote_config_store = RemotesConfigStore::new(root.join("config/remotes.json"));
+        let state = root.join("state");
+        harness.app.remote_bandwidth_store = Some(RemoteBandwidthBudgetStore::new(state.clone()));
+        harness.app.remote_health_store = Some(RemoteSyncHealthStore::new(state.clone()));
+        harness.app.remote_source_history_store = Some(SourceHistoryStore::new(
+            state.join("history-v2"),
+            "0123456789abcdef".parse().unwrap(),
+        ));
+        harness.app.reload_remote_sources();
+        harness.key(KeyCode::Char('4'));
+        harness.app.settle_settings_io();
         harness.render();
         harness
     }

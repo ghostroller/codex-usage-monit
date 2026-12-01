@@ -75,10 +75,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
                 "v2 history writer authority does not match the published remote redaction profile",
             ));
         }
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
             database.write(|_| {
@@ -96,10 +93,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         source_id: &NodeId,
     ) -> io::Result<SourceRedactionRetirementStatus> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
             database.write(|_| {
@@ -120,7 +114,7 @@ impl SourceHistoryStore {
         source_id: &NodeId,
         target_profile: RedactionProfile,
     ) -> io::Result<(SourceMetadata, SourceRedactionRetirementStatus)> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|connection| {
             let mut metadata = self.load_source_metadata(source_id)?;
@@ -172,7 +166,7 @@ impl SourceHistoryStore {
         if writer_profile != RedactionProfile::Redacted {
             return Ok(SourceRedactionRetirementStatus::NotRequired);
         }
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|connection| {
             let metadata = self.load_source_metadata(source_id)?;
@@ -199,7 +193,7 @@ impl SourceHistoryStore {
 
     #[cfg(test)]
     pub(crate) fn queue_preview_retirement_for_test(&self, source_id: &NodeId) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         let key = database.namespace(&retirement_marker_path(&self.source_directory(source_id)))?;
         database.write(|connection| {
@@ -390,7 +384,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let preview = database
             .namespace(
                 &store

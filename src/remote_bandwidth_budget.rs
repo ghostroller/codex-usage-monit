@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::file_lock::LockWait;
 #[cfg(test)]
 use crate::private_state_store::stable_lock_share_mode;
 use crate::private_state_store::{LockFilePolicy, LockMode, PrivateStoreLayout};
@@ -537,12 +538,21 @@ impl StoredRemoteBandwidthLedger {
 
 #[derive(Clone, Debug)]
 pub struct RemoteBandwidthBudgetStore {
+    lock_wait: LockWait,
     state_root: PathBuf,
 }
 
 impl RemoteBandwidthBudgetStore {
+    pub(crate) fn with_lock_wait(mut self, wait: LockWait) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
     pub fn new(state_root: PathBuf) -> Self {
-        Self { state_root }
+        Self {
+            state_root,
+            lock_wait: LockWait::Block,
+        }
     }
 
     pub fn state_root(&self) -> &Path {
@@ -1032,8 +1042,12 @@ impl RemoteBandwidthBudgetStore {
         if !PRIVATE_STORE.data_file_exists(&path)? {
             return Ok(StoredRemoteBandwidthLedger::default());
         }
-        let _lock =
-            PRIVATE_STORE.open_lock(&directory, LockMode::Shared, LockFilePolicy::Existing)?;
+        let _lock = PRIVATE_STORE.open_lock_with_wait(
+            &directory,
+            LockMode::Shared,
+            LockFilePolicy::Existing,
+            &self.lock_wait,
+        )?;
         let contents = PRIVATE_STORE.read_bounded(&path)?;
         deserialize_ledger(&contents)
     }

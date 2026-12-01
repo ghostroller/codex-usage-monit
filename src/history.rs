@@ -912,8 +912,7 @@ impl StagedHistoryFlush {
 
 /// An in-memory observation buffer. Durable history belongs to SQLite.
 #[derive(Debug)]
-pub struct HistoryStore {
-    history_root: Option<PathBuf>,
+pub struct ObservationBuffer {
     namespace: String,
     #[cfg(windows)]
     windows_namespace_mode: WindowsNamespaceMode,
@@ -923,32 +922,21 @@ pub struct HistoryStore {
     staged_revision: u64,
 }
 
-impl HistoryStore {
-    pub fn new(history_root: PathBuf, codex_home: &Path) -> Self {
-        Self::new_with_redaction(history_root, codex_home, false)
-    }
-    pub fn new_with_redaction(
-        history_root: PathBuf,
+impl ObservationBuffer {
+    /// The legacy history root selects the existing Windows namespace when available.
+    pub(crate) fn new(
+        history_root: Option<&Path>,
         codex_home: &Path,
         redact_content: bool,
     ) -> Self {
-        Self::from_optional_root(Some(history_root), codex_home, redact_content)
-    }
-    pub(crate) fn memory_only(codex_home: &Path, redact_content: bool) -> Self {
-        Self::from_optional_root(None, codex_home, redact_content)
-    }
-    fn from_optional_root(
-        history_root: Option<PathBuf>,
-        codex_home: &Path,
-        redact_content: bool,
-    ) -> Self {
+        #[cfg(not(windows))]
+        let _ = history_root;
         #[cfg(windows)]
         let (namespace, windows_namespace_mode) =
-            windows_resolved_history_identity(history_root.as_deref(), codex_home, redact_content);
+            windows_resolved_history_identity(history_root, codex_home, redact_content);
         #[cfg(not(windows))]
         let namespace = history_namespace_with_redaction(codex_home, redact_content);
         Self {
-            history_root,
             namespace,
             #[cfg(windows)]
             windows_namespace_mode,
@@ -958,29 +946,17 @@ impl HistoryStore {
             staged_revision: 0,
         }
     }
-    pub fn history_root(&self) -> Option<&Path> {
-        self.history_root.as_deref()
-    }
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
-    pub fn is_read_only(&self) -> bool {
-        true
-    }
 
-    pub(crate) fn load_since_with_staged(&mut self, since: UtcTimestamp) -> HistoryData {
+    pub(crate) fn load_since_with_staged(&self, since: UtcTimestamp) -> HistoryData {
         let mut data = HistoryData {
             read_only: true,
             ..HistoryData::default()
         };
         self.overlay_staged_since(&mut data, since);
         data
-    }
-    pub(crate) fn reload_since_if_stale_with_staged(
-        &mut self,
-        since: UtcTimestamp,
-    ) -> Option<HistoryData> {
-        Some(self.load_since_with_staged(since))
     }
 
     pub(crate) fn stage(&mut self, observation: &HistoryObservation) {
@@ -1017,9 +993,6 @@ impl HistoryStore {
                 self.staged_observation = Some(staged);
             }
         }
-    }
-    pub(crate) fn stage_full_observation(&mut self, observation: &HistoryObservation) {
-        self.stage(observation);
     }
     pub(crate) fn prepare_staged_flush(&mut self) -> Option<StagedHistoryFlush> {
         self.prepare_staged_flush_at(Instant::now())
@@ -1981,7 +1954,7 @@ fn project_identity(path: &Path) -> String {
     let normalized = normalized_path(path);
     #[cfg(windows)]
     {
-        // Keep both hashes until the observation reaches its HistoryStore.
+        // Keep both hashes until the observation reaches its ObservationBuffer.
         // The store's persisted namespace mode is the stable authority: a
         // legacy namespace can losslessly downgrade this identity, while a
         // case-preserving namespace must not let a transient filesystem probe
@@ -4765,7 +4738,7 @@ mod tests {
 
     #[test]
     fn observation_buffer_throttles_failed_attempts_and_retries_the_same_batch() {
-        let mut buffer = HistoryStore::memory_only(Path::new("codex-home"), false);
+        let mut buffer = ObservationBuffer::new(None, Path::new("codex-home"), false);
         let observed_at = at(2026, 10, 2, 10, 0, 0);
         buffer.stage(&HistoryObservation {
             observed_at,
@@ -4803,7 +4776,7 @@ mod tests {
         let codex_home = directory.path().join("codex");
         let starts_at = at(2026, 7, 28, 12, 0, 0);
         let since = starts_at - Duration::minutes(1);
-        let mut store = HistoryStore::new(history_root, &codex_home);
+        let mut store = ObservationBuffer::new(Some(&history_root), &codex_home, false);
 
         store.stage(&HistoryObservation {
             observed_at: starts_at + Duration::minutes(5),
@@ -4845,7 +4818,7 @@ mod tests {
         let history_root = directory.path().join("state");
         let codex_home = directory.path().join("codex");
         let starts_at = at(2026, 7, 28, 12, 0, 0);
-        let mut store = HistoryStore::new(history_root, &codex_home);
+        let mut store = ObservationBuffer::new(Some(&history_root), &codex_home, false);
 
         store.stage(&HistoryObservation {
             observed_at: starts_at + Duration::minutes(5),

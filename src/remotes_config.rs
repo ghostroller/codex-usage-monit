@@ -16,7 +16,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::file_lock::FileLock;
+use crate::file_lock::{FileLock, LockMode, LockWait};
 use crate::remote_protocol::SourceGeneration;
 
 pub const REMOTES_CONFIG_VERSION: u32 = 1;
@@ -714,6 +714,7 @@ impl RemotesConfig {
 
 #[derive(Clone, Debug)]
 pub struct RemotesConfigStore {
+    lock_wait: LockWait,
     path: Option<PathBuf>,
     /// Per-store fault injection used to prove that a pre-commit side effect
     /// cannot leave a removed host published with an included source. Clones
@@ -747,8 +748,14 @@ impl Default for RemotesConfigStore {
 }
 
 impl RemotesConfigStore {
+    pub(crate) fn with_lock_wait(mut self, wait: LockWait) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
     pub fn discover() -> Self {
         Self {
+            lock_wait: LockWait::Block,
             path: default_remotes_config_path(),
             #[cfg(test)]
             fail_next_precommitted_write: Arc::new(AtomicBool::new(false)),
@@ -757,6 +764,7 @@ impl RemotesConfigStore {
 
     pub fn new(path: PathBuf) -> Self {
         Self {
+            lock_wait: LockWait::Block,
             path: Some(path),
             #[cfg(test)]
             fail_next_precommitted_write: Arc::new(AtomicBool::new(false)),
@@ -770,7 +778,11 @@ impl RemotesConfigStore {
     pub fn load(&self) -> io::Result<RemotesConfig> {
         let path = self.required_path()?;
         let parent = config_parent(path);
-        let _lock = open_locked_lock_file(parent, LockMode::Shared)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Shared)?,
+        )?;
         read_config(path)
     }
 
@@ -949,12 +961,18 @@ impl RemotesConfigStore {
         let path = self.required_path()?;
         let parent = config_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Exclusive)?,
+        )?;
 
+        self.lock_wait.check_cancelled()?;
         let mut current = load_or_create_locked(path)?;
         ensure_expected_revision(expected_revision, current.config_revision)?;
         if current.apply_mutation(mutation)? {
             let contents = serialize_config(&current)?;
+            self.lock_wait.check_cancelled()?;
             write_private_atomically(path, &contents)?;
         }
         Ok(current)
@@ -1685,12 +1703,6 @@ fn ensure_private_directory(
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LockMode {
-    Shared,
-    Exclusive,
-}
-
 fn open_lock_file(directory: &Path) -> io::Result<File> {
     validate_private_directory(directory)?;
     let path = directory.join(LOCK_FILE);
@@ -1748,11 +1760,7 @@ fn open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<FileLoc
 
 fn try_open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<Option<FileLock>> {
     let file = open_lock_file(directory)?;
-    let result = match mode {
-        LockMode::Shared => std::fs::File::try_lock_shared(&file),
-        LockMode::Exclusive => std::fs::File::try_lock(&file),
-    };
-    match result {
+    match mode.try_lock(&file) {
         Ok(()) => validate_locked_lock_file(directory, FileLock::from_locked(file)).map(Some),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
@@ -1760,12 +1768,7 @@ fn try_open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<Opt
 }
 
 fn lock_opened_lock_file(directory: &Path, file: File, mode: LockMode) -> io::Result<FileLock> {
-    match mode {
-        LockMode::Shared => std::fs::File::lock_shared(&file)?,
-        LockMode::Exclusive => std::fs::File::lock(&file)?,
-    }
-
-    validate_locked_lock_file(directory, FileLock::from_locked(file))
+    validate_locked_lock_file(directory, LockWait::Block.acquire(file, mode)?)
 }
 
 fn validate_locked_lock_file(directory: &Path, file: FileLock) -> io::Result<FileLock> {

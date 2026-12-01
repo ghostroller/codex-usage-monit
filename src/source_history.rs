@@ -669,9 +669,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
     }
 
     pub fn validate(&self) -> io::Result<()> {
-        if self.store.sqlite_database().is_some()
-            != self.authority.expected_manifest().is_sqlite_backend()
-        {
+        if !self.authority.expected_manifest().is_sqlite_backend() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "history writer backend does not match its ownership authority",
@@ -714,10 +712,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         operation: impl FnOnce(&SourceHistoryStore) -> io::Result<T>,
     ) -> io::Result<T> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
         self.validate()?;
         database.write(|_| {
             let result = operation(self.store);
@@ -733,10 +728,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         operation: impl FnOnce(&SourceHistoryStore) -> io::Result<T>,
     ) -> io::Result<T> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
         self.validate()?;
         database.write_nowait(|_| {
             let result = operation(self.store);
@@ -790,10 +782,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
         minimum_interval: StdDuration,
     ) -> io::Result<Option<SourceHistoryGcReport>> {
         let redaction_profile = self.redaction_profile();
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         let minimum_interval = gc_minimum_interval_duration(minimum_interval)?;
         let due = self.transaction_fenced(|store| {
@@ -958,7 +947,7 @@ impl SourceHistoryStore {
     /// Facts and their validated proof can change a logical-replica query
     /// without publishing another local observation or remote aggregate page.
     pub(crate) fn load_facts_projection_revision(&self) -> io::Result<u64> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -974,7 +963,7 @@ impl SourceHistoryStore {
         &self,
         connection: &rusqlite::Connection,
     ) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
         let key =
             database.namespace(&self.profile_directory().join(FACTS_QUERY_PUBLICATION_FILE))?;
         let next = database::state::<u64>(connection, &key)?
@@ -987,7 +976,7 @@ impl SourceHistoryStore {
     /// Changes only when a GC transaction actually removes persisted history.
     /// Unlike observation and remote-page stamps this also covers independent GC.
     pub(crate) fn load_history_gc_projection_revision(&self) -> io::Result<u64> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -1001,6 +990,7 @@ impl SourceHistoryStore {
             .map(|value| value.unwrap_or_default())
     }
 
+    /// Binds the SQLite location without opening, creating or migrating the database.
     pub fn new(state_root: PathBuf, profile_id: HistoryProfileId) -> Self {
         Self {
             state_root,
@@ -1008,16 +998,8 @@ impl SourceHistoryStore {
         }
     }
 
-    /// Binds the production SQLite backend without creating or migrating it.
-    pub fn new_sqlite(state_root: PathBuf, profile_id: HistoryProfileId) -> Self {
-        Self::new(state_root, profile_id)
-    }
-
-    pub(crate) fn sqlite_database(&self) -> Option<database::HistoryDatabase> {
-        Some(database::HistoryDatabase::new(
-            &self.state_root,
-            &self.profile_id,
-        ))
+    pub(crate) fn sqlite_database(&self) -> database::HistoryDatabase {
+        database::HistoryDatabase::new(&self.state_root, &self.profile_id)
     }
 
     pub fn state_root(&self) -> &Path {
@@ -1077,7 +1059,7 @@ impl SourceHistoryStore {
         minimum_interval: StdDuration,
         redaction_profile: RedactionProfile,
     ) -> io::Result<Option<SourceHistoryGcReport>> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
         if self.sqlite_schedule_gc_if_due(
             &database,
             observed_at,
@@ -1181,7 +1163,7 @@ impl SourceHistoryStore {
     /// Use the fenced writer's update API for later changes.
     fn save_source_metadata_unfenced(&self, metadata: &SourceMetadata) -> io::Result<()> {
         metadata.validate()?;
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|connection| {
             let directory = self.source_directory(metadata.source_id());
@@ -1229,7 +1211,7 @@ impl SourceHistoryStore {
     where
         F: FnOnce(&mut SourceMetadata) -> io::Result<()>,
     {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|connection| {
             let directory = self.source_directory(source_id);
@@ -1270,7 +1252,7 @@ impl SourceHistoryStore {
         source_id: &NodeId,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<SourceMetadata> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.read(|connection| {
             let key =
@@ -1298,7 +1280,7 @@ impl SourceHistoryStore {
         source_id: &NodeId,
         operation: impl FnOnce(&SourceMetadata) -> io::Result<T>,
     ) -> io::Result<T> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.read(|connection| {
             let key =
@@ -1319,7 +1301,7 @@ impl SourceHistoryStore {
     /// A malformed `node-*` entry or a valid node ID with the wrong file type
     /// fails closed; unrelated files/directories are ignored.
     pub fn list_source_metadata(&self) -> io::Result<Vec<SourceMetadata>> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.read_if_exists(|connection| {
                 let prefix = format!("{}/", database.namespace(&self.sources_directory())?);
@@ -1407,7 +1389,7 @@ impl SourceHistoryStore {
         observed_at: UtcTimestamp,
         redaction_profiles: &[RedactionProfile],
     ) -> io::Result<SourceHistoryGcReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
         // Legacy algorithm fixtures can start with a wholly unused store.
         // Production writers always bind an already initialized SQL database.
         if !database.exists()? {
@@ -1435,7 +1417,7 @@ impl SourceHistoryStore {
         &self,
         points: &[QuotaPoint],
     ) -> io::Result<SourceHistoryWriteReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         self.sqlite_record_account_points(&database, points)
     }
@@ -1448,7 +1430,7 @@ impl SourceHistoryStore {
     ) -> io::Result<SourceHistoryWriteReport> {
         // An explicit source descriptor is the durable authority for source
         // policy. Refuse to create orphan usage records.
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|_| {
             self.load_source_metadata(source_id)?;
@@ -1468,7 +1450,7 @@ impl SourceHistoryStore {
         directory: &Path,
         records: &[SourceBucketRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         self.sqlite_record_bucket_changes(&database, redaction_profile, directory, records)
     }
@@ -1479,7 +1461,7 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         records: &[SourceWeeklyRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         self.sqlite_record_weekly_changes(&database, source_id, redaction_profile, records)
     }
@@ -1494,7 +1476,7 @@ impl SourceHistoryStore {
         since: UtcTimestamp,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<AccountHistoryData> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -1610,7 +1592,7 @@ impl SourceHistoryStore {
         directory: &Path,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<SourceBucketRecord>> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -1648,7 +1630,7 @@ impl SourceHistoryStore {
         since: UtcTimestamp,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<SourceWeeklyRecord>> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -4128,7 +4110,7 @@ mod tests {
                 &[upsert_record(1, bucket(now, 10))],
             )
             .unwrap();
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         db.read(|connection| {
             let account = db.namespace(&store.account_directory())?;
             let buckets =
@@ -4249,7 +4231,7 @@ mod tests {
         let observed_at = at(30, 12, 0);
         let mut point = quota_point(observed_at);
         point.used_percent = 200.0;
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         db.write(|connection| {
             database::put_record(
                 connection,
@@ -4331,7 +4313,7 @@ mod tests {
             )
             .unwrap();
 
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         let namespace = db
             .namespace(&store.source_buckets_directory(&source, RedactionProfile::Redacted))
             .unwrap();
@@ -4615,7 +4597,7 @@ mod tests {
         assert_eq!(included[0].source.source_id(), &source_a);
         assert!(included[0].source.detached());
 
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         db.write(|connection| {
             database::set_state(
                 connection,
@@ -4663,7 +4645,7 @@ mod tests {
             )
             .unwrap();
 
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         let shard_bytes=db.read(|connection| {
             let bytes: i64=connection.query_row("SELECT sum(length(payload)) FROM history_records WHERE namespace LIKE 'sources/%/redacted/buckets'", [], |row| row.get(0)).map_err(database::sql_error)?;
             Ok(bytes as u64)
@@ -4929,7 +4911,7 @@ mod tests {
                 .quota_points
                 .is_empty()
         );
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         db.read(|connection| {
             for source in [&local, &remote] {
                 for (profile, expected) in [
@@ -4975,7 +4957,7 @@ mod tests {
         let old = now - Duration::days(SOURCE_HISTORY_RETENTION_DAYS + 5);
         let bucket_directory =
             store.source_buckets_directory(&source, RedactionProfile::PreviewEnabled);
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         db.write(|connection| {
             database::put_record(
                 connection,
@@ -5197,7 +5179,7 @@ mod tests {
             store
                 .save_source_metadata(&metadata(SOURCE_A, "server"))
                 .unwrap();
-            let db = store.sqlite_database().unwrap();
+            let db = store.sqlite_database();
             let key = db
                 .namespace(&store.source_directory(&source).join(SOURCE_METADATA_FILE))
                 .unwrap();
@@ -5252,7 +5234,7 @@ mod tests {
         store
             .save_source_metadata(&metadata(SOURCE_A, "server"))
             .unwrap();
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         fs::set_permissions(db.path(), fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             store
@@ -5458,7 +5440,7 @@ mod tests {
                 &[upsert_record(1, bucket(start, 10))],
             )
             .unwrap();
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         database
             .read(|_| {
                 assert_eq!(
@@ -5471,7 +5453,7 @@ mod tests {
                 let writer = store.clone();
                 let source_id = source.source_id().clone();
                 let worker = std::thread::spawn(move || {
-                    let result = writer.sqlite_database().unwrap().write(|_| {
+                    let result = writer.sqlite_database().write(|_| {
                         writer.update_source_metadata_unfenced(&source_id, |source| {
                             source.set_display_label("after")
                         })?;
@@ -5549,7 +5531,7 @@ mod tests {
         let lease = ownership.acquire_writer_lease().unwrap();
         let observed = at(30, 9, 0);
         let old = observed - Duration::days(70);
-        let database = sql.sqlite_database().unwrap();
+        let database = sql.sqlite_database();
         database
             .write(|connection| {
                 let key =
@@ -5620,7 +5602,7 @@ mod tests {
             &[SourceWeeklyRecord::upsert(1, weekly_point(old, 10)).unwrap()],
         )
         .unwrap();
-        let database = sql.sqlite_database().unwrap();
+        let database = sql.sqlite_database();
         let quota_bytes = serde_json::to_vec(&quota).unwrap().len() as u64;
         let first = sqlite_gc::collect_unit_with_budget(
             &sql,
@@ -5699,7 +5681,7 @@ mod tests {
         let point = quota_point(old);
         sql.record_account_points(std::slice::from_ref(&point))
             .unwrap();
-        let database = sql.sqlite_database().unwrap();
+        let database = sql.sqlite_database();
         let namespace = database.namespace(&sql.account_directory()).unwrap();
         let key = sqlite_quota_key(&point).unwrap();
         let changed = AtomicBool::new(false);

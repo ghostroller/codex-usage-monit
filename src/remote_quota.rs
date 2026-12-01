@@ -157,10 +157,7 @@ pub(crate) fn plan_local_quota_records(
         &config.codex_home,
         config.redact_content,
     )?;
-    let database = runtime
-        .source_history()
-        .sqlite_database()
-        .expect("history runtime uses SQLite");
+    let database = runtime.source_history().sqlite_database();
     let manifest = match runtime.ownership().load_manifest()? {
         OwnershipManifestStatus::Uninitialized => {
             // Recheck after binding: ownership may have disappeared meanwhile.
@@ -275,12 +272,7 @@ mod tests {
     fn local_quota_export_refuses_a_missing_active_database_without_rebuilding() {
         let (_directory, config, identity, mut runtime) = local_history_fixture();
         runtime.ensure_v2_active().unwrap();
-        let database_path = runtime
-            .source_history()
-            .sqlite_database()
-            .unwrap()
-            .path()
-            .to_owned();
+        let database_path = runtime.source_history().sqlite_database().path().to_owned();
         drop(runtime);
         std::fs::remove_file(&database_path).unwrap();
 
@@ -331,7 +323,7 @@ mod tests {
     #[test]
     fn local_quota_export_is_empty_before_initialization_and_does_not_create_sqlite() {
         let (_directory, config, identity, runtime) = local_history_fixture();
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         let manifest_path = runtime.ownership().manifest_path();
         assert!(
             plan_local_quota_records(
@@ -350,7 +342,7 @@ mod tests {
     fn local_quota_export_refuses_an_active_database_without_its_receipt() {
         let (_directory, config, identity, mut runtime) = local_history_fixture();
         runtime.ensure_v2_active().unwrap();
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         let key = format!(
             "database/initialization/{}",
             runtime.redaction_profile().directory_name()
@@ -377,7 +369,7 @@ mod tests {
         use crate::history_ownership::{HistoryOwnershipState, OwnershipManifestStatus};
 
         let (_directory, config, identity, runtime) = local_history_fixture();
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         let old_input = runtime
             .history_root()
             .join(runtime.namespace())

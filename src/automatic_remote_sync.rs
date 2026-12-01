@@ -410,7 +410,7 @@ where
             {
                 // Verify the active database and receipt without a writer lease.
                 runtime
-                    .refresh_active_sqlite_backend()
+                    .validate_active_sqlite_receipt()
                     .map_err(RemoteSyncError::Local)?;
             }
             OwnershipManifestStatus::Initialized(_) | OwnershipManifestStatus::Uninitialized

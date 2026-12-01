@@ -31,6 +31,7 @@ mod integration_scenarios;
 mod poisoned_refresh;
 mod refresh_memory;
 mod session_management;
+mod settings_io;
 mod testkit;
 mod version_info;
 
@@ -1331,6 +1332,8 @@ fn account_refresh_worker_panic_uses_account_and_worker_backoff() {
 #[test]
 fn local_refresh_worker_panic_is_bounded_by_the_shared_retry_deadline() {
     let mut app = mouse_test_app(1);
+    let directory = tempfile::tempdir().unwrap();
+    install_empty_remote_sources_fixture(&mut app, directory.path());
     app.worker_running = true;
     let now = Instant::now();
 
@@ -1347,6 +1350,12 @@ fn local_refresh_worker_panic_is_bounded_by_the_shared_retry_deadline() {
         app.refresh_retry_wait(now),
         Some(REFRESH_WORKER_PANIC_RETRY)
     );
+    // Settings completions can wake the event loop during the history backoff.
+    assert_eq!(
+        next_run_loop_poll_timeout(&app, now, false),
+        BACKGROUND_CHANNEL_POLL
+    );
+    app.settle_settings_io();
     assert_eq!(
         next_run_loop_poll_timeout(&app, now, false),
         REFRESH_WORKER_PANIC_RETRY
@@ -1374,7 +1383,7 @@ fn headless_initial_refresh_uses_the_deferred_data_ready_path() {
     };
     let rollout_cache = Arc::new(Mutex::new(RolloutCache::new()));
     let history_store = Arc::new(Mutex::new(TuiHistoryStore::memory_fallback(
-        HistoryStore::memory_only(&codex_home, false),
+        ObservationBuffer::new(None, &codex_home, false),
         Vec::new(),
     )));
     let mut app = App::new(initial_loading_result(&config), Theme::Dark);
@@ -1524,7 +1533,7 @@ fn online_initial_data_ready_defers_account_rpc_and_keeps_refresh_due() {
     };
     let rollout_cache = Arc::new(Mutex::new(RolloutCache::new()));
     let history_store = Arc::new(Mutex::new(TuiHistoryStore::memory_fallback(
-        HistoryStore::memory_only(&codex_home, false),
+        ObservationBuffer::new(None, &codex_home, false),
         Vec::new(),
     )));
     let mut app = App::new(initial_loading_result(&config), Theme::Dark);
@@ -2684,7 +2693,13 @@ fn install_remote_sources_fixture(
     app.remote_bandwidth_store = Some(RemoteBandwidthBudgetStore::new(directory.to_path_buf()));
     app.local_redact_content = true;
     app.reload_remote_sources();
+    app.settle_settings_io();
     (config_store, health_store)
+}
+
+fn reload_remote_sources_and_settle(app: &mut App) -> bool {
+    app.reload_remote_sources();
+    app.settle_settings_io()
 }
 
 fn install_empty_remote_sources_fixture(app: &mut App, directory: &Path) -> RemotesConfigStore {
@@ -2696,6 +2711,8 @@ fn install_empty_remote_sources_fixture(app: &mut App, directory: &Path) -> Remo
     let config_store = RemotesConfigStore::new(directory.join("config").join("remotes.json"));
     let config = config_store.load_or_create().unwrap();
     app.remote_config_store = config_store.clone();
+    app.remote_bandwidth_store = Some(RemoteBandwidthBudgetStore::new(directory.to_path_buf()));
+    app.remote_health_store = Some(RemoteSyncHealthStore::new(directory.to_path_buf()));
     app.remote_sources.config = Some(config);
     app.remote_sources.config_error = None;
     app.remote_sources.history_sources.clear();
@@ -11032,7 +11049,7 @@ fn remote_overview_seed_with_remote_sources_preserves_projection_errors_and_cach
     let metadata_path = source_store
         .source_directory(&sources[0].0)
         .join("source.json");
-    let database = source_store.sqlite_database().unwrap();
+    let database = source_store.sqlite_database();
     let metadata_key = database.namespace(&metadata_path).unwrap();
     let metadata = database
         .read(|connection| {
@@ -11248,7 +11265,7 @@ fn v2_projection_cache_matches_a_fresh_query_while_new_data_is_only_staged() {
     let fresh = match &mut store.backend {
         TuiHistoryBackend::Runtime(runtime) => {
             runtime
-                .load_unified_history_since_with_staged_selected(&selection, since)
+                .load_unified_history_since_selected(&selection, since)
                 .unwrap()
                 .history
         }
@@ -11295,7 +11312,7 @@ fn v2_projection_cache_rebases_only_a_proven_noop_local_revision() {
         TuiHistoryCacheEffect::RebaseRevision
     );
     let report = match &write_result {
-        Ok(Some(HistoryRuntimeWriteReport::V2(report))) => report,
+        Ok(Some(report)) => report,
         other => panic!("unexpected write result: {other:?}"),
     };
     assert_eq!(report.account.shards_written, 0);
@@ -11317,13 +11334,13 @@ fn v2_projection_cache_rebases_only_a_proven_noop_local_revision() {
     let mut durable_change = report.clone();
     durable_change.buckets.shards_written = 1;
     assert_eq!(
-        tui_history_cache_effect(&Ok(Some(HistoryRuntimeWriteReport::V2(durable_change)))),
+        tui_history_cache_effect(&Ok(Some(durable_change))),
         TuiHistoryCacheEffect::Invalidate
     );
     let mut gc_change = report.clone();
     gc_change.garbage_collection.shards_pruned = 1;
     assert_eq!(
-        tui_history_cache_effect(&Ok(Some(HistoryRuntimeWriteReport::V2(gc_change)))),
+        tui_history_cache_effect(&Ok(Some(gc_change))),
         TuiHistoryCacheEffect::Invalidate
     );
     let mut mapping_changed = rebased_revision.clone();
@@ -11456,7 +11473,7 @@ fn tui_history_with_damaged_or_missing_ownership_keeps_only_read_only_memory() {
         let starts_at = UtcTimestamp::from_utc(2026, 8, 30, 9, 0, 0).unwrap();
         let mut runtime = HistoryRuntime::new(history_root.clone(), &codex_home, false).unwrap();
         runtime.ensure_v2_active().unwrap();
-        let namespace = HistoryStore::memory_only(&codex_home, false)
+        let namespace = ObservationBuffer::new(None, &codex_home, false)
             .namespace()
             .to_owned();
         let shard = history_root.join(namespace).join("2026-08-30.json");
@@ -11548,11 +11565,12 @@ fn busy_recorder_keeps_tui_bound_to_sqlite_without_reading_old_history() {
     }));
     assert!(matches!(store.backend, TuiHistoryBackend::Runtime(_)));
     assert!(
-        store
+        !store
             .source_history_store()
             .unwrap()
             .sqlite_database()
-            .is_some()
+            .exists()
+            .unwrap()
     );
     assert!(store.profile_lease.is_some());
     assert!(!store.write_permitted());
@@ -11584,10 +11602,7 @@ fn same_profile_recorder_on_v2_allows_tui_persistence() {
     let starts_at = UtcTimestamp::from_utc(2026, 8, 30, 10, 0, 0).unwrap();
     let mut store = TuiHistoryStore::runtime(runtime, Some(profile_lease), warnings);
     store.stage(&tui_runtime_test_observation(starts_at, 51));
-    assert!(matches!(
-        store.flush_staged_if_due(Duration::ZERO).unwrap(),
-        Some(HistoryRuntimeWriteReport::V2(_))
-    ));
+    assert!(store.flush_staged_if_due(Duration::ZERO).unwrap().is_some());
     let history = store.load_since_with_staged(starts_at - SignedDuration::hours(1));
     assert_eq!(history.half_hour_buckets.len(), 1);
     assert_eq!(history.half_hour_buckets[0].token_usage.total_tokens, 51);
@@ -11618,12 +11633,12 @@ fn same_profile_recorder_does_not_block_tui_reconcile_or_backfill_marker() {
             TryRecorderInstanceLock::Acquired(guard) => guard,
             TryRecorderInstanceLock::Busy => panic!("test recorder lock was unexpectedly busy"),
         };
-    assert!(matches!(
+    assert!(
         store
             .flush_staged_reconcile(starts_at - SignedDuration::hours(1), observed_at)
-            .unwrap(),
-        Some(HistoryRuntimeWriteReport::V2(_))
-    ));
+            .unwrap()
+            .is_some()
+    );
     let marker = store
         .mark_summary_backfill_attempt(observed_at, true)
         .unwrap();
@@ -11725,7 +11740,7 @@ fn memory_tui_fallback_keeps_live_history_without_persisting() {
     std::fs::create_dir(&codex_home).unwrap();
     let history_root = directory.path().join("not-a-directory");
     std::fs::write(&history_root, b"occupied").unwrap();
-    let memory = HistoryStore::memory_only(&codex_home, false);
+    let memory = ObservationBuffer::new(None, &codex_home, false);
     let mut store =
         TuiHistoryStore::memory_fallback(memory, vec!["source-aware test fallback".to_string()]);
     let starts_at = UtcTimestamp::from_utc(2026, 8, 30, 9, 0, 0).unwrap();
@@ -12496,6 +12511,7 @@ fn install_project_mapping_fixture(app: &mut App, directory: &Path) -> ProjectMa
         .unwrap();
     app.project_mapping_store = store.clone();
     app.reload_project_mappings();
+    app.settle_settings_io();
     store
 }
 
@@ -12679,6 +12695,7 @@ fn settings_project_mappings_render_and_keyboard_actions_use_explicit_cas() {
     }
 
     assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('j'))));
+    app.settle_settings_io();
     let merged = store.load().unwrap();
     assert_eq!(merged.logical_projects().len(), 1);
     assert_eq!(
@@ -12709,6 +12726,7 @@ fn settings_project_mappings_render_and_keyboard_actions_use_explicit_cas() {
             .project_split_enabled
     );
     assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('x'))));
+    app.settle_settings_io();
     assert!(store.load().unwrap().logical_projects().is_empty());
 }
 
@@ -12747,6 +12765,7 @@ fn settings_project_mapping_rows_and_actions_are_whole_label_clickable() {
             accept.y,
         ),
     ));
+    app.settle_settings_io();
     assert_eq!(store.load().unwrap().logical_projects().len(), 1);
 
     let instance_index = app
@@ -12766,6 +12785,7 @@ fn settings_project_mapping_rows_and_actions_are_whole_label_clickable() {
             split.y,
         ),
     ));
+    app.settle_settings_io();
     let mappings = store.load().unwrap();
     assert_eq!(mappings.logical_projects().len(), 1);
     assert_eq!(
@@ -12799,6 +12819,7 @@ fn settings_unmapped_projects_support_explicit_multi_select_merge_by_keyboard_an
     let mut app = interaction_test_app(0, 0);
     app.project_mapping_store = store.clone();
     app.reload_project_mappings();
+    app.settle_settings_io();
     app.view = View::Settings;
     assert_eq!(app.project_mappings.rows.len(), 2);
     assert!(
@@ -12867,6 +12888,7 @@ fn settings_unmapped_projects_support_explicit_multi_select_merge_by_keyboard_an
             merge.y,
         ),
     ));
+    app.settle_settings_io();
     let mappings = store.load().unwrap();
     assert_eq!(mappings.logical_projects().len(), 1);
     assert_eq!(
@@ -12894,6 +12916,7 @@ fn settings_unmapped_projects_support_explicit_multi_select_merge_by_keyboard_an
         .split_instances(mappings.revision(), &instance_ids)
         .unwrap();
     app.reload_project_mappings();
+    app.settle_settings_io();
     app.selected_setting = app.project_mapping_selection_base();
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('t'))));
@@ -12914,6 +12937,7 @@ fn settings_unmapped_projects_support_explicit_multi_select_merge_by_keyboard_an
     ));
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('m'))));
+    app.settle_settings_io();
     assert_eq!(store.load().unwrap().logical_projects().len(), 1);
 }
 
@@ -12930,6 +12954,8 @@ fn settings_project_mapping_stale_revision_reloads_without_merging() {
         .unwrap();
 
     app.accept_selected_project_merge();
+
+    app.settle_settings_io();
     assert!(store.load().unwrap().logical_projects().is_empty());
     assert_eq!(
         app.project_mappings.mappings.as_ref().unwrap().revision(),
@@ -12961,6 +12987,7 @@ fn settings_project_mapping_merge_without_labels_uses_a_stable_short_instance_id
         .unwrap();
     app.project_mapping_store = store.clone();
     app.reload_project_mappings();
+    app.settle_settings_io();
     app.selected_setting = app.project_mapping_selection_base();
     let proposed = match app.selected_project_mapping_row().unwrap() {
         ProjectMappingSettingsRow::Suggestion { proposed_label, .. } => {
@@ -12976,6 +13003,8 @@ fn settings_project_mapping_merge_without_labels_uses_a_stable_short_instance_id
     );
 
     app.accept_selected_project_merge();
+
+    app.settle_settings_io();
     assert_eq!(
         store.load().unwrap().logical_projects()[0]
             .display_label()
@@ -12992,6 +13021,7 @@ fn settings_project_mapping_load_errors_are_sanitized() {
     let mut app = interaction_test_app(0, 0);
     app.project_mapping_store = ProjectMappingStore::new(blocked.join("project-mappings.json"));
     app.reload_project_mappings();
+    app.settle_settings_io();
     let error = app.project_mappings.error.as_deref().unwrap();
     assert!(error.starts_with("local-state/"));
     assert!(!error.contains("private-project-path"));
@@ -13189,6 +13219,7 @@ fn empty_remote_panel_is_keyboard_and_mouse_reachable_in_wide_and_compact_layout
         }
 
         assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('g'))));
+        app.settle_settings_io();
         assert!(config_store.load().unwrap().auto_sync_enabled());
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('n'))));
@@ -13215,6 +13246,7 @@ fn empty_remote_panel_is_keyboard_and_mouse_reachable_in_wide_and_compact_layout
                 mouse_controls.remote_global.y,
             ),
         ));
+        mouse_app.settle_settings_io();
         assert!(mouse_store.load().unwrap().auto_sync_enabled());
         mouse_terminal
             .draw(|frame| render(frame, &mut mouse_app))
@@ -13289,7 +13321,7 @@ fn dropping_running_remote_action_worker_terminates_and_reaps_its_process_tree()
     });
     let guard = RemoteActionWorkerGuard {
         cancellation,
-        worker: Some(worker),
+        worker,
     };
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -13329,7 +13361,6 @@ fn dropping_running_remote_action_worker_terminates_and_reaps_its_process_tree()
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
 }
 
-#[cfg(unix)]
 #[test]
 fn real_isolated_tui_helper_accepts_its_parent_process_tree_contract() {
     const PROBE_MODE_ENV: &str = "CODEX_USAGE_MONIT_TEST_TUI_HELPER_CONTRACT_PROBE";
@@ -13339,7 +13370,7 @@ fn real_isolated_tui_helper_accepts_its_parent_process_tree_contract() {
         let requested = std::env::var(PROBE_TOKEN_ENV).unwrap();
         assert!(
             crate::remote_transport::tui_process_tree_inheritance_is_authorized(Some(&requested)),
-            "the real child should observe its TUI parent, fresh process group, and matching capability"
+            "the helper must observe its TUI parent, OS containment and matching capability"
         );
         return;
     }
@@ -13364,6 +13395,56 @@ fn real_isolated_tui_helper_accepts_its_parent_process_tree_contract() {
         output.status.success(),
         "real helper contract probe failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn remote_action_rejects_oversized_helper_output() {
+    const FLOOD: &str = "MONIT_TEST_LARGE_TUI_HELPER_OUTPUT";
+    if std::env::var_os(FLOOD).is_some() {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        for _ in 0..513 {
+            if out.write_all(&[b'x'; 8192]).is_err() {
+                return;
+            }
+        }
+        return;
+    }
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "tui::tests::remote_action_rejects_oversized_helper_output",
+        "--nocapture",
+    ])
+    .env(FLOOD, "1");
+    let error = run_cancellable_remote_action_command(cmd, &RemoteActionCancellation::default())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("byte limit"), "{error}");
+}
+
+#[test]
+fn stalled_remote_action_worker_does_not_hold_terminal_shutdown() {
+    let (release, gate) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let cancellation = RemoteActionCancellation::default();
+    let flag = cancellation.clone();
+    let guard = RemoteActionWorkerGuard {
+        cancellation,
+        worker: thread::spawn(move || {
+            // The watchdog also releases a legacy unbounded join on failure.
+            let released = gate.recv_timeout(Duration::from_secs(5)).is_ok();
+            let _ = done.send((released, flag.is_cancelled()));
+        }),
+    };
+    drop(guard);
+    release
+        .send(())
+        .expect("shutdown waited for a stalled worker");
+    assert_eq!(
+        finished.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (true, true)
     );
 }
 
@@ -13501,11 +13582,19 @@ fn remote_ui_parent_traces_user_cancellation_distinctly() {
         }),
         Err("command terminated".to_owned())
     );
+    let cleanup_failure = "remote helper failed: command was cancelled; additional cleanup failure: primary was not reaped";
+    assert!(
+        trace_remote_ui_action(&request, &trace, &cancellation, || Err(
+            cleanup_failure.to_owned()
+        ))
+        .is_err()
+    );
     trace.finish();
 
     let contents = std::fs::read_to_string(trace_path).unwrap();
     assert!(contents.contains("\"outcome\":\"cancelled\""));
     assert!(contents.contains("\"reason\":\"user_cancelled\""));
+    assert!(contents.contains("\"outcome\":\"error\""));
     assert!(!contents.contains("command terminated"));
 }
 
@@ -13666,9 +13755,11 @@ fn settings_shortcuts_are_isolated_to_the_selected_panel_in_wide_and_compact_lay
             wide_controls.remote_global.y,
         ),
     ));
+    app.settle_settings_io();
     assert!(!config_store.load().unwrap().auto_sync_enabled());
     assert_eq!(app.selected_setting, app.project_mapping_selection_base());
     assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('g'))));
+    app.settle_settings_io();
     assert!(!config_store.load().unwrap().auto_sync_enabled());
 
     let api_row = wide_controls.rows[SettingItem::ApiEquivalent.index()];
@@ -13718,6 +13809,7 @@ fn settings_remote_source_policy_is_distinct_clickable_and_uses_offline_cli() {
     history_store.save_source_metadata(&detached).unwrap();
     app.remote_source_history_store = Some(history_store);
     app.reload_remote_sources_with_history(true);
+    app.settle_settings_io();
     assert_eq!(app.remote_sources.history_sources.len(), 2);
     app.view = View::Settings;
     app.selected_setting =
@@ -13863,6 +13955,7 @@ fn settings_remote_source_policy_is_distinct_clickable_and_uses_offline_cli() {
             confirmation.confirm.y,
         ),
     ));
+    app.settle_settings_io();
     let request = app.pending_remote_action.as_ref().unwrap();
     assert_eq!(request.kind, RemoteUiActionKind::Purge);
     assert_eq!(request.host_id, detached_id.as_str());
@@ -13903,6 +13996,7 @@ fn settings_remote_purge_rechecks_that_the_source_is_still_detached() {
     history_store.save_source_metadata(&source).unwrap();
     app.remote_source_history_store = Some(history_store.clone());
     app.reload_remote_sources_with_history(true);
+    app.settle_settings_io();
     app.view = View::Settings;
     app.selected_setting =
         SettingItem::ALL.len() + app.remote_sources.config.as_ref().unwrap().hosts().len();
@@ -13922,6 +14016,8 @@ fn settings_remote_purge_rechecks_that_the_source_is_still_detached() {
         .unwrap();
 
     app.confirm_remote_purge();
+
+    app.settle_settings_io();
     assert!(app.pending_remote_action.is_none());
     assert!(app.remote_purge_confirmation.is_none());
     assert_eq!(
@@ -13944,8 +14040,10 @@ fn settings_remote_keyboard_mutations_persist_and_actions_are_single_host() {
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
 
     assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('g'))));
+    app.settle_settings_io();
     assert!(!config_store.load().unwrap().auto_sync_enabled());
     assert!(!handle_key_event(&mut app, key_event(KeyCode::Char('h'))));
+    app.settle_settings_io();
     assert!(
         !config_store
             .load()
@@ -14166,6 +14264,7 @@ fn settings_remote_mouse_uses_whole_control_and_host_hitboxes() {
             controls.remote_global.y,
         ),
     ));
+    app.settle_settings_io();
     assert!(!config_store.load().unwrap().auto_sync_enabled());
 
     let first_host = controls.remote_hosts[0];
@@ -14290,6 +14389,7 @@ fn settings_remote_add_and_edit_stage_exact_single_host_cli_arguments() {
     app.cycle_remote_editor_field(true);
     app.toggle_remote_editor_content();
     app.submit_remote_editor();
+    app.settle_settings_io();
     let request = app.pending_remote_action.as_ref().unwrap();
     assert_eq!(request.host_id, "new_host");
     assert_eq!(request.config_revision, revision);
@@ -14335,6 +14435,7 @@ fn settings_remote_add_and_edit_stage_exact_single_host_cli_arguments() {
     assert_eq!(editor.ssh_host, "dev-box");
     assert_eq!(editor.agent_executable, DEFAULT_REMOTE_AGENT_EXECUTABLE);
     app.submit_remote_editor();
+    app.settle_settings_io();
     assert!(matches!(
         &app.pending_remote_action.as_ref().unwrap().kind,
         RemoteUiActionKind::Edit {
@@ -14360,6 +14461,8 @@ fn settings_remote_editor_uses_the_shared_field_validation() {
     }
 
     app.submit_remote_editor();
+
+    app.settle_settings_io();
 
     assert!(app.pending_remote_action.is_none());
     assert_eq!(
@@ -14503,6 +14606,7 @@ fn settings_remote_crud_mouse_controls_and_remove_confirmation_work_in_compact_l
             confirmation.confirm.y,
         ),
     );
+    app.settle_settings_io();
     let request = app.pending_remote_action.as_ref().unwrap();
     assert_eq!(request.host_id, "lab");
     assert!(matches!(&request.kind, RemoteUiActionKind::Remove));
@@ -14846,6 +14950,7 @@ fn event_log_tui_initialization_distinguishes_loading_ready_and_unavailable() {
         app.event_log = EventLog::open(Some(path.clone()), LogLevel::Debug, false);
         app.history_initialization_pending = true;
         app.reload_remote_sources();
+        app.settle_settings_io();
         app.observe_diagnostics();
         assert!(app.remote_sources.history_error.is_none());
         // Retry remains loading, while the actual worker failure stays visible.
@@ -14853,6 +14958,7 @@ fn event_log_tui_initialization_distinguishes_loading_ready_and_unavailable() {
             &mut app,
             refresh_worker_failure_completion(RefreshWorkerFailure::Initial),
         );
+        app.settle_settings_io();
         app.observe_diagnostics();
         assert!(app.history_initialization_pending);
         assert!(
@@ -14882,6 +14988,7 @@ fn event_log_tui_initialization_distinguishes_loading_ready_and_unavailable() {
             worker_failure: None,
         };
         apply_refresh_completion(&mut app, completion);
+        app.settle_settings_io();
         app.observe_diagnostics();
         app.observe_diagnostics();
         assert!(!app.history_initialization_pending);
@@ -15011,6 +15118,7 @@ fn event_log_tui_remote_toggle_success_is_state_and_rejections_do_not_depend_on_
     for key in ['g', 'g', 'h', 'h'] {
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         handle_key_event(&mut app, key_event(KeyCode::Char(key)));
+        app.settle_settings_io();
         app.observe_diagnostics();
     }
     let contents = std::fs::read_to_string(&path).unwrap();
@@ -15038,6 +15146,7 @@ fn event_log_tui_remote_toggle_success_is_state_and_rejections_do_not_depend_on_
     app.observe_diagnostics();
     // A subsequent successful state change must clear the rejection.
     app.toggle_remote_global();
+    app.settle_settings_io();
     app.observe_diagnostics();
     let contents = std::fs::read_to_string(path).unwrap();
     let rows: Vec<serde_json::Value> = contents
@@ -15175,6 +15284,8 @@ fn settings_remote_editor_refuses_a_stale_config_revision() {
         .unwrap();
 
     app.submit_remote_editor();
+
+    app.settle_settings_io();
     assert!(app.pending_remote_action.is_none());
     assert!(app.remote_action_running.is_none());
     assert!(
@@ -15257,6 +15368,7 @@ fn remote_health_exposes_fact_containment_after_aggregate_success() {
         )
         .unwrap();
     app.reload_remote_sources();
+    app.settle_settings_io();
 
     for theme in [Theme::Dark, Theme::Light] {
         app.theme = theme;
@@ -15292,6 +15404,7 @@ fn remote_health_exposes_fact_containment_after_aggregate_success() {
         .clear_process_containment_pause("dev", Some(source), now)
         .unwrap();
     app.reload_remote_sources();
+    app.settle_settings_io();
     let mut terminal = Terminal::new(TestBackend::new(180, 16)).unwrap();
     terminal
         .draw(|frame| render_remote_sync_health(frame, frame.area(), &app))
@@ -15319,6 +15432,7 @@ fn remote_health_exposes_independent_fact_failure_and_clears_it_after_recovery()
             .record_fact_sync_outcome("dev", source, now, error)
             .unwrap();
         app.reload_remote_sources();
+        app.settle_settings_io();
         let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
         terminal
             .draw(|frame| render_remote_sync_health(frame, frame.area(), &app))
@@ -15366,6 +15480,7 @@ fn remote_health_does_not_reuse_an_old_pairing_before_durable_reconciliation() {
         )
         .unwrap();
     app.reload_remote_sources();
+    app.settle_settings_io();
 
     assert_eq!(
         health_store.get("dev").unwrap().unwrap().source(),
@@ -15395,7 +15510,7 @@ fn remote_health_reload_detects_service_updates_without_snapshot_changes() {
     let config = config_store.load().unwrap();
     let source = config.host("dev").unwrap().expected_source().unwrap();
 
-    assert!(!app.reload_remote_sources());
+    assert!(!reload_remote_sources_and_settle(&mut app));
     health_store
         .record_failure(
             "dev",
@@ -15405,8 +15520,8 @@ fn remote_health_reload_detects_service_updates_without_snapshot_changes() {
             Some(now + SignedDuration::minutes(5)),
         )
         .unwrap();
-    assert!(app.reload_remote_sources());
-    assert!(!app.reload_remote_sources());
+    assert!(reload_remote_sources_and_settle(&mut app));
+    assert!(!reload_remote_sources_and_settle(&mut app));
 }
 
 #[test]
@@ -15423,7 +15538,7 @@ fn remote_config_busy_reload_keeps_snapshot_and_retries_without_blocking_actions
     };
 
     let holder = config_store.lock_exclusive_for_test().unwrap();
-    assert!(app.reload_remote_sources());
+    assert!(reload_remote_sources_and_settle(&mut app));
     assert_eq!(app.remote_sources.config.as_ref(), Some(&previous));
     assert_eq!(
         app.remote_sources.config_error.as_deref(),
@@ -15437,7 +15552,8 @@ fn remote_config_busy_reload_keeps_snapshot_and_retries_without_blocking_actions
 
     drop(holder);
     app.remote_config_retry_not_before = Some(Instant::now());
-    assert!(app.retry_remote_config_if_due(Instant::now()));
+    app.retry_remote_config_if_due(Instant::now());
+    assert!(app.settle_settings_io());
     assert_eq!(app.remote_sources.config.as_ref(), Some(&previous));
     assert_eq!(app.remote_sources.config_error, None);
     assert_eq!(app.remote_config_retry_not_before, None);
@@ -15463,7 +15579,7 @@ fn other_view_renders_budget_pause_as_distinct_health_state_with_exact_resume() 
             Some(resume_at),
         )
         .unwrap();
-    assert!(app.reload_remote_sources());
+    assert!(reload_remote_sources_and_settle(&mut app));
 
     app.view = View::Health;
     let mut terminal = Terminal::new(TestBackend::new(240, 40)).unwrap();
@@ -15490,10 +15606,10 @@ fn remote_bandwidth_reload_detects_changes_and_renders_soft_hard_resume_times() 
     let mut app = interaction_test_app(0, 0);
     install_remote_sources_fixture(&mut app, directory.path(), now);
 
-    assert!(!app.reload_remote_sources());
+    assert!(!reload_remote_sources_and_settle(&mut app));
     record_remote_bandwidth(&app, "dev", UtcTimestamp::now(), 160 * 1024 * 1024);
-    assert!(app.reload_remote_sources());
-    assert!(!app.reload_remote_sources());
+    assert!(reload_remote_sources_and_settle(&mut app));
+    assert!(!reload_remote_sources_and_settle(&mut app));
     let soft = remote_bandwidth_status(&app, "dev").unwrap();
     assert_eq!(soft.rolling_bytes, Some(160 * 1024 * 1024));
     assert_eq!(soft.soft, RemoteBandwidthThresholdStatus::Paused);
@@ -15524,7 +15640,7 @@ fn remote_bandwidth_reload_detects_changes_and_renders_soft_hard_resume_times() 
     }
 
     record_remote_bandwidth(&app, "dev", UtcTimestamp::now(), 100 * 1024 * 1024);
-    assert!(app.reload_remote_sources());
+    assert!(reload_remote_sources_and_settle(&mut app));
     let hard = remote_bandwidth_status(&app, "dev").unwrap();
     assert_eq!(hard.rolling_bytes, Some(260 * 1024 * 1024));
     assert_eq!(hard.soft, RemoteBandwidthThresholdStatus::Paused);
@@ -15555,7 +15671,7 @@ fn remote_bandwidth_refresh_is_a_read_only_batch_snapshot() {
     // Observing a fresh store must not create even the budget directory or
     // stable lock file.
     assert!(!budget_directory.exists());
-    assert!(!app.reload_remote_sources());
+    assert!(!reload_remote_sources_and_settle(&mut app));
     assert!(!budget_directory.exists());
 
     record_remote_bandwidth(&app, "dev", UtcTimestamp::now(), 8 * 1024);
@@ -15570,9 +15686,9 @@ fn remote_bandwidth_refresh_is_a_read_only_batch_snapshot() {
         .collect::<Vec<_>>();
     before_names.sort();
 
-    assert!(app.reload_remote_sources());
+    assert!(reload_remote_sources_and_settle(&mut app));
     for _ in 0..4 {
-        assert!(!app.reload_remote_sources());
+        assert!(!reload_remote_sources_and_settle(&mut app));
     }
     assert_eq!(
         remote_bandwidth_status(&app, "dev").and_then(|status| status.rolling_bytes),
@@ -15611,7 +15727,7 @@ fn unpaired_remote_bandwidth_uses_only_the_local_host_key() {
     install_remote_sources_fixture(&mut app, directory.path(), UtcTimestamp::now());
 
     record_remote_bandwidth(&app, "lab", UtcTimestamp::now(), 4 * 1024);
-    assert!(app.reload_remote_sources());
+    assert!(reload_remote_sources_and_settle(&mut app));
     let status = remote_bandwidth_status(&app, "lab").expect("unpaired host budget");
     assert_eq!(status.rolling_bytes, Some(4 * 1024));
     assert_eq!(status.soft, RemoteBandwidthThresholdStatus::Ok);
@@ -17083,6 +17199,7 @@ fn settings_quota_merge_control_is_opt_in_clickable_and_keyboard_accessible() {
     store.save_source_metadata(&source).unwrap();
     app.remote_source_history_store = Some(store);
     app.reload_remote_sources_with_history(true);
+    app.settle_settings_io();
     app.view = View::Settings;
     app.selected_setting = SettingItem::ALL.len();
     for theme in [Theme::Dark, Theme::Light] {
@@ -17140,6 +17257,7 @@ fn settings_quota_merge_control_is_opt_in_clickable_and_keyboard_accessible() {
         })
         .unwrap();
     app.reload_remote_sources_with_history(true);
+    app.settle_settings_io();
     let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     handle_key_event(&mut app, key_event(KeyCode::Char('o')));
@@ -17206,6 +17324,7 @@ fn settings_agent_deployment_supports_keyboard_whole_label_click_and_compact_lay
             handle_key_event(&mut app, key_event(KeyCode::Char('a')));
             assert!(!app.remote_update_dialog.as_ref().unwrap().adopt);
             handle_key_event(&mut app, key_event(KeyCode::Enter));
+            app.settle_settings_io();
             let request = app.pending_remote_action.take().unwrap();
             assert_eq!(
                 request.kind,
@@ -17248,6 +17367,7 @@ fn settings_agent_deployment_supports_keyboard_whole_label_click_and_compact_lay
                     confirm.y
                 )
             ));
+            app.settle_settings_io();
             assert_eq!(
                 app.pending_remote_action.take().unwrap().kind,
                 RemoteUiActionKind::Deploy {
@@ -17414,6 +17534,7 @@ fn settings_remote_update_scope_and_adoption_are_explicit_and_whole_label_clicka
             handle_key_event(&mut app, key_event(KeyCode::Char('n')));
             handle_key_event(&mut app, key_event(KeyCode::Char('a')));
             handle_key_event(&mut app, key_event(KeyCode::Enter));
+            app.settle_settings_io();
             let request = app.pending_remote_action.take().unwrap();
             assert_eq!(
                 request.kind,
@@ -17496,6 +17617,7 @@ fn settings_remote_update_rejects_stale_config_and_hides_actions_in_tiny_termina
         .unwrap();
     store.commit(transaction).unwrap();
     app.confirm_remote_update();
+    app.settle_settings_io();
     assert!(app.pending_remote_action.is_none());
     assert!(app.remote_update_dialog.is_none());
     assert!(app.remote_update_scopes.is_empty());

@@ -223,15 +223,6 @@ impl SourceHistoryWriter<'_, '_, '_> {
     ) -> io::Result<V2SummaryBackfillAttempt> {
         self.fenced(|store| sqlite_local::mark_backfill(self, store, completed_at, complete))
     }
-
-    pub fn load_v2_summary_backfill_attempt(&self) -> io::Result<Option<V2SummaryBackfillAttempt>> {
-        self.fenced(|store| {
-            store.load_v2_summary_backfill_attempt(
-                self.redaction_profile(),
-                self.authority.expected_manifest().epoch(),
-            )
-        })
-    }
 }
 
 impl SourceHistoryStore {
@@ -1300,7 +1291,7 @@ mod tests {
                 half_hour_buckets: vec![bucket(starts_at, 10)],
                 ..HistoryObservation::default()
             };
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             let (result, io) = database.measure_io(|| {
                 writer.record_local_observation(
                     identity,
@@ -2057,7 +2048,15 @@ mod tests {
     #[test]
     fn summary_backfill_marker_is_monotonic_and_complete_is_terminal() {
         with_writer(|_identity, history, writer| {
-            assert_eq!(writer.load_v2_summary_backfill_attempt().unwrap(), None);
+            assert_eq!(
+                history
+                    .load_v2_summary_backfill_attempt(
+                        RedactionProfile::Redacted,
+                        writer.authority.expected_manifest().epoch()
+                    )
+                    .unwrap(),
+                None
+            );
             let first = writer
                 .mark_v2_summary_backfill_attempt(at(30, 12, 0), false)
                 .unwrap();
@@ -2066,10 +2065,6 @@ mod tests {
                 .mark_v2_summary_backfill_attempt(at(30, 12, 0), true)
                 .unwrap();
             assert!(complete.complete);
-            assert_eq!(
-                writer.load_v2_summary_backfill_attempt().unwrap(),
-                Some(complete)
-            );
             assert_eq!(
                 history
                     .load_v2_summary_backfill_attempt(
@@ -2150,7 +2145,7 @@ mod tests {
                     format!("injected failure after {stage}")
                 );
 
-                let reopened = SourceHistoryStore::new_sqlite(
+                let reopened = SourceHistoryStore::new(
                     history.state_root().to_owned(),
                     history.profile_id().clone(),
                 );
@@ -2274,7 +2269,7 @@ mod tests {
                     .kind(),
                 io::ErrorKind::NotFound
             );
-            let reopened = SourceHistoryStore::new_sqlite(
+            let reopened = SourceHistoryStore::new(
                 history.state_root().to_owned(),
                 history.profile_id().clone(),
             );
@@ -2347,7 +2342,7 @@ mod tests {
     #[test]
     fn sqlite_observation_rejects_nested_transaction_before_reserving_revision() {
         with_writer(|identity, history, writer| {
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             database
                 .write(|_| {
                     assert_eq!(
@@ -2414,7 +2409,6 @@ mod tests {
             let next_batch = thread::spawn(move || {
                 writing_store
                     .sqlite_database()
-                    .unwrap()
                     .write(|_| {
                         writing_store.record_source_bucket_changes_unfenced(
                             &source,
@@ -2501,7 +2495,6 @@ mod tests {
                 let reader = thread::spawn(move || {
                     reader_store
                         .sqlite_database()
-                        .unwrap()
                         .read(|_| {
                             // Establish the SQLite snapshot after r2 was reserved,
                             // before its data publication. Keep it open through
@@ -2551,7 +2544,6 @@ mod tests {
             assert_eq!(reader.join().unwrap(), (1, 10, 10.0));
             let current = history
                 .sqlite_database()
-                .unwrap()
                 .read(|_| {
                     let stamp = history.load_local_observation_projection_revision(
                         identity,
@@ -2593,7 +2585,7 @@ mod tests {
                     LocalObservationMode::Incremental,
                 )
                 .unwrap();
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             let key = database
                 .namespace(
                     &local_state_directory(history, identity.node_id(), RedactionProfile::Redacted)

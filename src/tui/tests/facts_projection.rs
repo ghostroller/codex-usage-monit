@@ -369,7 +369,7 @@ fn v2_projection_cache_invalidates_for_external_local_remote_facts_and_proof_onl
         unreachable!()
     };
     let fresh = runtime
-        .load_unified_history_since_with_staged_selected(&selection, since)
+        .load_unified_history_since_selected(&selection, since)
         .unwrap()
         .history;
     assert_eq!(completed.history, fresh);
@@ -442,7 +442,7 @@ fn sqlite_fact_projection_stamp_and_active_proof_roll_back_together_then_retry()
         };
         let source_history = runtime.source_history();
         let redaction = runtime.redaction_profile();
-        let database = source_history.sqlite_database().unwrap();
+        let database = source_history.sqlite_database();
         let before = source_history
             .load_active_fact_set(&source, redaction, replica.replica.thread_id())
             .unwrap()

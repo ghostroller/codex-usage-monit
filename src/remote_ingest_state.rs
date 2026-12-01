@@ -455,7 +455,7 @@ pub(crate) fn queue_remote_preview_ingest_retirement(
     source_id: &NodeId,
     writer: &SourceHistoryWriter<'_, '_, '_>,
 ) -> io::Result<RemoteIngestProfileRetirementStatus> {
-    let db = history_database(history_store)?;
+    let db = history_store.sqlite_database();
     validate_ingest_retirement_writer(history_store, writer)?;
     db.write_nowait(|connection| {
         let prefix = sqlite_ingest_source_prefix(
@@ -498,7 +498,7 @@ pub(crate) fn retry_remote_preview_ingest_retirement(
     source_id: &NodeId,
     writer: &SourceHistoryWriter<'_, '_, '_>,
 ) -> io::Result<RemoteIngestProfileRetirementStatus> {
-    let db = history_database(history_store)?;
+    let db = history_store.sqlite_database();
     validate_ingest_retirement_writer(history_store, writer)?;
     db.write_nowait(|connection| {
         let metadata = history_store.load_source_metadata(source_id)?;
@@ -550,7 +550,7 @@ pub(crate) fn purge_remote_ingest_state_for_source(
     source_id: &NodeId,
     writer: &SourceHistoryWriter<'_, '_, '_>,
 ) -> io::Result<RemoteIngestSourcePurgeReport> {
-    let db = history_database(history_store)?;
+    let db = history_store.sqlite_database();
     writer.validate_store_binding(history_store)?;
     db.write_nowait(|connection| {
         let mut report = RemoteIngestSourcePurgeReport::default();
@@ -667,7 +667,7 @@ impl RemoteDeltaIngestStateStore {
     }
 
     fn load_or_create_state(&self) -> io::Result<StoredRemoteDeltaIngestState> {
-        let db = history_database(&self.history_store)?;
+        let db = self.history_store.sqlite_database();
         if db.exists()? {
             let ready = db.read(|connection| {
                 let state: Option<StoredRemoteDeltaIngestState> =
@@ -737,7 +737,7 @@ impl RemoteDeltaIngestStateStore {
     }
 
     fn write_state(&self, state: &StoredRemoteDeltaIngestState) -> io::Result<()> {
-        let db = history_database(&self.history_store)?;
+        let db = self.history_store.sqlite_database();
         self.validate_namespace()?;
         state.validate(&self.binding)?;
         let encoded = serde_json::to_vec(state).map_err(|error| invalid_data(error.to_string()))?;
@@ -1218,7 +1218,7 @@ impl RemoteDeltaIngestSession<'_> {
     fn protected_history_generations(
         &self,
     ) -> io::Result<BTreeSet<SourceHistoryRemoteGenerationId>> {
-        let db = history_database(&self.store.history_store)?;
+        let db = self.store.history_store.sqlite_database();
         db.read(|connection| {
             let states = database::states::<StoredRemoteDeltaIngestState>(
                 connection,
@@ -1407,7 +1407,7 @@ pub fn apply_and_commit_remote_delta_page(
     page: &PreparedRemoteDeltaPage,
     activated_at: UtcTimestamp,
 ) -> io::Result<RemoteDeltaCommitReport> {
-    let db = history_database(&session.store.history_store)?;
+    let db = session.store.history_store.sqlite_database();
     let previous = session.state.clone();
     let result = db.write_nowait(|_| {
         apply_and_commit_remote_delta_page_inner(session, writer, page, activated_at)
@@ -1440,7 +1440,7 @@ pub fn activate_remote_delta_bootstrap(
     writer: &SourceHistoryWriter<'_, '_, '_>,
     activated_at: UtcTimestamp,
 ) -> io::Result<Option<RemoteBootstrapActivationReport>> {
-    let db = history_database(&session.store.history_store)?;
+    let db = session.store.history_store.sqlite_database();
     let previous = session.state.clone();
     let result =
         db.write_nowait(|_| activate_remote_delta_bootstrap_inner(session, writer, activated_at));
@@ -2489,15 +2489,6 @@ fn configure_private_open(options: &mut OpenOptions, _directory: bool) {
     }
 }
 
-fn history_database(store: &SourceHistoryStore) -> io::Result<database::HistoryDatabase> {
-    store.sqlite_database().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "central remote ingestion requires SQLite history",
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
@@ -2872,7 +2863,7 @@ mod tests {
                 .prepare_page(&req, &response, response.observed_at)
                 .unwrap();
             let previous = session.state.clone();
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             database.write(|connection| {
                 connection.execute_batch("CREATE TRIGGER fail_sqlite_live_publication BEFORE INSERT ON history_state WHEN NEW.state_key LIKE '%/remote-live.json' BEGIN SELECT RAISE(ABORT, 'injected live publication failure'); END;").map_err(io::Error::other)?;
             let error = apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 1)).unwrap_err();
@@ -2973,7 +2964,7 @@ mod tests {
                 .active_remote_history_ref(&binding.source.node_id, binding.redaction_profile)
                 .unwrap()
                 .unwrap();
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             let stream = database
                 .read(|connection| {
                     connection
@@ -3111,8 +3102,8 @@ mod tests {
                 .unwrap();
                 assert_eq!(first.namespaces_removed, 1);
                 assert!(source_namespace.is_dir());
-                history_database(history)
-                    .unwrap()
+                history
+                    .sqlite_database()
                     .read(|connection| {
                         assert!(
                             database::state::<StoredRemoteDeltaIngestState>(
@@ -3293,7 +3284,7 @@ mod tests {
                     .unwrap();
                 drop(unchanged);
 
-                let database = history_database(history).unwrap();
+                let database = history.sqlite_database();
                 let live_key = database
                     .namespace(
                         &history
@@ -3531,7 +3522,7 @@ mod tests {
                     .bootstrap_activation_required()
                     .unwrap()
                     .unwrap();
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
                 db.write(|connection| {
                     let key = ingest.sqlite_state_key();
                     connection.execute_batch(&format!("CREATE TRIGGER fail_ingest_activation BEFORE INSERT ON history_state WHEN NEW.state_key = '{key}' BEGIN SELECT RAISE(ABORT, 'injected ingest activation failure'); END;")).map_err(io::Error::other)?;
@@ -3909,7 +3900,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(loaded_bucket_totals(history, &binding), vec![40]);
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
                 let generation_namespace = db
                     .namespace(&history.source_remote_history_generation_directory(
                         &binding.source.node_id,
@@ -4034,7 +4025,7 @@ mod tests {
                     binding.redaction_profile,
                     &source_history_generation(&expired_generation).unwrap(),
                 );
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
                 let generation_key = db
                     .namespace(&expired_directory.join("generation.json"))
                     .unwrap();
@@ -4331,7 +4322,7 @@ mod tests {
                         )
                         .exists()
                 );
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
                 let namespace = db
                     .namespace(
                         &history
@@ -4359,7 +4350,7 @@ mod tests {
         let root = tempdir().unwrap();
         let ingest = store(root.path(), binding_with(1, 1, 60));
         drop(ingest.try_begin().unwrap());
-        let db = history_database(&ingest.history_store).unwrap();
+        let db = ingest.history_store.sqlite_database();
         db.write(|connection| {
             for window in 61..(60 + MAX_BINDING_NAMESPACES_PER_SOURCE as u32) {
                 let binding = binding_with(1, 1, window);
@@ -4665,7 +4656,7 @@ mod tests {
                         &[make_change(1, at(30, 3, 50), 80.0)],
                     )
                     .unwrap();
-                let db = history.sqlite_database().unwrap();
+                let db = history.sqlite_database();
                 let quota_namespace = db
                     .namespace(
                         &history

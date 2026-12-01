@@ -1,36 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-#[cfg(unix)]
-use std::io::Read;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle as _;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt as _;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-#[cfg(windows)]
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-};
 
 use anyhow::{Result, ensure};
 #[cfg(test)]
@@ -61,6 +38,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 mod entity_detail;
 mod geometry;
 mod session_management;
+mod settings_io;
+use settings_io::{MappingChange, SettingsAction, SettingsConfirmation, SettingsIo};
 mod stacked_area;
 mod terminal;
 mod text;
@@ -98,7 +77,7 @@ use crate::domain::{
 use crate::event_log::{EventLog, LogLevel};
 #[cfg(test)]
 use crate::history::{HISTORY_ESTIMATOR_REVISION, HISTORY_PROJECT_BREAKDOWN_REVISION};
-use crate::history::{HistoryData, HistoryObservation, HistoryStore, LOCAL_BUCKET_MINUTES};
+use crate::history::{HistoryData, HistoryObservation, LOCAL_BUCKET_MINUTES, ObservationBuffer};
 use crate::history_application::{
     HistoryProjectionRevision, SummaryBackfillObservation, acquire_runtime_profile_lease,
     apply_runtime_write_metrics, apply_summary_backfill_marker, history_projection_revision,
@@ -110,9 +89,9 @@ use crate::history_ownership::{HistoryOwnershipState, OwnershipManifestStatus};
 use crate::history_profile_lease::HistoryProfileLeaseGuard;
 use crate::history_query::{
     HistoryQueryContext, HistorySourceSelection, HistorySourceSelectionStatus,
-    HistorySourceUnavailableReason, UnifiedHistoryBackend,
+    HistorySourceUnavailableReason,
 };
-use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+use crate::history_runtime::HistoryRuntime;
 use crate::model_catalog::PricingTier;
 use crate::open_config::{OpenConfig, OpenConfigStore};
 use crate::perf::{HistoryMetrics, PerfLog};
@@ -152,7 +131,8 @@ use crate::snapshot::{
 };
 use crate::source_export::LocalSessionDigestEvidence;
 use crate::source_history::{
-    SourceHistoryStore, SourceKind, SourceMetadata, SourceRemoteLiveSnapshot,
+    LocalObservationWriteReport, SourceHistoryStore, SourceKind, SourceMetadata,
+    SourceRemoteLiveSnapshot,
 };
 use crate::source_identity::NodeId;
 use crate::source_model::{LogicalProjectId, ProjectDisplayLabel, ProjectInstanceId};
@@ -216,7 +196,7 @@ const REMOTE_CONFIG_BUSY_RETRY: Duration = Duration::from_millis(250);
 
 enum TuiHistoryBackend {
     Runtime(Box<HistoryRuntime>),
-    MemoryFallback(Box<HistoryStore>),
+    MemoryFallback(Box<ObservationBuffer>),
 }
 
 enum TuiHistoryRuntimePreparation {
@@ -321,7 +301,7 @@ impl TuiHistoryStore {
         store
     }
 
-    fn memory_fallback(store: HistoryStore, setup_warnings: Vec<String>) -> Self {
+    fn memory_fallback(store: ObservationBuffer, setup_warnings: Vec<String>) -> Self {
         Self {
             backend: TuiHistoryBackend::MemoryFallback(Box::new(store)),
             profile_lease: None,
@@ -427,7 +407,7 @@ impl TuiHistoryStore {
             return Ok(RemoteOverviewHistory::default());
         };
         runtime
-            .refresh_active_sqlite_backend()
+            .validate_active_sqlite_receipt()
             .map_err(|error| format!("remote Overview history storage is unavailable: {error}"))?;
         let store = runtime.source_history().clone();
         let mut metadata = store
@@ -572,7 +552,7 @@ impl TuiHistoryStore {
             return Err(error);
         }
         if let TuiHistoryBackend::Runtime(runtime) = &mut self.backend {
-            runtime.refresh_active_sqlite_backend()?;
+            runtime.validate_active_sqlite_receipt()?;
             return runtime_history_write_permitted(runtime);
         }
         Ok(true)
@@ -609,7 +589,7 @@ impl TuiHistoryStore {
         match &mut self.backend {
             TuiHistoryBackend::Runtime(runtime) => runtime.stage_full_observation(observation),
             TuiHistoryBackend::MemoryFallback(store) => {
-                store.stage_full_observation(observation);
+                store.stage(observation);
             }
         }
     }
@@ -629,12 +609,12 @@ impl TuiHistoryStore {
                 }
             }
             TuiHistoryBackend::MemoryFallback(store) => {
-                store.stage_full_observation(observation);
+                store.stage(observation);
             }
         }
     }
 
-    fn flush_staged(&mut self) -> io::Result<Option<HistoryRuntimeWriteReport>> {
+    fn flush_staged(&mut self) -> io::Result<Option<LocalObservationWriteReport>> {
         if !self.validate_runtime_write_authority()? {
             return Ok(None);
         }
@@ -647,7 +627,7 @@ impl TuiHistoryStore {
     fn flush_staged_if_due(
         &mut self,
         interval: Duration,
-    ) -> io::Result<Option<HistoryRuntimeWriteReport>> {
+    ) -> io::Result<Option<LocalObservationWriteReport>> {
         if !self.validate_runtime_write_authority()? {
             return Ok(None);
         }
@@ -662,7 +642,7 @@ impl TuiHistoryStore {
         &mut self,
         from: UtcTimestamp,
         to: UtcTimestamp,
-    ) -> io::Result<Option<HistoryRuntimeWriteReport>> {
+    ) -> io::Result<Option<LocalObservationWriteReport>> {
         if !self.validate_runtime_write_authority()? {
             return Ok(None);
         }
@@ -794,15 +774,12 @@ impl TuiHistoryStore {
             TuiHistoryBackend::Runtime(runtime) => {
                 match query_runtime_history(runtime, selection, since, self.query_context.as_mut())
                 {
-                    Ok(snapshot) => {
-                        let cacheable = snapshot.backend == UnifiedHistoryBackend::V2;
-                        (
-                            snapshot.history,
-                            Some(snapshot.source_selection_status),
-                            None,
-                            cacheable,
-                        )
-                    }
+                    Ok(snapshot) => (
+                        snapshot.history,
+                        Some(snapshot.source_selection_status),
+                        None,
+                        true,
+                    ),
                     Err(error) => {
                         let mut history = HistoryData::default();
                         // Only an all-source failure may expose the in-memory
@@ -885,32 +862,12 @@ impl TuiHistoryStore {
         selection: &HistorySourceSelection,
         since: UtcTimestamp,
     ) -> Option<TuiHistoryProjection> {
-        if matches!(&self.backend, TuiHistoryBackend::Runtime(_)) {
-            // Source-aware history can change when another process completes
-            // a remote sync. Revalidate cached database input revisions rather
-            // than reloading all source records on every
-            // two-second local rollout poll.
-            if self.projection_cache_valid(selection, since, false) {
-                return None;
-            }
-            return Some(self.load_since_with_staged_selected(selection, since));
+        if matches!(&self.backend, TuiHistoryBackend::Runtime(_))
+            && self.projection_cache_valid(selection, since, false)
+        {
+            return None;
         }
-
-        if !matches!(selection, HistorySourceSelection::AllIncluded) {
-            return Some(self.load_since_with_staged_selected(selection, since));
-        }
-        let TuiHistoryBackend::MemoryFallback(store) = &mut self.backend else {
-            unreachable!("the runtime backend returned above")
-        };
-        let mut history = store.reload_since_if_stale_with_staged(since)?;
-        self.merge_setup_warnings(&mut history);
-        normalize_history_warnings(&mut history);
-        Some(TuiHistoryProjection {
-            history,
-            selection: selection.clone(),
-            status: Some(HistorySourceSelectionStatus::Applied),
-            query_error: None,
-        })
+        Some(self.load_since_with_staged_selected(selection, since))
     }
 
     fn mark_summary_backfill_attempt(
@@ -2929,142 +2886,38 @@ struct RemoteUiActionCompletion {
 }
 
 #[derive(Clone, Default)]
-struct RemoteActionCancellation {
-    state: Arc<Mutex<RemoteActionCancellationState>>,
-}
+struct RemoteActionCancellation(Arc<AtomicBool>);
 
-#[derive(Default)]
-struct RemoteActionCancellationState {
-    cancelled: bool,
-    target: Option<RemoteActionProcessTarget>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RemoteActionProcessTarget {
-    #[cfg(unix)]
-    ProcessGroup(libc::pid_t),
-    #[cfg(windows)]
-    Job(usize),
-}
-
-impl RemoteActionProcessTarget {
-    fn terminate(self) -> io::Result<()> {
-        self.terminate_inner(false)
-    }
-
-    #[cfg(unix)]
-    fn terminate_after_observed_exit(self) -> io::Result<()> {
-        self.terminate_inner(true)
-    }
-
-    fn terminate_inner(self, leader_exit_observed: bool) -> io::Result<()> {
-        #[cfg(unix)]
-        let Self::ProcessGroup(process_group) = self;
-        #[cfg(unix)]
-        {
-            if unsafe { libc::kill(-process_group, libc::SIGKILL) } == 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                Ok(())
-            } else if cfg!(target_vendor = "apple")
-                && leader_exit_observed
-                && error.raw_os_error() == Some(libc::EPERM)
-            {
-                // Darwin reports EPERM when an unreaped group leader is the
-                // group's only remaining member. This is safe only after
-                // waitid(WNOWAIT) established that the retained leader exited.
-                Ok(())
-            } else {
-                Err(error)
-            }
-        }
-
-        #[cfg(windows)]
-        let Self::Job(job) = self;
-        #[cfg(windows)]
-        {
-            let _ = leader_exit_observed;
-            let job = job as HANDLE;
-            if unsafe { TerminateJobObject(job, 1) } != 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = leader_exit_observed;
-            let _ = self;
-            Ok(())
-        }
-    }
-}
+const REMOTE_ACTION_TERMINATED: &str = "command terminated";
 
 impl RemoteActionCancellation {
-    fn register(&self, target: RemoteActionProcessTarget) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.cancelled {
-            let _ = target.terminate();
-            false
-        } else {
-            state.target = Some(target);
-            true
-        }
-    }
-
-    fn clear(&self, target: RemoteActionProcessTarget) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.target == Some(target) {
-            state.target = None;
-        }
-    }
-
     fn cancel(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.cancelled = true;
-        if let Some(target) = state.target {
-            let _ = target.terminate();
-        }
+        self.0.store(true, Ordering::Release);
     }
 
     fn is_cancelled(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .cancelled
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn explains(&self, error: &str) -> bool {
+        self.is_cancelled() && error == REMOTE_ACTION_TERMINATED
     }
 }
 
 struct RemoteActionWorkerGuard {
     cancellation: RemoteActionCancellation,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl RemoteActionWorkerGuard {
-    fn finish(mut self) {
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
+    worker: thread::JoinHandle<()>,
 }
 
 impl Drop for RemoteActionWorkerGuard {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        // The worker owns the child and its containment through reap. Allow it
+        // to finish before the executable exits, even after the terminal quits.
+        // A stalled launcher or diagnostic sink must not block restoration.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !self.worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -3341,6 +3194,7 @@ struct App {
     table_columns: UiTableColumns,
     selected_setting: usize,
     remote_sources: RemoteSourcesState,
+    settings_io: SettingsIo,
     remote_config_store: RemotesConfigStore,
     project_mappings: ProjectMappingsSettingsState,
     project_mapping_offset: usize,
@@ -3513,6 +3367,7 @@ impl App {
             table_columns: UiTableColumns::default(),
             selected_setting: 0,
             remote_sources: RemoteSourcesState::default(),
+            settings_io: SettingsIo::default(),
             remote_config_store: RemotesConfigStore::discover(),
             project_mappings: ProjectMappingsSettingsState::default(),
             project_mapping_offset: 0,
@@ -4493,7 +4348,8 @@ impl App {
     }
 
     fn remote_action_idle(&self) -> bool {
-        self.remote_action_running.is_none()
+        !self.settings_io.control_busy()
+            && self.remote_action_running.is_none()
             && self.pending_remote_action.is_none()
             && self.remote_update_dialog.is_none()
             && self.remote_editor.is_none()
@@ -4796,14 +4652,19 @@ impl App {
         };
     }
 
-    fn reload_project_mappings(&mut self) -> bool {
+    fn apply_project_mappings(&mut self, mut state: ProjectMappingsSettingsState) -> bool {
         let selected_key = self
             .selected_project_mapping_row()
             .map(ProjectMappingSettingsRow::selection_key);
         let previous = self.project_mappings.clone();
         let status = self.project_mappings.status.take();
         let selected_instances = self.project_mappings.selected_instances.clone();
-        self.project_mappings = load_project_mappings_settings_state(&self.project_mapping_store);
+        if state.error.is_some() {
+            self.project_mappings.error = state.error.take();
+            self.project_mappings.status = status;
+            return self.project_mappings != previous;
+        }
+        self.project_mappings = state;
         self.project_mappings.status = status;
         let unmapped = self
             .project_mappings
@@ -4854,23 +4715,14 @@ impl App {
         else {
             return;
         };
-        self.project_mappings.status = match self.project_mapping_store.merge_instances(
+        self.submit_settings_action(SettingsAction::Mapping {
             revision,
-            None,
-            Some(proposed_label.clone()),
-            &instance_ids,
-        ) {
-            Ok(_) => Some(format!(
-                "Merged {} instances as {}",
-                instance_ids.len(),
-                proposed_label.as_str()
-            )),
-            Err(error) => Some(format!(
-                "Project merge failed ({})",
-                io_error_category(&error)
-            )),
-        };
-        self.reload_project_mappings();
+            instance_ids,
+            change: MappingChange::Merge {
+                label: proposed_label,
+                manual: false,
+            },
+        });
     }
 
     fn toggle_selected_project_instance(&mut self) {
@@ -4914,26 +4766,14 @@ impl App {
                 return;
             }
         };
-        let member_count = instance_ids.len();
-        self.project_mappings.status = match self.project_mapping_store.merge_instances(
+        self.submit_settings_action(SettingsAction::Mapping {
             revision,
-            None,
-            Some(label.clone()),
-            &instance_ids,
-        ) {
-            Ok(_) => {
-                self.project_mappings.selected_instances.clear();
-                Some(format!(
-                    "Merged {member_count} selected instances as {}",
-                    label.as_str()
-                ))
-            }
-            Err(error) => Some(format!(
-                "Manual project merge failed ({})",
-                io_error_category(&error)
-            )),
-        };
-        self.reload_project_mappings();
+            instance_ids,
+            change: MappingChange::Merge {
+                label,
+                manual: true,
+            },
+        });
     }
 
     fn split_selected_project_mapping(&mut self) {
@@ -4951,24 +4791,19 @@ impl App {
             ProjectMappingSettingsRow::Suggestion { .. }
             | ProjectMappingSettingsRow::UnmappedInstance { .. } => return,
         };
-        self.project_mappings.status = match self
-            .project_mapping_store
-            .split_instances(revision, &instance_ids)
-        {
-            Ok(_) => Some(format!("Split {} mapped instance(s)", instance_ids.len())),
-            Err(error) => Some(format!(
-                "Project split failed ({})",
-                io_error_category(&error)
-            )),
-        };
-        self.reload_project_mappings();
+        self.submit_settings_action(SettingsAction::Mapping {
+            revision,
+            instance_ids,
+            change: MappingChange::Split,
+        });
     }
 
-    fn reload_remote_sources(&mut self) -> bool {
-        self.reload_remote_sources_with_history(false)
-    }
-
-    fn reload_remote_sources_with_history(&mut self, force_history: bool) -> bool {
+    fn apply_remote_sources(
+        &mut self,
+        mut reloaded: RemoteSourcesState,
+        config_busy: bool,
+        refreshed_history: bool,
+    ) -> bool {
         let selected_host = self.selected_remote_host_id();
         let selected_source = self
             .selected_detached_remote_source()
@@ -4977,30 +4812,21 @@ impl App {
             .selected_project_mapping_row()
             .map(ProjectMappingSettingsRow::selection_key);
         let now = Instant::now();
-        let refresh_history = force_history
-            || self.last_remote_source_metadata_reload.is_none_or(|last| {
-                now.saturating_duration_since(last) >= REMOTE_SOURCE_METADATA_REFRESH_INTERVAL
-            });
-        let (mut reloaded, config_busy) = load_remote_sources_state(
-            &self.remote_config_store,
-            self.remote_health_store.as_ref(),
-            self.remote_bandwidth_store.as_ref(),
-            self.remote_sources.config.as_ref(),
-            UtcTimestamp::now(),
-        );
         self.remote_config_retry_not_before =
             config_busy.then(|| now.checked_add(REMOTE_CONFIG_BUSY_RETRY).unwrap_or(now));
-        if self.history_initialization_pending {
-            // A missing store before the first worker completion means loading.
-            // Do not publish an unavailable warning to either the UI or log.
-            reloaded.history_error = None;
-        } else if refresh_history {
-            (reloaded.history_sources, reloaded.history_error) =
-                load_remote_history_sources(self.remote_source_history_store.as_ref());
+        if refreshed_history {
+            if reloaded.history_error.is_some() {
+                reloaded
+                    .history_sources
+                    .clone_from(&self.remote_sources.history_sources);
+            }
             self.last_remote_source_metadata_reload = Some(now);
         } else {
             reloaded.history_sources = self.remote_sources.history_sources.clone();
             reloaded.history_error = self.remote_sources.history_error.clone();
+        }
+        if reloaded.health_error.is_some() {
+            reloaded.health.clone_from(&self.remote_sources.health);
         }
         let changed = reloaded != self.remote_sources;
         self.remote_sources = reloaded;
@@ -5043,16 +4869,6 @@ impl App {
         changed
     }
 
-    fn retry_remote_config_if_due(&mut self, now: Instant) -> bool {
-        if self
-            .remote_config_retry_not_before
-            .is_none_or(|retry_at| now < retry_at)
-        {
-            return false;
-        }
-        self.reload_remote_sources()
-    }
-
     fn update_remote_config(&mut self, mutation: RemotesConfigMutation, label: &str) {
         let Some(config) = self.remote_sources.config.as_ref() else {
             self.remote_action_status = Some(RemoteActionStatus::Rejected(
@@ -5060,26 +4876,11 @@ impl App {
             ));
             return;
         };
-        match self
-            .remote_config_store
-            .update(config.config_revision(), mutation)
-        {
-            Ok(updated) => {
-                self.remote_sources.config = Some(updated);
-                self.remote_sources.config_error = None;
-                self.remote_action_status = Some(RemoteActionStatus::State(label.to_owned()));
-            }
-            Err(error) => {
-                self.remote_action_status = Some(RemoteActionStatus::Rejected(format!(
-                    "Remote config update failed ({})",
-                    io_error_category(&error)
-                )));
-                self.reload_remote_sources();
-            }
-        }
-        self.selected_setting = self
-            .selected_setting
-            .min(self.settings_selection_count().saturating_sub(1));
+        self.submit_settings_action(SettingsAction::Config {
+            revision: config.config_revision(),
+            mutation,
+            label: label.to_owned(),
+        });
     }
 
     fn begin_remote_add(&mut self) {
@@ -5146,6 +4947,7 @@ impl App {
     }
 
     fn cancel_remote_editor(&mut self) {
+        self.settings_io.dialog_generation = self.settings_io.dialog_generation.wrapping_add(1);
         self.remote_editor = None;
         self.remote_editor_hitbox = None;
     }
@@ -5305,35 +5107,24 @@ impl App {
         }
     }
 
-    fn validate_remote_editor(&self, editor: &RemoteEditorState) -> Result<(), String> {
-        validate_remote_host_input(&editor.host_id, &editor.ssh_host, &editor.agent_executable)?;
-        let current = self.remote_config_store.load().map_err(|error| {
-            format!("Remote config unavailable ({})", io_error_category(&error))
-        })?;
-        if current.config_revision() != editor.config_revision {
-            return Err("Remote config changed; cancel and reopen this editor".to_owned());
-        }
-        match editor.mode {
-            RemoteEditorMode::Add if current.host(&editor.host_id).is_some() => {
-                Err("That host ID is already configured".to_owned())
-            }
-            RemoteEditorMode::Edit if current.host(&editor.host_id).is_none() => {
-                Err("This host was removed; cancel and reopen the editor".to_owned())
-            }
-            _ => Ok(()),
-        }
-    }
-
     fn submit_remote_editor(&mut self) {
         let Some(editor) = self.remote_editor.clone() else {
             return;
         };
-        if let Err(error) = self.validate_remote_editor(&editor) {
+        if let Err(error) =
+            validate_remote_host_input(&editor.host_id, &editor.ssh_host, &editor.agent_executable)
+        {
             if let Some(current) = self.remote_editor.as_mut() {
                 current.validation_error = Some(error);
             }
             return;
         }
+        self.submit_settings_action(SettingsAction::Confirm(SettingsConfirmation::Editor(
+            editor,
+        )));
+    }
+
+    fn queue_validated_editor(&mut self, editor: RemoteEditorState) {
         let kind = match editor.mode {
             RemoteEditorMode::Add => RemoteUiActionKind::Add {
                 ssh_host: editor.ssh_host,
@@ -5375,6 +5166,7 @@ impl App {
     }
 
     fn cancel_remote_update(&mut self) {
+        self.settings_io.dialog_generation = self.settings_io.dialog_generation.wrapping_add(1);
         self.remote_update_dialog = None;
         self.remote_update_hitbox = None;
     }
@@ -5399,19 +5191,12 @@ impl App {
         let Some(dialog) = self.remote_update_dialog.clone() else {
             return;
         };
-        // Capture the dialog's host and revision, not a possibly changed row selection.
-        let current = self.remote_config_store.load();
-        if !current.as_ref().is_ok_and(|config| {
-            config.config_revision() == dialog.config_revision
-                && config.host(&dialog.host_id).is_some()
-        }) {
-            self.cancel_remote_update();
-            self.remote_action_status = Some(RemoteActionStatus::Rejected(
-                "Remote config changed or unavailable; update was not started".to_owned(),
-            ));
-            self.reload_remote_sources();
-            return;
-        }
+        self.submit_settings_action(SettingsAction::Confirm(SettingsConfirmation::Update(
+            dialog,
+        )));
+    }
+
+    fn queue_validated_update(&mut self, dialog: RemoteUpdateDialog) {
         self.remote_update_scopes
             .insert(dialog.host_id.clone(), dialog.scope);
         self.cancel_remote_update();
@@ -5453,6 +5238,7 @@ impl App {
     }
 
     fn cancel_remote_remove_confirmation(&mut self) {
+        self.settings_io.dialog_generation = self.settings_io.dialog_generation.wrapping_add(1);
         self.remote_remove_confirmation = None;
         self.remote_remove_confirmation_hitbox = None;
     }
@@ -5461,33 +5247,9 @@ impl App {
         let Some(confirmation) = self.remote_remove_confirmation.clone() else {
             return;
         };
-        let current = match self.remote_config_store.load() {
-            Ok(current) => current,
-            Err(error) => {
-                self.remote_action_status = Some(RemoteActionStatus::Rejected(format!(
-                    "Remote config unavailable ({})",
-                    io_error_category(&error)
-                )));
-                self.cancel_remote_remove_confirmation();
-                return;
-            }
-        };
-        if current.config_revision() != confirmation.config_revision
-            || current.host(&confirmation.host_id).is_none()
-        {
-            self.remote_action_status = Some(RemoteActionStatus::Rejected(
-                "Remote config changed; remove was not started".to_owned(),
-            ));
-            self.cancel_remote_remove_confirmation();
-            self.reload_remote_sources();
-            return;
-        }
-        self.cancel_remote_remove_confirmation();
-        self.queue_remote_action(
-            RemoteUiActionKind::Remove,
-            confirmation.host_id,
-            confirmation.config_revision,
-        );
+        self.submit_settings_action(SettingsAction::Confirm(SettingsConfirmation::Remove(
+            confirmation,
+        )));
     }
 
     fn begin_remote_purge_confirmation(&mut self) {
@@ -5507,6 +5269,7 @@ impl App {
     }
 
     fn cancel_remote_purge_confirmation(&mut self) {
+        self.settings_io.dialog_generation = self.settings_io.dialog_generation.wrapping_add(1);
         self.remote_purge_confirmation = None;
         self.remote_purge_confirmation_hitbox = None;
     }
@@ -5515,30 +5278,9 @@ impl App {
         let Some(confirmation) = self.remote_purge_confirmation.clone() else {
             return;
         };
-        self.reload_remote_sources_with_history(true);
-        let still_detached = self
-            .remote_sources
-            .history_sources
-            .iter()
-            .any(|source| source.source_id() == &confirmation.source_id && source.detached());
-        if !still_detached {
-            self.remote_action_status = Some(RemoteActionStatus::Rejected(
-                "Source changed; purge was not started".to_owned(),
-            ));
-            self.cancel_remote_purge_confirmation();
-            return;
-        }
-        let config_revision = self
-            .remote_sources
-            .config
-            .as_ref()
-            .map_or(0, RemotesConfig::config_revision);
-        self.cancel_remote_purge_confirmation();
-        self.queue_remote_action(
-            RemoteUiActionKind::Purge,
-            confirmation.source_id.to_string(),
-            config_revision,
-        );
+        self.submit_settings_action(SettingsAction::Confirm(SettingsConfirmation::Purge(
+            confirmation,
+        )));
     }
 
     fn queue_remote_action(
@@ -5552,6 +5294,9 @@ impl App {
                 "Another remote operation is still running".to_owned(),
             ));
             return;
+        }
+        if matches!(&kind, RemoteUiActionKind::Add { .. }) {
+            self.settings_io.add_selection = Some((self.selected_setting, self.view));
         }
         let label = kind.label();
         let request = RemoteUiActionRequest {
@@ -5731,21 +5476,27 @@ impl App {
         if self.pending_remote_action.as_ref() == Some(&completion.request) {
             self.pending_remote_action = None;
         }
+        if matches!(&completion.request.kind, RemoteUiActionKind::Add { .. }) {
+            if matches!(
+                completion.result,
+                Ok(RemoteUiActionOutcome::Complete | RemoteUiActionOutcome::CompleteWithDetails(_))
+            ) {
+                // The Add shortcut flow hands the next keystroke to the saved host.
+                // Publish success only after its selectable row is in the same frame.
+                self.settings_io.add_completion = Some(completion);
+                self.reload_remote_sources_with_history(true);
+                return;
+            }
+            self.settings_io.add_selection = None;
+        }
+        self.reload_remote_sources_with_history(true);
+        self.finish_remote_action(completion);
+    }
+
+    fn finish_remote_action(&mut self, completion: RemoteUiActionCompletion) {
         let refresh_history =
             completion.result.is_ok() && completion.request.kind.may_change_history_projection();
         self.remote_action_running = None;
-        self.reload_remote_sources_with_history(true);
-        if completion.result.is_ok()
-            && matches!(&completion.request.kind, RemoteUiActionKind::Add { .. })
-            && let Some(index) = self.remote_sources.config.as_ref().and_then(|config| {
-                config
-                    .hosts()
-                    .iter()
-                    .position(|host| host.id() == completion.request.host_id)
-            })
-        {
-            self.selected_setting = SettingItem::ALL.len() + index;
-        }
         let succeeded = matches!(
             &completion.result,
             Ok(RemoteUiActionOutcome::Complete | RemoteUiActionOutcome::CompleteWithDetails(_))
@@ -9327,6 +9078,7 @@ fn run_with_theme_override(config: CollectConfig, theme_override: Option<Theme>)
             terminal_input: &terminal_input,
         },
     );
+    app.settings_io.stop();
     let cursor_result = terminal.show_cursor();
     drop(guard);
     termination.mark_terminal_restored();
@@ -9501,7 +9253,7 @@ fn tui_history_store_from_binding(
             ),
         },
         Err(error) => TuiHistoryStore::memory_fallback(
-            HistoryStore::memory_only(&config.codex_home, config.redact_content),
+            ObservationBuffer::new(None, &config.codex_home, config.redact_content),
             vec![format!(
                 "source-aware history runtime unavailable; showing only this process's collected history in a read-only memory view; no history will be persisted until the source-aware state is repaired: {error}"
             )],
@@ -9536,7 +9288,7 @@ fn prepare_tui_history_runtime(
             if manifest.state() == HistoryOwnershipState::V2Active
                 && manifest.is_sqlite_backend() =>
         {
-            if let Err(error) = runtime.refresh_active_sqlite_backend() {
+            if let Err(error) = runtime.validate_active_sqlite_receipt() {
                 warnings.push(format!(
                     "active history storage could not be verified: {error}"
                 ));
@@ -9564,7 +9316,7 @@ fn prepare_tui_history_runtime(
                 Ok(OwnershipManifestStatus::Initialized(manifest))
                     if manifest.state() == HistoryOwnershipState::V2Active && manifest.is_sqlite_backend()
             ) {
-                if let Err(error) = runtime.refresh_active_sqlite_backend() {
+                if let Err(error) = runtime.validate_active_sqlite_receipt() {
                     warnings.push(format!(
                         "active history storage could not be verified: {error}"
                     ));
@@ -9706,12 +9458,12 @@ enum TuiHistoryCacheEffect {
 }
 
 fn tui_history_cache_effect(
-    write_result: &io::Result<Option<HistoryRuntimeWriteReport>>,
+    write_result: &io::Result<Option<LocalObservationWriteReport>>,
 ) -> TuiHistoryCacheEffect {
     match write_result {
         Ok(None) => TuiHistoryCacheEffect::Preserve,
         Err(_) => TuiHistoryCacheEffect::Invalidate,
-        Ok(Some(HistoryRuntimeWriteReport::V2(report))) => {
+        Ok(Some(report)) => {
             let shards_written = report
                 .account
                 .shards_written
@@ -9730,10 +9482,10 @@ fn tui_history_cache_effect(
 
 fn append_tui_history_write_trace_fields(
     fields: TraceFields,
-    write_result: &io::Result<Option<HistoryRuntimeWriteReport>>,
+    write_result: &io::Result<Option<LocalObservationWriteReport>>,
 ) -> TraceFields {
     match write_result {
-        Ok(Some(HistoryRuntimeWriteReport::V2(report))) => fields
+        Ok(Some(report)) => fields
             .label("writeBackend", "v2")
             .usize("accountShardsWritten", report.account.shards_written)
             .usize("accountShardsSkipped", report.account.shards_skipped)
@@ -10171,6 +9923,7 @@ fn apply_refresh_completion_at(
     {
         refresh_changed = true;
     }
+    let received_source_state = completion.history_source_state.is_some();
     if let Some(source_state) = completion.history_source_state {
         app.history_local_source_id = source_state.local_source_id;
         app.history_remote_sources = source_state.remote_sources;
@@ -10198,7 +9951,7 @@ fn apply_refresh_completion_at(
     if let Some(failure) = completion.worker_failure {
         refresh_changed |= app.record_refresh_worker_failure(failure, now, observed_at);
     }
-    refresh_changed |= app.reload_remote_sources();
+    app.reload_remote_sources_with_history(received_source_state);
     if initialization_completed {
         let source_aware = app.remote_source_history_store.is_some();
         app.event_log.lifecycle(
@@ -10402,6 +10155,8 @@ fn run_loop(
     let mut redraw_reasons = RedrawReasons::default();
     let mut refresh_worker = RefreshWorker::default();
     let mut remote_action_worker: Option<RemoteActionWorkerGuard> = None;
+    // Cancel queued writes and lock waits before dropping any process worker on every exit.
+    let _cancel_settings = app.settings_io.cancel_on_exit();
     loop {
         if context.termination.is_requested() {
             refresh_worker.detach();
@@ -10423,9 +10178,7 @@ fn run_loop(
             redraw_reasons.insert(RedrawReasons::RESUME);
         }
         while let Ok(completion) = context.remote_receiver.try_recv() {
-            if let Some(worker) = remote_action_worker.take() {
-                worker.finish();
-            }
+            drop(remote_action_worker.take());
             app.apply_remote_action_completion(completion);
             app.observe_diagnostics();
             redraw_reasons.insert(RedrawReasons::NOTICE);
@@ -10443,7 +10196,8 @@ fn run_loop(
         if app.poll_entity_detail() {
             redraw_reasons.insert(RedrawReasons::SNAPSHOT);
         }
-        if app.retry_remote_config_if_due(Instant::now()) {
+        app.retry_remote_config_if_due(Instant::now());
+        if app.poll_settings_io() {
             redraw_reasons.insert(RedrawReasons::SNAPSHOT);
         }
 
@@ -10555,7 +10309,7 @@ fn run_loop(
             });
             remote_action_worker = Some(RemoteActionWorkerGuard {
                 cancellation,
-                worker: Some(worker),
+                worker,
             });
         }
 
@@ -11310,10 +11064,14 @@ fn next_run_loop_poll_timeout(app: &App, now: Instant, account_refresh_enabled: 
     }
     if !app.launching_threads.is_empty()
         || app.remote_action_running.is_some()
+        || app.settings_io.busy()
         || app.entity_detail_loading()
         || app.session_delete_busy()
     {
         timeout = timeout.min(BACKGROUND_CHANNEL_POLL);
+    }
+    if let Some(retry_at) = app.settings_io.mapping_retry_at {
+        timeout = timeout.min(retry_at.saturating_duration_since(now));
     }
     if let Some(retry_at) = app.remote_config_retry_not_before {
         timeout = timeout.min(retry_at.saturating_duration_since(now));
@@ -11462,14 +11220,17 @@ fn project_merge_evidence(suggestion: &ProjectMergeSuggestion) -> (String, Strin
 
 fn load_project_mappings_settings_state(
     store: &ProjectMappingStore,
-) -> ProjectMappingsSettingsState {
+) -> (ProjectMappingsSettingsState, bool) {
     let mappings = match store.load_or_create() {
         Ok(mappings) => mappings,
         Err(error) => {
-            return ProjectMappingsSettingsState {
-                error: Some(format!("local-state/{}", io_error_category(&error))),
-                ..ProjectMappingsSettingsState::default()
-            };
+            return (
+                ProjectMappingsSettingsState {
+                    error: Some(format!("local-state/{}", io_error_category(&error))),
+                    ..ProjectMappingsSettingsState::default()
+                },
+                error.kind() == io::ErrorKind::WouldBlock,
+            );
         }
     };
     let projection = mappings.projection();
@@ -11534,13 +11295,16 @@ fn load_project_mappings_settings_state(
             source_label,
         });
     }
-    ProjectMappingsSettingsState {
-        mappings: Some(mappings),
-        rows,
-        selected_instances: BTreeSet::new(),
-        error: None,
-        status: None,
-    }
+    (
+        ProjectMappingsSettingsState {
+            mappings: Some(mappings),
+            rows,
+            selected_instances: BTreeSet::new(),
+            error: None,
+            status: None,
+        },
+        false,
+    )
 }
 
 fn load_remote_sources_state(
@@ -11564,22 +11328,25 @@ fn load_remote_sources_state(
         ),
     };
     let (history_sources, history_error) = (Vec::new(), None);
-    let (health, health_error) = match health_store {
+    let (health, health_error, health_busy) = match health_store {
         Some(store) => match store.list() {
-            Ok(health) => (health, None),
+            Ok(health) => (health, None, false),
             Err(error) => (
                 Vec::new(),
                 Some(format!("local-state/{}", io_error_category(&error))),
+                error.kind() == io::ErrorKind::WouldBlock,
             ),
         },
         None => (
             Vec::new(),
             Some("remote sync state directory is unavailable".to_owned()),
+            false,
         ),
     };
-    let bandwidth = config.as_ref().map_or_else(Vec::new, |config| {
-        load_remote_bandwidth_statuses(config, bandwidth_store, now)
-    });
+    let (bandwidth, bandwidth_busy) = config.as_ref().map_or_else(
+        || (Vec::new(), false),
+        |config| load_remote_bandwidth_statuses(config, bandwidth_store, now),
+    );
     (
         RemoteSourcesState {
             config,
@@ -11590,7 +11357,7 @@ fn load_remote_sources_state(
             history_error,
             health_error,
         },
-        config_busy,
+        config_busy || health_busy || bandwidth_busy,
     )
 }
 
@@ -11636,15 +11403,18 @@ fn load_remote_bandwidth_statuses(
     config: &RemotesConfig,
     store: Option<&RemoteBandwidthBudgetStore>,
     now: UtcTimestamp,
-) -> Vec<RemoteBandwidthHostStatus> {
+) -> (Vec<RemoteBandwidthHostStatus>, bool) {
     let Some(store) = store else {
-        return config
-            .hosts()
-            .iter()
-            .map(|host| {
-                unavailable_remote_bandwidth_host_status(host.id(), "local-state/unavailable")
-            })
-            .collect();
+        return (
+            config
+                .hosts()
+                .iter()
+                .map(|host| {
+                    unavailable_remote_bandwidth_host_status(host.id(), "local-state/unavailable")
+                })
+                .collect(),
+            false,
+        );
     };
     let sources = config
         .hosts()
@@ -11662,55 +11432,61 @@ fn load_remote_bandwidth_statuses(
             Ok(checks) => checks,
             Err(error) => {
                 let category = format!("local-state/{}", io_error_category(&error));
-                return config
-                    .hosts()
-                    .iter()
-                    .map(|host| unavailable_remote_bandwidth_host_status(host.id(), &category))
-                    .collect();
+                return (
+                    config
+                        .hosts()
+                        .iter()
+                        .map(|host| unavailable_remote_bandwidth_host_status(host.id(), &category))
+                        .collect(),
+                    error.kind() == io::ErrorKind::WouldBlock,
+                );
             }
         };
-    config
-        .hosts()
-        .iter()
-        .zip(checks)
-        .map(|(host, check)| match check {
-            Ok(usage) => RemoteBandwidthHostStatus {
-                host_id: host.id().to_owned(),
-                rolling_bytes: Some(usage.rolling_bytes()),
-                soft: RemoteBandwidthThresholdStatus::Ok,
-                hard: RemoteBandwidthThresholdStatus::Ok,
-                resume_at: None,
-                error: None,
-            },
-            Err(pause) => {
-                let rolling_bytes = pause.usage().rolling_bytes();
-                let hard_paused = pause.level() == RemoteBandwidthBudgetLevel::Hard;
-                let soft = if pause.level() == RemoteBandwidthBudgetLevel::Soft
-                    || rolling_bytes >= REMOTE_BANDWIDTH_SOFT_LIMIT_BYTES
-                {
-                    RemoteBandwidthThresholdStatus::Paused
-                } else if hard_paused {
-                    // Clock/capacity anomalies can pause the hard policy
-                    // without proving anything about the byte soft threshold.
-                    RemoteBandwidthThresholdStatus::Unknown
-                } else {
-                    RemoteBandwidthThresholdStatus::Ok
-                };
-                RemoteBandwidthHostStatus {
+    (
+        config
+            .hosts()
+            .iter()
+            .zip(checks)
+            .map(|(host, check)| match check {
+                Ok(usage) => RemoteBandwidthHostStatus {
                     host_id: host.id().to_owned(),
-                    rolling_bytes: Some(rolling_bytes),
-                    soft,
-                    hard: if hard_paused {
+                    rolling_bytes: Some(usage.rolling_bytes()),
+                    soft: RemoteBandwidthThresholdStatus::Ok,
+                    hard: RemoteBandwidthThresholdStatus::Ok,
+                    resume_at: None,
+                    error: None,
+                },
+                Err(pause) => {
+                    let rolling_bytes = pause.usage().rolling_bytes();
+                    let hard_paused = pause.level() == RemoteBandwidthBudgetLevel::Hard;
+                    let soft = if pause.level() == RemoteBandwidthBudgetLevel::Soft
+                        || rolling_bytes >= REMOTE_BANDWIDTH_SOFT_LIMIT_BYTES
+                    {
                         RemoteBandwidthThresholdStatus::Paused
+                    } else if hard_paused {
+                        // Clock/capacity anomalies can pause the hard policy
+                        // without proving anything about the byte soft threshold.
+                        RemoteBandwidthThresholdStatus::Unknown
                     } else {
                         RemoteBandwidthThresholdStatus::Ok
-                    },
-                    resume_at: pause.resume_at(),
-                    error: None,
+                    };
+                    RemoteBandwidthHostStatus {
+                        host_id: host.id().to_owned(),
+                        rolling_bytes: Some(rolling_bytes),
+                        soft,
+                        hard: if hard_paused {
+                            RemoteBandwidthThresholdStatus::Paused
+                        } else {
+                            RemoteBandwidthThresholdStatus::Ok
+                        },
+                        resume_at: pause.resume_at(),
+                        error: None,
+                    }
                 }
-            }
-        })
-        .collect()
+            })
+            .collect(),
+        false,
+    )
 }
 
 fn io_error_category(error: &io::Error) -> &'static str {
@@ -11723,258 +11499,16 @@ fn io_error_category(error: &io::Error) -> &'static str {
     }
 }
 
-#[cfg(unix)]
-struct RemoteActionProcessTree {
-    process_group: libc::pid_t,
-}
-
-#[cfg(unix)]
-fn configure_remote_action_process_tree(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-#[cfg(unix)]
-fn attach_remote_action_process_tree(child: &mut Child) -> io::Result<RemoteActionProcessTree> {
-    Ok(RemoteActionProcessTree {
-        process_group: child.id() as libc::pid_t,
-    })
-}
-
-#[cfg(unix)]
-impl RemoteActionProcessTree {
-    fn target(&self) -> RemoteActionProcessTarget {
-        RemoteActionProcessTarget::ProcessGroup(self.process_group)
-    }
-}
-
-#[cfg(windows)]
-struct RemoteActionProcessTree {
-    job: HANDLE,
-}
-
-#[cfg(windows)]
-fn configure_remote_action_process_tree(command: &mut Command) {
-    command.creation_flags(CREATE_SUSPENDED);
-}
-
-#[cfg(windows)]
-fn attach_remote_action_process_tree(child: &mut Child) -> io::Result<RemoteActionProcessTree> {
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    } == 0
-    {
-        let error = io::Error::last_os_error();
-        unsafe { CloseHandle(job) };
-        return Err(error);
-    }
-    if unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast()) } == 0 {
-        let error = io::Error::last_os_error();
-        unsafe { CloseHandle(job) };
-        return Err(error);
-    }
-    let tree = RemoteActionProcessTree { job };
-    resume_remote_action_child(child)?;
-    Ok(tree)
-}
-
-#[cfg(windows)]
-fn resume_remote_action_child(child: &Child) -> io::Result<()> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let result = (|| {
-        let mut entry = THREADENTRY32 {
-            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-            ..THREADENTRY32::default()
-        };
-        let mut has_entry = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-        let mut resumed = 0_usize;
-        while has_entry {
-            if entry.th32OwnerProcessID == child.id() {
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if thread.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                let resume_result = unsafe { ResumeThread(thread) };
-                unsafe { CloseHandle(thread) };
-                if resume_result == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                resumed = resumed.saturating_add(1);
-            }
-            has_entry = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-        }
-        if resumed == 0 {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "could not find the suspended remote action thread",
-            ))
-        } else {
-            Ok(())
-        }
-    })();
-    unsafe { CloseHandle(snapshot) };
-    result
-}
-
-#[cfg(windows)]
-impl RemoteActionProcessTree {
-    fn target(&self) -> RemoteActionProcessTarget {
-        RemoteActionProcessTarget::Job(self.job as usize)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for RemoteActionProcessTree {
-    fn drop(&mut self) {
-        if !self.job.is_null() {
-            unsafe { CloseHandle(self.job) };
-            self.job = std::ptr::null_mut();
-        }
-    }
-}
-
 fn run_cancellable_remote_action_command(
     mut command: Command,
     cancellation: &RemoteActionCancellation,
 ) -> io::Result<Output> {
-    configure_remote_action_process_tree(&mut command);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    let process_tree = match attach_remote_action_process_tree(&mut child) {
-        Ok(process_tree) => process_tree,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
-    let target = process_tree.target();
-    cancellation.register(target);
-    wait_for_remote_action_output(child, target, cancellation)
-}
-
-#[cfg(unix)]
-fn wait_for_remote_action_output(
-    mut child: Child,
-    target: RemoteActionProcessTarget,
-    cancellation: &RemoteActionCancellation,
-) -> io::Result<Output> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("remote action stdout pipe is unavailable"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("remote action stderr pipe is unavailable"))?;
-    let stdout_worker = thread::spawn(move || read_remote_action_pipe(stdout));
-    let stderr_worker = thread::spawn(move || read_remote_action_pipe(stderr));
-
-    // Keep the exited leader waitable until every possible group signal has
-    // completed. Reaping first would release its numeric PID/PGID for reuse,
-    // allowing the normal-completion cleanup or a racing cancellation to kill
-    // an unrelated process group.
-    let observed = wait_for_remote_action_exit_without_reaping(&child);
-    let cleanup = if observed.is_ok() {
-        target.terminate_after_observed_exit()
-    } else {
-        target.terminate()
-    };
-    // Serialize removal with a racing cancel while the leader is still
-    // unreaped. Once this returns, no cancellation path retains the PGID.
-    cancellation.clear(target);
-    let status = child.wait();
-    let stdout = join_remote_action_pipe(stdout_worker, "stdout");
-    let stderr = join_remote_action_pipe(stderr_worker, "stderr");
-
-    observed?;
-    cleanup?;
-    Ok(Output {
-        status: status?,
-        stdout: stdout?,
-        stderr: stderr?,
+    // Remote sync/deployment sets its own execution time limits. Cap each
+    // diagnostic stream independently and fail explicitly if a helper floods it.
+    const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    crate::bounded_process::output_until_cancelled(&mut command, MAX_OUTPUT_BYTES, || {
+        cancellation.is_cancelled()
     })
-}
-
-#[cfg(not(unix))]
-fn wait_for_remote_action_output(
-    child: Child,
-    target: RemoteActionProcessTarget,
-    cancellation: &RemoteActionCancellation,
-) -> io::Result<Output> {
-    let output = child.wait_with_output();
-    let cleanup = target.terminate();
-    cancellation.clear(target);
-    match (output, cleanup) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(output), Ok(())) => Ok(output),
-    }
-}
-
-#[cfg(unix)]
-fn wait_for_remote_action_exit_without_reaping(child: &Child) -> io::Result<()> {
-    loop {
-        // SAFETY: siginfo_t is an output buffer for waitid. WNOWAIT preserves
-        // the exited child as waitable and therefore reserves its PID/PGID.
-        let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-        let child_id: libc::id_t = child.id();
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child_id,
-                &mut information,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            // SAFETY: waitid initialized information; si_pid is zero when
-            // WNOHANG observed no waitable event.
-            if unsafe { information.si_pid() } != 0 {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn read_remote_action_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    pipe.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-#[cfg(unix)]
-fn join_remote_action_pipe(
-    worker: thread::JoinHandle<io::Result<Vec<u8>>>,
-    label: &str,
-) -> io::Result<Vec<u8>> {
-    worker
-        .join()
-        .map_err(|_| io::Error::other(format!("remote action {label} reader panicked")))?
 }
 
 fn execute_remote_ui_action(
@@ -11991,7 +11525,7 @@ fn execute_remote_ui_action(
         cancellation,
         || -> Result<RemoteUiActionOutcome, String> {
             if cancellation.is_cancelled() {
-                return Err("command terminated".to_owned());
+                return Err(REMOTE_ACTION_TERMINATED.to_owned());
             }
             if !matches!(
                 &request.kind,
@@ -12011,8 +11545,17 @@ fn execute_remote_ui_action(
             // the alternate-screen TUI. The parent trace span deliberately
             // covers the whole helper lifetime; the trace path is not passed
             // to the child because a second TraceLog would truncate it.
-            let output = run_cancellable_remote_action_command(command, cancellation)
-                .map_err(|_| "launcher unavailable".to_owned())?;
+            let output =
+                run_cancellable_remote_action_command(command, cancellation).map_err(|error| {
+                    if error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<crate::bounded_process::CommandCancelled>())
+                    {
+                        REMOTE_ACTION_TERMINATED.to_owned()
+                    } else {
+                        format!("remote helper failed: {error}")
+                    }
+                })?;
             let result = remote_ui_action_output(&output)?;
             if matches!(result, RemoteUiActionOutcome::Complete)
                 && matches!(
@@ -12035,7 +11578,7 @@ fn execute_remote_ui_action(
         Ok(RemoteUiActionOutcome::NeedsAttention(detail)) => {
             operation.finish(LogLevel::Warn, detail)
         }
-        Err(_) if cancellation.is_cancelled() => operation.finish(LogLevel::Info, "cancelled"),
+        Err(error) if cancellation.explains(error) => operation.finish(LogLevel::Info, "cancelled"),
         Err(error) => operation.finish(LogLevel::Error, error),
     }
     RemoteUiActionCompletion { request, result }
@@ -12198,7 +11741,7 @@ fn remote_ui_action_output(output: &Output) -> Result<RemoteUiActionOutcome, Str
                 }
             ))
         }
-        None => Err("command terminated".to_owned()),
+        None => Err(REMOTE_ACTION_TERMINATED.to_owned()),
     }
 }
 
@@ -12239,7 +11782,7 @@ fn trace_remote_ui_action(
         Ok(RemoteUiActionOutcome::NeedsAttention(_)) => {
             span.finish(TraceOutcome::Partial, TraceFields::new())
         }
-        Err(_) if cancellation.is_cancelled() => span.finish(
+        Err(error) if cancellation.explains(error) => span.finish(
             TraceOutcome::Cancelled,
             TraceFields::new().label("reason", "user_cancelled"),
         ),
@@ -12293,7 +11836,7 @@ fn remote_ui_action_error_kind(error: &str) -> &'static str {
         "launcher unavailable" => "launcher_unavailable",
         "command failed" => "command_failed",
         value if value.starts_with("command failed (") => "command_failed",
-        "command terminated" => "command_terminated",
+        REMOTE_ACTION_TERMINATED => "command_terminated",
         _ => "action_failed",
     }
 }
@@ -14248,11 +13791,11 @@ fn render_remote_sources_settings(
 
     let idle = app.remote_action_idle();
     let shortcuts_active = app.shortcuts_active() && app.remote_settings_focused();
-    let global_enabled = config.is_some_and(RemotesConfig::auto_sync_enabled);
-    let global_label = format!(
-        "Automatic sync: {}",
-        if global_enabled { "On" } else { "Off" }
-    );
+    let global_label = match config.map(RemotesConfig::auto_sync_enabled) {
+        Some(true) => "Automatic sync: On",
+        Some(false) => "Automatic sync: Off",
+        None => "Automatic sync: —",
+    };
     let global_area = Rect::new(inner.x, inner.y, inner.width, 1);
     let mut global_spans = Vec::new();
     let mut x = inner.x;
@@ -14262,7 +13805,7 @@ fn render_remote_sources_settings(
         &mut x,
         global_area,
         'G',
-        &global_label,
+        global_label,
         hitbox.remote_global_enabled && shortcuts_active,
         app.theme,
     );
@@ -14401,7 +13944,13 @@ fn render_remote_sources_settings(
             .history_error
             .as_deref()
             .or(app.remote_sources.config_error.as_deref())
-            .unwrap_or("No configured or retained remote sources");
+            .unwrap_or(
+                if config.is_none() || app.last_remote_source_metadata_reload.is_none() {
+                    "Loading remote sources…"
+                } else {
+                    "No configured or retained remote sources"
+                },
+            );
         frame.render_widget(
             Paragraph::new(terminal_safe_text(message)).style(Style::default().fg(
                 if app.remote_sources.history_error.is_some()
@@ -14760,7 +14309,11 @@ fn render_project_mapping_settings(
     } else if !rows_area.is_empty() {
         let (message, tone) = app.project_mappings.error.as_deref().map_or(
             (
-                "No project instances or explicit logical mappings",
+                if app.project_mappings.mappings.is_none() {
+                    "Loading project mappings…"
+                } else {
+                    "No project instances or explicit logical mappings"
+                },
                 palette.muted,
             ),
             |error| (error, palette.error),
@@ -19199,9 +18752,19 @@ fn render_remote_sync_health(frame: &mut Frame<'_>, area: Rect, app: &App) {
             ));
         }
     }
-    if lines.is_empty() {
+    if let Some(error) = app.remote_sources.config_error.as_deref() {
         lines.push(Line::from(Span::styled(
-            "No configured remote sources",
+            format!("remote config: {}", terminal_safe_text(error)),
+            Style::default().fg(palette.error),
+        )));
+    } else if lines.is_empty() {
+        let message = if app.remote_sources.config.is_none() {
+            "Loading remote sources…"
+        } else {
+            "No configured remote sources"
+        };
+        lines.push(Line::from(Span::styled(
+            message,
             Style::default().fg(palette.muted),
         )));
     }
@@ -19246,7 +18809,10 @@ fn render_health(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         .saturating_add(3)
         .max(3);
     let remote_entries = remote_health_entries(app);
-    let has_remote_health = !remote_entries.is_empty() || app.remote_sources.health_error.is_some();
+    let has_remote_health = !remote_entries.is_empty()
+        || app.remote_sources.health_error.is_some()
+        || app.remote_sources.config_error.is_some()
+        || (app.settings_io.busy() && app.remote_sources.config.is_none());
     let remote_height = if has_remote_health {
         let attention_lines = remote_entries
             .iter()

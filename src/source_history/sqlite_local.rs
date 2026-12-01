@@ -23,12 +23,6 @@ pub(super) fn observe_next_revision_read(ready: std::sync::mpsc::Sender<()>) {
     REVISION_READER_READY.with(|slot| *slot.borrow_mut() = Some(ready));
 }
 
-fn database(store: &SourceHistoryStore) -> io::Result<HistoryDatabase> {
-    store
-        .sqlite_database()
-        .ok_or_else(|| invalid_data("local SQLite operation requires a SQLite history store"))
-}
-
 fn revision_key(
     database: &HistoryDatabase,
     store: &SourceHistoryStore,
@@ -119,7 +113,7 @@ pub(super) fn record_observation(
     digests: &[SourceSessionDigest],
     digest_scan_complete: bool,
 ) -> io::Result<LocalObservationWriteReport> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     if database.is_transaction_active() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -274,7 +268,7 @@ pub(super) fn raise_revision_floor(
     redaction: RedactionProfile,
     floor: u64,
 ) -> io::Result<u64> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     let lock_directory = store.source_directory(identity.node_id());
     store.prepare_private_directory(&lock_directory)?;
     let lock = open_lock_file(&lock_directory, STATE_LOCK)?;
@@ -302,7 +296,7 @@ pub(super) fn load_revision(
     identity: &SourceIdentity,
     redaction: RedactionProfile,
 ) -> io::Result<u64> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     if !database.exists()? {
         return Ok(0);
     }
@@ -329,7 +323,7 @@ pub(super) fn load_projection_revision(
     identity: &SourceIdentity,
     redaction: RedactionProfile,
 ) -> io::Result<u64> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
 
     database
         .read_if_exists(|connection| {
@@ -356,7 +350,7 @@ pub(super) fn load_snapshot(
     include_digests: bool,
     budget: &mut SourceHistoryReadBudget,
 ) -> io::Result<LocalObservationSnapshot> {
-    database(store)?.read(|_| {
+    store.sqlite_database().read(|_| {
         budget.charge_source()?;
         store.load_local_observation_snapshot_unlocked(
             source,
@@ -374,7 +368,7 @@ pub(super) fn mark_backfill(
     completed_at: UtcTimestamp,
     complete: bool,
 ) -> io::Result<V2SummaryBackfillAttempt> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     let redaction = writer.redaction_profile();
     let epoch = writer.authority.expected_manifest().epoch();
     let key = marker_key(&database, store, redaction)?;
@@ -416,7 +410,7 @@ pub(super) fn load_backfill(
     redaction: RedactionProfile,
     epoch: u64,
 ) -> io::Result<Option<V2SummaryBackfillAttempt>> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
 
     database
         .read_if_exists(|connection| {

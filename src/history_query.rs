@@ -18,7 +18,7 @@ use std::str::FromStr;
 use crate::domain::TokenUsage;
 use crate::domain::{ApiCostAmount, PicoUsd};
 #[cfg(test)]
-use crate::history::HistoryStore;
+use crate::history::ObservationBuffer;
 use crate::history::{HistoryData, LocalHalfHourBucket, WeeklyLocalPoint};
 #[cfg(test)]
 use crate::history::{LocalProjectUsageGroup, LocalUsageGroup, QuotaPoint};
@@ -202,17 +202,10 @@ impl HistorySourceSelectionStatus {
     }
 }
 
-/// Backend that durably owned the namespace for this query result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnifiedHistoryBackend {
-    V2,
-}
-
 /// One ownership-consistent history projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnifiedHistorySnapshot {
     pub history: HistoryData,
-    pub backend: UnifiedHistoryBackend,
     pub ownership_epoch: u64,
     pub source_selection: HistorySourceSelection,
     pub source_selection_status: HistorySourceSelectionStatus,
@@ -495,12 +488,7 @@ fn query_with_context(
         // All source inputs, quota and replica reconciliation use one SQL read
         // snapshot. An external ownership/mapping change starts a fresh snapshot
         // on retry, while the request's budget remains shared across attempts.
-        let database = source_history.sqlite_database().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "history query requires SQLite storage",
-            )
-        })?;
+        let database = source_history.sqlite_database();
         let result = database.read(|_| {
             query_with_context_attempt(
                 ownership,
@@ -605,7 +593,6 @@ fn query_with_context_attempt(
             let read = read.expect("unstable query retried above");
             UnifiedHistorySnapshot {
                 history: read.history,
-                backend: UnifiedHistoryBackend::V2,
                 ownership_epoch: before.ownership.epoch(),
                 source_selection: selection.clone(),
                 source_selection_status: read.source_selection_status,
@@ -1416,7 +1403,6 @@ mod tests {
     fn persisted_history_records(store: &SourceHistoryStore) -> Vec<(String, String, Vec<u8>)> {
         store
             .sqlite_database()
-            .unwrap()
             .read(|connection| {
                 let mut statement = connection
                     .prepare(
@@ -1447,7 +1433,7 @@ mod tests {
                 HistorySourceSelection::AllIncluded,
                 HistorySourceSelection::Local(identity.node_id().clone()),
             ] {
-                let (result, stats) = store.sqlite_database().unwrap().measure_io(|| {
+                let (result, stats) = store.sqlite_database().measure_io(|| {
                     aggregation::with_weekly_projection_budget(limit, || {
                         load_unified_history_since_selected(
                             &ownership,
@@ -1572,7 +1558,7 @@ mod tests {
     #[test]
     fn request_context_reads_sql_inputs_once_within_a_bounded_read_budget() {
         let (_directory, ownership, store, identity) = query_observation_fixture();
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         let (result, stats) = database.measure_io(|| {
             query_with_context(
@@ -1618,7 +1604,7 @@ mod tests {
             let mapping_store =
                 ProjectMappingStore::new(directory.path().join("config/project-mappings.json"));
             let calls = Cell::new(0);
-            let database = store.sqlite_database().unwrap();
+            let database = store.sqlite_database();
             let selection = HistorySourceSelection::Local(identity.node_id().clone());
             let mut context = HistoryQueryContext::new(at(2, 0, 0));
             let (result, stats) = database.measure_io(|| {
@@ -1784,7 +1770,7 @@ mod tests {
 
     #[test]
     fn sqlite_independent_gc_invalidates_request_and_projection_cache() {
-        use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+        use crate::history_runtime::HistoryRuntime;
 
         fn complete_gc_pass(
             writer: &crate::source_history::SourceHistoryWriter<'_, '_, '_>,
@@ -1821,10 +1807,7 @@ mod tests {
             half_hour_buckets: vec![bucket(starts_at, 10, "local")],
             ..HistoryObservation::default()
         });
-        assert!(matches!(
-            runtime.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(runtime.flush_staged().unwrap().is_some());
         let selection = HistorySourceSelection::Local(runtime.source_identity().node_id().clone());
         let before = crate::history_application::history_projection_revision(&runtime, &selection)
             .unwrap()
@@ -2035,7 +2018,7 @@ mod tests {
             SourceIdentityStore::at_path(directory.path().join("identity").join("source.json"))
                 .load_or_create()
                 .unwrap();
-        store.sqlite_database().unwrap().write(|_| Ok(())).unwrap();
+        store.sqlite_database().write(|_| Ok(())).unwrap();
         activate_v2(&ownership);
         let starts_at = at(2, 10, 0);
         let first_quota = quota(at(2, 9, 0), at(8, 0, 0));
@@ -2104,7 +2087,6 @@ mod tests {
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         store
             .sqlite_database()
-            .unwrap()
             .read(|_| {
                 // Pin a snapshot after reservation 2 but before its data commit.
                 // The writer then commits successfully while this snapshot retains
@@ -2164,7 +2146,7 @@ mod tests {
 
     #[test]
     fn sqlite_other_privacy_commits_invalidate_local_query_and_projection_cache() {
-        use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+        use crate::history_runtime::HistoryRuntime;
 
         let directory = tempfile::tempdir().unwrap();
         let history_root = directory.path().join("state/history-v1");
@@ -2187,10 +2169,7 @@ mod tests {
         let mut preview = HistoryRuntime::new(history_root.clone(), &codex_home, false).unwrap();
         preview.ensure_v2_active().unwrap();
         preview.stage(&observation(10, "preview-only"));
-        assert!(matches!(
-            preview.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(preview.flush_staged().unwrap().is_some());
         assert!(preview.ensure_v2_active().unwrap().is_sqlite_backend());
         let local_id = preview.source_identity().node_id().clone();
         let profile = preview.profile_id().clone();
@@ -2211,10 +2190,7 @@ mod tests {
         assert_eq!(redacted.source_identity().node_id(), &local_id);
         redacted.ensure_v2_active().unwrap();
         redacted.stage(&observation(20, "redacted-history"));
-        assert!(matches!(
-            redacted.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(redacted.flush_staged().unwrap().is_some());
         let active = redacted.ensure_v2_active().unwrap();
         assert!(active.is_sqlite_backend());
         assert_eq!(active.state(), HistoryOwnershipState::V2Active);
@@ -2283,10 +2259,7 @@ mod tests {
         next.observed_at += Duration::minutes(1);
         next.quota_points = vec![next_quota.clone()];
         redacted.stage(&next);
-        assert!(matches!(
-            redacted.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(redacted.flush_staged().unwrap().is_some());
         let projection_after =
             crate::history_application::history_projection_revision(&preview, &selection)
                 .unwrap()
@@ -2975,7 +2948,7 @@ mod tests {
         prepare_state_root(root);
         fs::create_dir_all(codex_home).unwrap();
         let redact = redaction == RedactionProfile::Redacted;
-        let staging = HistoryStore::memory_only(codex_home, redact);
+        let staging = ObservationBuffer::new(None, codex_home, redact);
         let profile_text = if redact {
             staging.namespace().strip_suffix("-redacted").unwrap()
         } else {
@@ -2994,7 +2967,7 @@ mod tests {
         source_id: &NodeId,
         redaction: RedactionProfile,
     ) {
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let namespace = database
             .namespace(&store.source_buckets_directory(source_id, redaction))
             .unwrap();
@@ -5495,7 +5468,6 @@ mod tests {
             .unwrap();
 
         let result = load_unified_history_since(&ownership, &source_history, at(2, 0, 0)).unwrap();
-        assert_eq!(result.backend, UnifiedHistoryBackend::V2);
         assert_eq!(result.ownership_epoch, active.epoch());
         assert_eq!(result.included_sources.len(), 2);
         assert_eq!(result.history.quota_points.len(), 1);
@@ -6095,7 +6067,7 @@ mod tests {
             &directory.path().join("codex"),
             RedactionProfile::PreviewEnabled,
         );
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let lease = ownership.acquire_writer_lease().unwrap();
         ownership.initialize_v1_active(&lease).unwrap();
         let previous = initialized_manifest(&ownership).unwrap();
@@ -6335,7 +6307,7 @@ mod tests {
             RedactionProfile::Redacted,
         );
         activate_v2(&ownership);
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         fs::remove_file(database.path()).unwrap();
         assert_eq!(
             load_unified_history_since(&ownership, &store, at(2, 0, 0))
@@ -6343,6 +6315,6 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
-        assert!(!store.sqlite_database().unwrap().exists().unwrap());
+        assert!(!store.sqlite_database().exists().unwrap());
     }
 }

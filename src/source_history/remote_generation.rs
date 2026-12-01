@@ -384,7 +384,7 @@ impl SourceHistoryStore {
         source: &NodeId,
         redaction: RedactionProfile,
     ) -> io::Result<u64> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database
             .read_if_exists(|connection| {
@@ -405,7 +405,7 @@ impl SourceHistoryStore {
         source: &NodeId,
         redaction: RedactionProfile,
     ) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
         let key = database.namespace(
             &self
                 .source_directory(source)
@@ -588,9 +588,7 @@ impl SourceHistoryStore {
         generation: &SourceHistoryRemoteGenerationId,
         binding: &SourceHistoryRemoteBinding,
     ) -> io::Result<()> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
+        let database = self.sqlite_database();
         database.write(|connection| {
             require_ssh_source(&self.load_source_metadata(source)?)?;
             self.sqlite_remote_capacity(connection, &database, source, redaction, generation)?;
@@ -636,9 +634,7 @@ impl SourceHistoryStore {
         digests: &[SourceSessionDigestRecord],
         quotas: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
+        let database = self.sqlite_database();
         database.write(|connection| {
             require_ssh_source(&self.load_source_metadata(source)?)?;
             let active = self.sqlite_remote_active(connection, &database, source, redaction)?;
@@ -690,7 +686,7 @@ impl SourceHistoryStore {
         activated_at: UtcTimestamp,
         quotas: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
         database.write(|connection| {
             require_ssh_source(&self.load_source_metadata(source)?)?;
             let mut active = self
@@ -769,9 +765,7 @@ impl SourceHistoryStore {
         binding: &SourceHistoryRemoteBinding,
         activated_at: UtcTimestamp,
     ) -> io::Result<()> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
+        let database = self.sqlite_database();
         database.write(|connection| {
             require_ssh_source(&self.load_source_metadata(source)?)?;
             let value =
@@ -829,9 +823,7 @@ impl SourceHistoryStore {
         candidate: &SourceHistoryRemoteGenerationId,
         protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
     ) -> io::Result<RemoteHistoryGenerationGcOutcome> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
+        let database = self.sqlite_database();
         database.write(|connection| {
             require_ssh_source(&self.load_source_metadata(source)?)?;
             if self
@@ -916,7 +908,7 @@ impl SourceHistoryStore {
         source_id: &NodeId,
         redaction_profile: RedactionProfile,
     ) -> io::Result<Option<SourceHistoryRemoteActiveRef>> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.read(|connection| {
             require_ssh_source(&self.load_source_metadata(source_id)?)?;
@@ -992,7 +984,7 @@ impl SourceHistoryStore {
         between_families: impl FnOnce(),
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<SourceHistoryRemoteSnapshot> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.read(|_| {
             self.with_source_metadata_shared(source_id, |source| {
@@ -1040,7 +1032,7 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         operation: impl FnOnce(Option<&Path>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.read(|connection| {
             let directory = self
@@ -1203,7 +1195,7 @@ impl SourceHistoryStore {
         protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
         max_work: usize,
     ) -> io::Result<RemoteHistoryGenerationSweepReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         for generation in protected {
             generation.validate()?;
@@ -1903,7 +1895,7 @@ mod tests {
                 .unwrap(),
             RemoteHistoryGenerationGcOutcome::SkippedActive
         );
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         db.read(|connection| {
             history.sqlite_remote_generation(connection, &db, &source, redaction, &active)
         })
@@ -1921,7 +1913,7 @@ mod tests {
                 .unwrap(),
             RemoteHistoryGenerationGcOutcome::SkippedProtected
         );
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         db.read(|connection| {
             history.sqlite_remote_generation(
                 connection,
@@ -2076,7 +2068,7 @@ mod tests {
             .unwrap();
         assert_eq!(report, RemoteHistoryPageWriteReport::default());
 
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         let persisted = db
             .read(|connection| {
                 history.sqlite_remote_generation(connection, &db, &source, redaction, &generation)
@@ -2578,7 +2570,7 @@ mod tests {
         assert_eq!(after.active_ref.as_ref(), Some(&active));
         assert_eq!(bucket_total(&after.bucket_records[0]), 20);
         assert_eq!(digest_total(&after.session_digest_records[0]), 20);
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         assert_eq!(
             db.read(|connection| history
                 .sqlite_remote_catalog(connection, &db, &source, redaction)

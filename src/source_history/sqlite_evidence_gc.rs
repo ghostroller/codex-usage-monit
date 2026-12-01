@@ -202,7 +202,7 @@ fn validate_job(
         ));
     }
     validate_sorted_unique_days(&job.seen_days.iter().copied().collect::<Vec<_>>())?;
-    let database = store.sqlite_database().expect("SQLite backend");
+    let database = store.sqlite_database();
     if job.key
         != super::manifest_key(
             store,
@@ -283,7 +283,7 @@ pub(crate) fn prepare_gc_evidence_unit(
     trusted_at: UtcTimestamp,
     budget: &mut Budget,
 ) -> io::Result<PreparedEvidenceGc> {
-    let database = store.sqlite_database().expect("SQLite backend");
+    let database = store.sqlite_database();
     let key = progress_key(store, &database, source, redaction)?;
     let metadata_key =
         database.namespace(&store.source_directory(source).join(SOURCE_METADATA_FILE))?;

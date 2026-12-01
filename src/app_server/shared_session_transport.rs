@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout};
+use std::process::ChildStdout;
+
+use crate::bounded_process::NonblockingChildStdin;
 use std::time::SystemTime;
 
 use anyhow::ensure;
@@ -82,7 +84,7 @@ fn windows_endpoint_identity(path: &Path) -> Result<(u64, [u8; 16])> {
     let mut info = FILE_ID_INFO::default();
     let result = unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle() as HANDLE,
+            file.as_raw_handle(),
             FileIdInfo,
             (&mut info as *mut FILE_ID_INFO).cast(),
             std::mem::size_of::<FILE_ID_INFO>() as u32,
@@ -96,8 +98,8 @@ fn windows_endpoint_identity(path: &Path) -> Result<(u64, [u8; 16])> {
 }
 
 struct PipeIo {
-    reader: ChildStdout,
-    writer: ChildStdin,
+    reader: AppServerPipe<ChildStdout>,
+    writer: NonblockingChildStdin,
 }
 
 impl Read for PipeIo {
@@ -108,7 +110,18 @@ impl Read for PipeIo {
 
 impl Write for PipeIo {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.writer.write(bytes)
+        while !self.reader.stop.load(Ordering::Acquire) {
+            match self.writer.write(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "desktop proxy write cancelled",
+        ))
     }
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
@@ -126,9 +139,7 @@ pub(super) struct SharedSessionTransport {
     child: Option<ChildGuard>,
     commands: Option<mpsc::SyncSender<WorkerCommand>>,
     results: Option<mpsc::Receiver<Result<Value>>>,
-    worker: Option<thread::JoinHandle<()>>,
-    stderr_reader: Option<thread::JoinHandle<()>>,
-    reader_done: Option<mpsc::Receiver<ReaderTask>>,
+    readers: Option<PipeReaders>,
     stderr: Arc<Mutex<String>>,
 }
 
@@ -149,62 +160,63 @@ impl SharedSessionTransport {
         if let Some(path) = &config.app_server_path {
             command.env("PATH", path);
         }
-        configure_process_tree(&mut command);
-        let mut child = command.spawn().context(NO_FALLBACK)?;
-        let process_tree = match attach_process_tree(&mut child) {
-            Ok(tree) => tree,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error).context("could not contain the desktop connection proxy");
-            }
-        };
+        TreeOwnership::Owned.configure(&mut command);
+        let process_tree = TreeOwnership::Owned
+            .attach(command.spawn().context(NO_FALLBACK)?)
+            .context("could not contain the desktop connection proxy")?;
         let mut child = ChildGuard {
-            child,
             process_tree,
             startup_trace: config.startup_trace.clone(),
             trace_log: config.trace_log.clone(),
             reaped: false,
         };
-        let io = PipeIo {
-            reader: child
-                .child
-                .stdout
-                .take()
-                .context("desktop proxy stdout missing")?,
-            writer: child
-                .child
-                .stdin
-                .take()
-                .context("desktop proxy stdin missing")?,
-        };
+        let (readers, done) = PipeReaders::new();
+        let stdin = child
+            .process_tree
+            .take_stdin()
+            .context("desktop proxy stdin missing")?;
+        let stdout = child
+            .process_tree
+            .take_stdout()
+            .context("desktop proxy stdout missing")?;
         let stderr_pipe = child
-            .child
-            .stderr
-            .take()
+            .process_tree
+            .take_stderr()
             .context("desktop proxy stderr missing")?;
+        let pipes = (|| -> io::Result<_> {
+            Ok((
+                PipeIo {
+                    reader: readers.pipe(stdout)?,
+                    writer: NonblockingChildStdin::new(stdin)?,
+                },
+                readers.pipe(stderr_pipe)?,
+            ))
+        })();
+        let (io, stderr_pipe) = match pipes {
+            Ok(pipes) => pipes,
+            Err(error) => {
+                return with_cleanup(Err(error), child.terminate_and_reap())
+                    .context("could not configure the desktop proxy pipes");
+            }
+        };
         let (commands, incoming) = mpsc::sync_channel(1);
         let (outgoing, results) = mpsc::sync_channel(1);
-        let (done, reader_done) = mpsc::channel();
         let worker_done = done.clone();
-        let worker = thread::spawn(move || {
+        thread::spawn(move || {
             run_worker(io, incoming, outgoing);
-            let _ = worker_done.send(ReaderTask::Stdout);
+            let _ = worker_done.send(Ok(()));
         });
         let stderr = Arc::new(Mutex::new(String::new()));
         let output = Arc::clone(&stderr);
-        let stderr_reader = thread::spawn(move || {
-            capture_stderr(stderr_pipe, output);
-            let _ = done.send(ReaderTask::Stderr);
+        thread::spawn(move || {
+            let _ = done.send(capture_stderr(stderr_pipe, output));
         });
         let mut transport = Self {
             identity,
             child: Some(child),
             commands: Some(commands),
             results: Some(results),
-            worker: Some(worker),
-            stderr_reader: Some(stderr_reader),
-            reader_done: Some(reader_done),
+            readers: Some(readers),
             stderr,
         };
         let deadline = app_server_rpc_deadline(config.app_server_timeout)?.min(overall_deadline);
@@ -268,8 +280,9 @@ impl SharedSessionTransport {
             .context("desktop App Server connection is closed")?
             .try_send(command);
         if sent.is_err() {
-            self.shutdown();
-            bail!("desktop App Server connection worker is unavailable");
+            return Err(self.shutdown_after(anyhow!(
+                "desktop App Server connection worker is unavailable"
+            )));
         }
         self.receive(deadline, operation)
     }
@@ -277,8 +290,7 @@ impl SharedSessionTransport {
     fn receive(&mut self, deadline: Instant, operation: &str) -> Result<Value> {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             let error = app_server_timeout_error(operation, &self.stderr);
-            self.shutdown();
-            return Err(error);
+            return Err(self.shutdown_after(error));
         };
         let result = self
             .results
@@ -290,10 +302,10 @@ impl SharedSessionTransport {
             Ok(Err(error)) if error.downcast_ref::<ManagementRpcError>().is_some() => Err(error),
             Ok(Err(error)) => {
                 let suffix = stderr_suffix(&self.stderr);
-                self.shutdown();
-                Err(error).with_context(|| {
-                    format!("desktop App Server {operation} failed{suffix}; no standalone fallback")
-                })
+                let failure = error.context(format!(
+                    "desktop App Server {operation} failed{suffix}; no standalone fallback"
+                ));
+                Err(self.shutdown_after(failure))
             }
             Err(error) => {
                 let failure = match error {
@@ -305,33 +317,37 @@ impl SharedSessionTransport {
                         stderr_suffix(&self.stderr)
                     ),
                 };
-                self.shutdown();
-                Err(failure)
+                Err(self.shutdown_after(failure))
             }
         }
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown_after(&mut self, failure: anyhow::Error) -> anyhow::Error {
+        match self.shutdown() {
+            Ok(()) => failure,
+            Err(cleanup) => failure.context(format!("desktop proxy cleanup failed: {cleanup}")),
+        }
+    }
+
+    fn shutdown(&mut self) -> io::Result<()> {
         // Only the byte proxy belongs to us. Its process group never contains
         // the independently running desktop daemon.
         drop(self.commands.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.terminate_and_reap();
-        }
+        let cleanup = self
+            .child
+            .take()
+            .map_or(Ok(()), |mut child| child.terminate_and_reap());
         drop(self.results.take());
-        if let (Some(worker), Some(stderr), Some(done)) = (
-            self.worker.take(),
-            self.stderr_reader.take(),
-            self.reader_done.take(),
-        ) {
-            finish_reader_threads(worker, stderr, done);
-        }
+        with_cleanup(
+            cleanup,
+            self.readers.take().map_or(Ok(()), PipeReaders::finish),
+        )
     }
 }
 
 impl Drop for SharedSessionTransport {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -554,6 +570,56 @@ mod tests {
     }
 
     #[test]
+    fn saturated_proxy_stdin_stops_while_its_reader_is_still_alive() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = crate::bounded_process::tests::fixture_command("hang", directory.path());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        TreeOwnership::Owned.configure(&mut command);
+        let mut holder = TreeOwnership::Owned
+            .attach(command.spawn().unwrap())
+            .unwrap();
+        let (readers, done) = PipeReaders::new();
+        let mut io = PipeIo {
+            reader: readers.pipe(holder.take_stdout().unwrap()).unwrap(),
+            writer: NonblockingChildStdin::new(holder.take_stdin().unwrap()).unwrap(),
+        };
+        // The live fixture never reads stdin; observe kernel backpressure before
+        // submitting a write and waiting for cancellation on the worker.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match io.writer.write(&[0; 4096]) {
+                Ok(_) => assert!(Instant::now() < deadline),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill the fixture pipe: {error}"),
+            }
+        }
+        done.send(Ok(())).unwrap();
+        let (result, completed) = mpsc::channel();
+        thread::spawn(move || {
+            // Use the same chunk that the kernel already refused.
+            let outcome = io.write_all(&[0; 4096]);
+            drop(io);
+            let _ = result.send(outcome);
+            let _ = done.send(Ok(()));
+        });
+        let error = readers.finish().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            completed
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!holder.exited().unwrap());
+        holder.terminate_and_reap().unwrap();
+    }
+
+    #[test]
     fn shared_session_expired_receive_closes_queued_connection() {
         let (commands, _incoming) = mpsc::sync_channel(1);
         let (_outgoing, results) = mpsc::sync_channel(1);
@@ -571,9 +637,7 @@ mod tests {
             child: None,
             commands: Some(commands),
             results: Some(results),
-            worker: None,
-            stderr_reader: None,
-            reader_done: None,
+            readers: None,
             stderr: Arc::new(Mutex::new(String::new())),
         };
         assert!(

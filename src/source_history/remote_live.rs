@@ -189,7 +189,7 @@ impl SourceHistoryStore {
             }
             let profile = metadata.aggregate_redaction_profile();
             let path = self.remote_live_path(source_id, profile);
-            let database = self.sqlite_database().expect("SQLite history backend");
+            let database = self.sqlite_database();
             let stored = database.read(|connection| {
                 super::database::state(connection, &database.namespace(&path)?)
             })?;
@@ -336,7 +336,7 @@ impl SourceHistoryStore {
                 Ok(stored)
             };
         let path = self.remote_live_path(source_id, redaction_profile);
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         database.write(|connection| {
             let metadata = self.load_source_metadata(source_id)?;
@@ -595,7 +595,7 @@ mod tests {
             "revision-only pages preserve the exact cached replacement"
         );
 
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         database
             .write(|connection| {
                 let key = database.namespace(
