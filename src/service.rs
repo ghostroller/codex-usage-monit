@@ -672,34 +672,20 @@ pub fn install(options: &ServiceOptions) -> Result<ServiceStatus> {
             "background service installation is unsupported on this platform; run `codex-usage-monit record --foreground` under a supervisor"
         );
     }
-    match platform {
-        Platform::MacOs => replace_service_after_quiescence_with_start(
-            options,
-            || quiesce_launchd_for_install(options),
-            || install_launchd(options),
-            cleanup_launchd_registration,
-            || persist_current_service_definition_marker(options),
-            start_launchd,
-        )?,
-        Platform::Linux => replace_service_after_quiescence_with_start(
-            options,
-            || quiesce_systemd_for_install(options),
-            || install_systemd(options),
-            cleanup_systemd_registration,
-            || persist_current_service_definition_marker(options),
-            start_systemd,
-        )?,
-        Platform::Windows => replace_service_checked(
-            options,
-            || upgrade::registered_options_for_mutation(&root).map(|_| ()),
-            || quiesce_windows_task_for_install(options),
-            || install_windows_task(options),
-            cleanup_windows_task_registration,
-            || persist_current_service_definition_marker(options),
-            start_windows_task,
-        )?,
-        Platform::Unsupported => unreachable!("unsupported platforms returned before installation"),
-    }
+    replace_service_checked(
+        options,
+        || {
+            if platform == Platform::Windows {
+                upgrade::registered_options_for_mutation(&root)?;
+            }
+            Ok(())
+        },
+        || platform.quiesce(options),
+        || platform.install_definition(options, true),
+        || platform.clean_registration(),
+        || persist_current_service_definition_marker(options),
+        || platform.start(),
+    )?;
     upgrade::clear_journal(&root)?;
     if platform == Platform::Windows {
         upgrade::wait_for_installed_recorder(options, prepared_at)?;
@@ -1083,27 +1069,16 @@ pub fn uninstall(options: &ServiceOptions) -> Result<ServiceStatus> {
     let _upgrade_guard = upgrade::mutation_lock(&root)?;
     let registered = upgrade::registered_options_for_mutation(&root)?;
     let options = registered.as_ref().unwrap_or(options);
-    match current_platform() {
-        Platform::MacOs => replace_service_after_quiescence(
-            options,
-            || quiesce_launchd_for_install(options),
-            cleanup_launchd_registration,
-            cleanup_launchd_registration,
-        )?,
-        Platform::Linux => replace_service_after_quiescence(
-            options,
-            || quiesce_systemd_for_install(options),
-            cleanup_systemd_registration,
-            cleanup_systemd_registration,
-        )?,
-        Platform::Windows => replace_service_after_quiescence(
-            options,
-            || quiesce_windows_task_for_install(options),
-            cleanup_windows_task_registration,
-            cleanup_windows_task_registration,
-        )?,
-        Platform::Unsupported => bail!("background service management is unsupported"),
+    let platform = current_platform();
+    if platform == Platform::Unsupported {
+        bail!("background service management is unsupported");
     }
+    replace_service_after_quiescence(
+        options,
+        || platform.quiesce(options),
+        || platform.clean_registration(),
+        || platform.clean_registration(),
+    )?;
     upgrade::clear_journal(&root)?;
     status(options)
 }
@@ -1237,6 +1212,52 @@ enum Platform {
     Linux,
     Windows,
     Unsupported,
+}
+
+impl Platform {
+    fn quiesce(self, options: &ServiceOptions) -> Result<ManagedServiceQuiescence> {
+        match self {
+            Self::MacOs => quiesce_launchd_for_install(options),
+            Self::Linux => quiesce_systemd_for_install(options),
+            Self::Windows => quiesce_windows_task_for_install(options),
+            Self::Unsupported => bail!("service management is unsupported"),
+        }
+    }
+
+    /// Install the prepared specification, preserving an intentionally unloaded launchd job.
+    fn install_definition(self, options: &ServiceOptions, enabled: bool) -> Result<()> {
+        match self {
+            Self::MacOs if !enabled => {
+                write_private_atomically(
+                    &launchd_registration_path()?,
+                    launchd_plist(options).as_bytes(),
+                )?;
+                Ok(())
+            }
+            Self::MacOs => install_launchd(options),
+            Self::Linux => install_systemd(options),
+            Self::Windows => install_windows_task(options),
+            Self::Unsupported => bail!("service management is unsupported"),
+        }
+    }
+
+    fn clean_registration(self) -> Result<()> {
+        match self {
+            Self::MacOs => cleanup_launchd_registration(),
+            Self::Linux => cleanup_systemd_registration(),
+            Self::Windows => cleanup_windows_task_registration(),
+            Self::Unsupported => bail!("service management is unsupported"),
+        }
+    }
+
+    fn start(self) -> Result<()> {
+        match self {
+            Self::MacOs => start_launchd(),
+            Self::Linux => start_systemd(),
+            Self::Windows => start_windows_task(),
+            Self::Unsupported => bail!("service management is unsupported"),
+        }
+    }
 }
 
 /// Evidence returned by the platform manager before recorder diagnostics may

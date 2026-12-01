@@ -4,7 +4,9 @@
 
 ## 基线和约束
 
-开工时本地 `main` 干净，HEAD 为 `98abaf25bbd509de488854ba115044f756811990`。GitHub 的 `main` 指向审查基线 `9af0ec94034c63ffe80bde9e6e459723b54d9c39`。本轮修改在本地三个 Ultrafast 和输出速度相关提交之上完成，交付形式为工作区差异。仓库原先没有计划文件，本轮按附件原文补入。核对了 `AGENTS.md`、Rust 风格和测试流程，以及指定直接使用 Windows 本机验证的 `.agent/environment.local.md`。
+开工时本地 `main` 干净，HEAD 为 `98abaf25bbd509de488854ba115044f756811990`。GitHub 的 `main` 指向审查基线 `9af0ec94034c63ffe80bde9e6e459723b54d9c39`。本轮修改在本地三个 Ultrafast 和输出速度相关提交之上完成，最终提交为 `7cd9ffe7c21a59c04c87a84f8fd63a34a393e6e7`，已推送到 `codex/refactor-m0-m4`。仓库原先没有计划文件，本轮按附件原文补入。核对了 `AGENTS.md`、Rust 风格和测试流程，以及指定直接使用 Windows 本机验证的 `.agent/environment.local.md`。
+
+提交检查点只发起一次 CI，GitHub 记录的 head SHA 与提交一致。Linux、macOS、Windows 和依赖审计四项成功。下文的 `target/verification` 证据为工作区本地日志。[完整 CI](https://github.com/ghostroller/codex-usage-monit/actions/runs/46718867584)
 
 ## 修改
 
@@ -69,7 +71,7 @@ Windows 的 16 项定向回归覆盖设置、截图、管道及交互，用时 2
 
 - 四锁的真实终端用例证明持锁期间可启动、导航和退出。释放 remotes 锁后重新读到新状态另有回归。健康、带宽和映射分别释放后追上最新状态没有逐项制作端到端用例。
 - TUI 在 1 秒宽限期后可恢复终端。异常卡在系统启动调用或诊断输出的线程可能尚未结束。已请求取消、后台接手 reap 和已经回收是三种不同结果。逃到受管进程组之外的独立后代仍可能存活，持有管道会产生超时诊断。
-- 当前主机为 Windows。macOS 使用已有 SDK 执行 `cargo-zigbuild check --offline --locked --all-targets --target aarch64-apple-darwin`，最终快照完成用时 1 分 48 秒，[编译日志](../target/verification/round1-20261202/macos-delivery.log)。Darwin 原生 zombie leader 的 EPERM、进程组及 PTY 行为仍需在 macOS 上运行 `sh scripts/verify-unix.sh`。
+- 当前主机为 Windows。macOS 使用已有 SDK 执行 `cargo-zigbuild check --offline --locked --all-targets --target aarch64-apple-darwin`，最终快照完成用时 1 分 48 秒，[编译日志](../target/verification/round1-20261202/macos-delivery.log)。随后在托管 Apple Silicon 上执行了 `sh scripts/verify-unix.sh`。原生测试通过了已退出但未回收的组长、离开原进程组的 wrapper、信号退出时恢复终端模式，以及键鼠和调整窗口大小的真实 PTY 回归。[macOS 原生日志](https://github.com/ghostroller/codex-usage-monit/actions/runs/46718867584/job/142898450129)
 - Windows 完整入口先通过打包和安装器合约、78 个验证包装器用例及 17 个开发启动器用例，随后 ACL 修复脚本检测到本机已有监视器在运行并按保护条件退出。本轮保留用户进程，单独执行 Rust 套件和 CLI smoke。[完整入口日志](../target/verification/round1-20261202/windows-final.log)
 - 初次 Linux 快照把所有文件的 mtime 设为 1970 年，导致按 mtime 筛选的两项 CLI 集成回归找不到 fixture。保留原始文件内容和测试二进制，只将 fixture 时间恢复到本地 HEAD 的提交时间后，3 项 CLI 集成回归全部通过。[复现实验](../target/verification/round1-20261202/linux-fixture-mtime.log) 最终 Docker 快照对所有源文件使用该提交时间 `1796144110`。
 

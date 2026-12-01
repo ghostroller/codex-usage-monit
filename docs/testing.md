@@ -241,6 +241,28 @@ select the actual caller/callee check names from a successful manual run; do not
 require an obsolete push-only check. Merge queues and organization-required
 workflows need a separate `merge_group`/ruleset design before enabling them.
 
+## Measure managed CLI startup on Linux
+
+Build a release binary and run the sampler with Python 3.11 or newer, a C
+compiler and Linux procfs. It creates a temporary application home, installs
+that binary there and checks that the registered launcher selects the same
+executable before timing `-V`.
+
+```sh
+cargo build --release --locked --bin codex-usage-monit
+python3 scripts/measure-managed-startup.py target/release/codex-usage-monit > startup-warm.json
+python3 scripts/measure-managed-startup.py target/release/codex-usage-monit --cache evict-executables > startup-evicted.json
+```
+
+Each run alternates the launch order for 31 pairs. Use `--repetitions N` to
+change the sample count. The JSON includes the source build ID, binary SHA-256,
+raw observations and p50/p95 for elapsed time, logical bytes read, bytes fetched
+from storage and peak resident memory in KiB. The native sampler uses
+`CLOCK_MONOTONIC`, `wait4` and `/proc/self/io`. Eviction requests apply only to
+the temporary launcher and its selected executable. Lower storage caches may
+remain warm. Windows waits for a child where Unix uses `exec`, so Windows
+process-tree measurements require a native sampler.
+
 ## References
 
 - [GitHub: manually running a workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)

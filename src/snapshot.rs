@@ -17,7 +17,9 @@ use crate::domain::{
 use crate::history::HistoryObservation;
 use crate::perf::{RefreshMetrics, RefreshStageMetrics};
 use crate::rollout::{RolloutCache, RolloutCacheMetrics, RolloutCacheRefresh, scan_rollouts};
-use crate::source_export::{LocalSessionDigestEvidence, materialize_local_session_digest_evidence};
+use crate::session_evidence::{
+    LocalSessionDigestEvidence, materialize_local_session_digest_evidence,
+};
 use crate::time::{Duration, UtcTimestamp};
 use crate::trace::{TraceFields, TraceOutcome};
 

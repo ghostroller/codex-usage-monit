@@ -24,7 +24,9 @@ use crate::domain::{
     AgentInteraction, AgentInteractionKind, ApiCostAmount, LimitBucket, Provenance, TaskRecord,
     TokenUsage, TurnRecord, UsageCall,
 };
-use crate::history_query::WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING;
+use crate::history_query::{
+    ACCOUNT_QUOTA_UNAVAILABLE_WARNING, WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING,
+};
 
 pub const HISTORY_FORMAT_VERSION: u32 = 2;
 pub const HISTORY_METRIC_REVISION: u32 = 5;
@@ -352,10 +354,13 @@ impl HistoryData {
     /// estimates. Account quota and raw local buckets remain independently usable.
     pub fn weekly_projection_available(&self) -> bool {
         !self.warnings.iter().any(|warning| {
-            warning == WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING
-                || warning
-                    .strip_prefix(WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING)
-                    .is_some_and(|detail| detail.starts_with(':'))
+            let code = warning
+                .split_once(':')
+                .map_or(warning.as_str(), |(code, _)| code);
+            matches!(
+                code,
+                WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING | ACCOUNT_QUOTA_UNAVAILABLE_WARNING
+            )
         })
     }
 

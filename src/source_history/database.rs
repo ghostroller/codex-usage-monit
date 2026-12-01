@@ -48,6 +48,7 @@ thread_local! {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DatabaseIoStats {
+    pub reused_scopes: usize,
     pub calls: usize,
     pub connection_opens: usize,
     pub write_connection_opens: usize,
@@ -265,6 +266,8 @@ impl HistoryDatabase {
                 .map(|scope| (Rc::clone(&scope.opened), scope.writable))
         });
         if let Some((opened, scope_writable)) = scoped {
+            #[cfg(test)]
+            record_io_measurement(&self.path, |stats| stats.reused_scopes += 1);
             opened.validate()?;
             if writable && !scope_writable {
                 return Err(io::Error::new(
@@ -1207,12 +1210,34 @@ pub(crate) fn delete_state(connection: &Connection, key: &str) -> io::Result<()>
     Ok(())
 }
 
+/// Exclusive end of a BINARY-collated UTF-8 key prefix. An empty prefix (or
+/// one composed solely of the highest scalar) has no finite text upper bound.
+/// SQLite sorts every TEXT key below the empty BLOB used in that case.
+pub(super) fn prefix_end(prefix: &str) -> Option<String> {
+    let mut end = prefix.to_owned();
+    while let Some(last) = end.pop() {
+        if last == char::MAX {
+            continue;
+        }
+        let next = u32::from(last) + 1;
+        // UTF-16 surrogate code points never occur in a Rust string.
+        end.push(char::from_u32(next).unwrap_or('\u{e000}'));
+        return Some(end);
+    }
+    None
+}
+
+const STATES_BY_PREFIX: &str = "SELECT state_key,payload FROM history_state WHERE state_key>=?1 AND state_key<COALESCE(?2,X'') ORDER BY state_key";
+const STATE_KEYS_BY_PREFIX: &str = "SELECT state_key FROM history_state WHERE state_key>=?1 AND state_key<COALESCE(?2,X'') ORDER BY state_key";
+
 pub(crate) fn states<T: DeserializeOwned>(
     connection: &Connection,
     prefix: &str,
 ) -> io::Result<Vec<(String, T)>> {
-    let mut statement = connection.prepare("SELECT state_key,payload FROM history_state WHERE substr(state_key,1,length(?1))=?1 ORDER BY state_key").map_err(sql_error)?;
-    let mut rows = statement.query([prefix]).map_err(sql_error)?;
+    let mut statement = connection.prepare(STATES_BY_PREFIX).map_err(sql_error)?;
+    let mut rows = statement
+        .query(params![prefix, prefix_end(prefix)])
+        .map_err(sql_error)?;
     let mut values = Vec::new();
     let mut budget = SourceHistoryReadBudget::for_query();
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -1234,8 +1259,12 @@ pub(crate) fn states<T: DeserializeOwned>(
 /// List identities before selecting their typed decoder. Prefixes can contain
 /// state from several business families and must not be decoded as one DTO.
 pub(crate) fn state_keys(connection: &Connection, prefix: &str) -> io::Result<Vec<String>> {
-    let mut statement = connection.prepare("SELECT state_key FROM history_state WHERE substr(state_key,1,length(?1))=?1 ORDER BY state_key").map_err(sql_error)?;
-    let mut rows = statement.query([prefix]).map_err(sql_error)?;
+    let mut statement = connection
+        .prepare(STATE_KEYS_BY_PREFIX)
+        .map_err(sql_error)?;
+    let mut rows = statement
+        .query(params![prefix, prefix_end(prefix)])
+        .map_err(sql_error)?;
     let mut values = Vec::new();
     let mut budget = SourceHistoryReadBudget::for_query();
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -1317,6 +1346,62 @@ mod tests {
             &directory.join("state"),
             &"0123456789abcdef".parse().unwrap(),
         )
+    }
+
+    #[test]
+    fn bundled_state_prefix_seeks_match_scalar_scan_with_distractor_sources() {
+        use rusqlite::StatementStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        db.write(|connection| {
+            for source in 0..128 {
+                for generation in 0..16 {
+                    let key = format!("sources/{source:03}/generations/{generation:03}");
+                    set_state(connection, &key, &true)?;
+                }
+            }
+            for key in ["\u{d7ff}/a", "\u{e000}/a", "\u{10ffff}/z", "sources/0010/x", "源/'_%/"] {
+                set_state(connection, key, &false)?;
+            }
+            let total: i64 = connection
+                .query_row("SELECT count(*) FROM history_state", [], |row| row.get(0))
+                .map_err(sql_error)?;
+            let scan_predicate = "FROM history_state WHERE substr(state_key,1,length(?1))=?1 ORDER BY state_key";
+            let old = format!("SELECT state_key {scan_predicate}");
+            for prefix in ["sources/001/", "sources/001", "源/'_%", "\u{d7ff}", "\u{10ffff}", "", "absent/"] {
+                let mut scan = connection.prepare(&old).map_err(sql_error)?;
+                let expected = scan
+                    .query_map([prefix], |row| row.get::<_, String>(0)).map_err(sql_error)?
+                    .collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?;
+                let actual = state_keys(connection, prefix)?;
+                assert_eq!(actual, expected);
+                let values = states::<serde_json::Value>(connection, prefix)?;
+                assert_eq!(values.into_iter().map(|(key, _)| key).collect::<Vec<_>>(), expected);
+                if prefix == "sources/001/" {
+                    for (columns, query) in [("state_key", STATE_KEYS_BY_PREFIX), ("state_key,payload", STATES_BY_PREFIX)] {
+                        let old = format!("SELECT {columns} {scan_predicate}");
+                        let mut scan = connection.prepare(&old).map_err(sql_error)?;
+                        let scanned = scan.query_map([prefix], |_| Ok(())).map_err(sql_error)?
+                            .collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?;
+                        let plan = connection.query_row(
+                            &format!("EXPLAIN QUERY PLAN {query}"),
+                            params![prefix, prefix_end(prefix)], |row| row.get::<_, String>(3)
+                        ).map_err(sql_error)?;
+                        assert!(plan.contains("SEARCH") && plan.contains("state_key>? AND state_key<?"), "{plan}");
+                        let mut seek = connection.prepare(query).map_err(sql_error)?;
+                        let returned = seek.query_map(params![prefix, prefix_end(prefix)], |_| Ok(()))
+                            .map_err(sql_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?.len();
+                        assert_eq!(scanned.len(), expected.len());
+                        assert_eq!(returned, expected.len());
+                        let before = scan.get_status(StatementStatus::VmStep);
+                        let after = seek.get_status(StatementStatus::VmStep);
+                        assert!(after * 4 < before, "scan {before}, range {after}");
+                        eprintln!("SQLite {} | {plan} | matched {returned}/{total}; old VM steps {before}, range {after}", rusqlite::version());
+                    }
+                }
+            }
+            Ok(())
+        }).unwrap();
     }
 
     #[test]
@@ -1416,6 +1501,7 @@ mod tests {
         assert_eq!(
             stats,
             DatabaseIoStats {
+                reused_scopes: 1,
                 calls: 3,
                 connection_opens: 2,
                 write_connection_opens: 1,

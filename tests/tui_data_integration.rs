@@ -248,6 +248,73 @@ fn real_binary_exposes_summary_trends_and_unified_health_json() {
     assert!(health["snapshot"].get("codexHome").is_none());
 }
 
+#[test]
+fn unreadable_account_history_keeps_cli_usage_and_reports_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let codex_home = temp.path().join("codex-home");
+    write_current_rollout_fixture(&codex_home);
+    let history_dir = temp.path().join("state/history-v1");
+    let run = |args: &[&str]| {
+        let output = isolated_command(temp.path())
+            .arg("--codex-home")
+            .arg(&codex_home)
+            .args(["--offline", "--no-rollout-cache"])
+            .args(args)
+            .args(["--format", "json", "--history-dir"])
+            .arg(&history_dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        parse_json(&output)
+    };
+    let summary_args = ["summary", "--range", "7d", "--metric", "tokens"];
+    let baseline = run(&summary_args);
+    assert_eq!(baseline["projects"][0]["label"], "cli-report-project");
+    // From this point the requested usage can only come from persisted history.
+    std::fs::rename(
+        codex_home.join("sessions/rollout-cli-reports.jsonl"),
+        temp.path().join("archived.jsonl"),
+    )
+    .unwrap();
+    let locator = codex_usage_monit::history_runtime::HistoryRuntime::new(
+        history_dir.clone(),
+        &codex_home,
+        false,
+    )
+    .unwrap();
+    let path = locator
+        .source_history()
+        .profile_directory()
+        .join("history.sqlite3");
+    let connection =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    connection.execute(
+        "INSERT INTO history_records(namespace,record_key,sort_time,payload) VALUES ('account','damaged-quota',?1,?2)",
+        rusqlite::params![UtcTimestamp::now().timestamp_millis(), b"invalid"],
+    ).unwrap();
+    drop(connection);
+
+    let summary = run(&summary_args);
+    assert_eq!(summary["schemaVersion"], 1);
+    assert_eq!(summary["value"], baseline["value"]);
+    assert_eq!(summary["projects"][0]["label"], "cli-report-project");
+    let quota_warning = |warnings: &Value| {
+        warnings.as_array().unwrap().iter().any(|warning| {
+            warning
+                .as_str()
+                .is_some_and(|value| value.starts_with("account_quota_history_unavailable:"))
+        })
+    };
+    assert!(quota_warning(&summary["partialReasons"]));
+    let trends = run(&["trends"]);
+    assert_eq!(trends["schemaVersion"], 1);
+    assert!(quota_warning(&trends["historyWarnings"]));
+    assert!(!trends["fifteenMinuteTokens"].as_array().unwrap().is_empty());
+    assert!(trends["weeklyRemainingReadout"].is_null());
+    assert!(trends["weeklyTokensReadout"].is_null());
+}
+
 #[cfg(unix)]
 #[test]
 fn real_binary_combines_fixture_rollouts_with_a_mock_codex_app_server() {

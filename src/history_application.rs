@@ -3,10 +3,14 @@
 //! Preparation owns staging, persistence and initialization. Queries accept an
 //! already prepared runtime and never collect, synchronize, initialize or flush.
 
+pub(crate) mod interactive;
+
 use crate::config::CollectConfig;
 use crate::domain::{Provenance, TaskRecord};
 use crate::history::{HistoryData, HistoryObservation, ObservationBuffer, SummaryBackfillAttempt};
-use crate::history_ownership::{HistoryOwnershipState, OwnershipManifestStatus};
+use crate::history_ownership::{
+    HistoryOwnershipManifest, HistoryOwnershipState, HistoryWriterLease, OwnershipManifestStatus,
+};
 use crate::history_profile_lease::{
     HistoryProfileLeaseGuard, TryHistoryProfileLease, try_acquire_history_profile_lease,
 };
@@ -17,11 +21,11 @@ use crate::history_query::{
 use crate::history_runtime::HistoryRuntime;
 use crate::perf::HistoryMetrics;
 use crate::service::{
-    TryRecorderInstanceLock, default_status_file, incompatible_recorder_for_cutover,
-    try_acquire_recorder_instance_lock,
+    RecorderInstanceLockGuard, TryRecorderInstanceLock, default_status_file,
+    incompatible_recorder_for_cutover, try_acquire_recorder_instance_lock,
 };
+use crate::session_evidence::LocalSessionDigestEvidence;
 use crate::snapshot::{CollectionResult, collect_snapshot};
-use crate::source_export::LocalSessionDigestEvidence;
 use crate::source_history::{
     LocalObservationWriteReport, RedactionProfile, SourceHistoryRemoteActiveRef, SourceKind,
     SourceMetadata,
@@ -104,6 +108,111 @@ pub(crate) fn acquire_runtime_profile_lease(
             ))
         }
     }
+}
+
+/// Proof that the recorder singleton, global service gate, and exact ownership
+/// writer are still held after the legacy recorder and service checks.
+pub(crate) struct VerifiedHistoryCutover<'a> {
+    writer: HistoryWriterLease,
+    _recorder: &'a RecorderInstanceLockGuard,
+    _service_gate: RecorderInstanceLockGuard,
+}
+
+impl VerifiedHistoryCutover<'_> {
+    pub(crate) fn writer(&self) -> &HistoryWriterLease {
+        &self.writer
+    }
+}
+
+pub(crate) fn activate_history(runtime: &HistoryRuntime) -> io::Result<HistoryOwnershipManifest> {
+    activate_history_with(runtime, || {
+        match try_acquire_recorder_instance_lock(runtime.history_root())? {
+            TryRecorderInstanceLock::Acquired(guard) => Ok(guard),
+            TryRecorderInstanceLock::Busy => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "SQLite history initialization deferred while another recorder owns this state",
+            )),
+        }
+    })
+}
+
+pub(crate) fn activate_history_with_recorder(
+    runtime: &HistoryRuntime,
+    recorder: &RecorderInstanceLockGuard,
+) -> io::Result<HistoryOwnershipManifest> {
+    activate_history_with(runtime, || Ok(recorder))
+}
+
+fn activate_history_with<G: std::borrow::Borrow<RecorderInstanceLockGuard>>(
+    runtime: &HistoryRuntime,
+    acquire_recorder: impl FnOnce() -> io::Result<G>,
+) -> io::Result<HistoryOwnershipManifest> {
+    let writer = runtime.ownership().acquire_writer_lease()?;
+    let status = runtime.activation_status()?;
+    if let OwnershipManifestStatus::Initialized(manifest) = &status
+        && manifest.is_sqlite_backend()
+        && manifest.state() == HistoryOwnershipState::V2Active
+    {
+        return Ok(manifest.clone());
+    }
+    let recorder = acquire_recorder()?;
+    let recorder = recorder.borrow();
+    recorder.validate_for_history(runtime.history_root())?;
+    if let Some(status) = incompatible_recorder_for_cutover(
+        &default_status_file(runtime.history_root()),
+        runtime.namespace(),
+        UtcTimestamp::now(),
+    )? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "SQLite history initialization deferred while legacy recorder pid {} may still be active",
+                status.pid
+            ),
+        ));
+    }
+    #[cfg(test)]
+    let root = runtime
+        .service_coordination_root_override
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(crate::service::service_coordination_root)?;
+    #[cfg(not(test))]
+    let root = crate::service::service_coordination_root()?;
+    let service_gate = match crate::service::try_acquire_service_cutover_shared_at(&root)? {
+        TryRecorderInstanceLock::Acquired(guard) => guard,
+        TryRecorderInstanceLock::Busy => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "history cutover is deferred while the current-user service registration is changing",
+            ));
+        }
+    };
+    crate::service::ensure_no_recorder_cutover_blocker_at(&root)?;
+    let observe = || {
+        crate::service::current_user_service_definition_observation()
+            .map_err(|error| io::Error::other(format!("{error:#}")))
+    };
+    #[cfg(test)]
+    let observation = runtime
+        .service_definition_observation_override
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(observe)?;
+    #[cfg(not(test))]
+    let observation = observe()?;
+    crate::service::ensure_service_definition_is_trusted_at(&root, observation)?;
+    #[cfg(test)]
+    if let Some((entered, resume)) = runtime.cutover_pause_after_blocker_check.as_ref() {
+        entered.wait();
+        resume.wait();
+    }
+    let proof = VerifiedHistoryCutover {
+        writer,
+        _recorder: recorder,
+        _service_gate: service_gate,
+    };
+    runtime.activate_prevalidated(status, &proof)
 }
 
 pub(crate) fn runtime_requires_sqlite_initialization(runtime: &HistoryRuntime) -> io::Result<bool> {
@@ -462,7 +571,7 @@ fn prepare_report_history_runtime(runtime: &mut HistoryRuntime) -> Vec<String> {
             ));
         }
         Ok(None) => {
-            if let Err(error) = runtime.ensure_v2_active() {
+            if let Err(error) = activate_history_with_recorder(runtime, &_cutover_guard) {
                 warnings.push(format!("SQLite history initialization failed: {error}"));
             }
         }

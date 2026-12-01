@@ -4,7 +4,8 @@ use std::cell::Cell;
 fn fixture() -> (tempfile::TempDir, PathBuf, InstalledVersion) {
     let temp = tempfile::tempdir_in(env::temp_dir().canonicalize().unwrap()).unwrap();
     let root = temp.path().join("application");
-    let target = install_bytes(&root, &AgentInfo::local(), b"trusted candidate fixture").unwrap();
+    let target =
+        install_bytes(&root, &BuildIdentity::local(), b"trusted candidate fixture").unwrap();
     (temp, root, target)
 }
 
@@ -37,7 +38,7 @@ fn write_executable(path: &Path, bytes: &[u8]) {
 #[test]
 fn immutable_install_rejects_tampering_and_retains_other_versions() {
     let (_temp, root, first) = fixture();
-    let second = install_bytes(&root, &AgentInfo::local(), b"other candidate").unwrap();
+    let second = install_bytes(&root, &BuildIdentity::local(), b"other candidate").unwrap();
     assert_ne!(first.executable, second.executable);
     assert_eq!(
         BINARIES.read_bounded(&first.executable).unwrap(),
@@ -45,7 +46,7 @@ fn immutable_install_rejects_tampering_and_retains_other_versions() {
     );
     fs::write(&first.executable, b"changed bytes").unwrap();
     let error =
-        install_bytes(&root, &AgentInfo::local(), b"trusted candidate fixture").unwrap_err();
+        install_bytes(&root, &BuildIdentity::local(), b"trusted candidate fixture").unwrap_err();
     assert!(error.to_string().contains("update_install_conflict"));
     assert_eq!(fs::read(first.executable).unwrap(), b"changed bytes");
     validate_version(&root, &second).unwrap();
@@ -98,7 +99,7 @@ fn node_update_adopts_standalone_cli_retaining_backup_without_installing_service
     assert_eq!(
         fs::read(
             root.join("adopted-cli")
-                .join(digest(b"existing user executable"))
+                .join(checksum(b"existing user executable"))
         )
         .unwrap(),
         b"existing user executable"
@@ -150,7 +151,7 @@ fn later_update_changes_pointer_without_replacing_open_launcher() {
     let entry = directory.join(BINARY_NAME);
     let initial = fs::read(&entry).unwrap();
     let mut reader = File::open(&entry).unwrap();
-    let second = install_bytes(&root, &AgentInfo::local(), b"later candidate fixture").unwrap();
+    let second = install_bytes(&root, &BuildIdentity::local(), b"later candidate fixture").unwrap();
     let report = apply_at(
         &root,
         second.clone(),
@@ -236,7 +237,7 @@ fn pending_update_does_not_silently_change_scope_or_candidate() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("update_pending"));
-    let other = install_bytes(&root, &AgentInfo::local(), b"different candidate").unwrap();
+    let other = install_bytes(&root, &BuildIdentity::local(), b"different candidate").unwrap();
     let error = apply_at(
         &root,
         other,
@@ -433,114 +434,10 @@ fn launcher_rejects_a_tampered_target_instead_of_running_it() {
 }
 
 #[test]
-fn semantic_downgrade_is_never_enabled_by_development_override() {
-    for (older, newer) in [
-        ("0.5.0", "0.6.0"),
-        ("1.0.0-rc.2", "1.0.0-rc.10"),
-        ("1.0.0-rc.1", "1.0.0"),
-        ("1.2.9", "1.2.10"),
-    ] {
-        let error = ensure_not_downgrade(older, "a", newer, Some("b"), true).unwrap_err();
-        assert!(error.to_string().contains("update_downgrade_blocked"));
-        ensure_not_downgrade(newer, "b", older, Some("a"), false).unwrap();
-    }
-    assert!(
-        ensure_not_downgrade("0.6.0", "a", "0.6.0", Some("b"), false)
-            .unwrap_err()
-            .to_string()
-            .contains("update_build_conflict")
-    );
-    ensure_not_downgrade("0.6.0", "a", "0.6.0", Some("b"), true).unwrap();
-    ensure_not_downgrade("0.6.0+build", "a", "0.6.0", Some("a"), false).unwrap();
-}
-
-#[test]
-fn semantic_versions_reject_invalid_complete_input_on_either_side() {
-    for invalid in [
-        "",
-        "1.0",
-        "v1.0.0",
-        "01.0.0",
-        "1.00.0",
-        "1.0.00",
-        "1.0.0-01",
-        "1.0.0-rc.01",
-        "1.0.0-",
-        "1.0.0+",
-        "1.0.0+foo..bar",
-        "1.0.0+bad_name",
-        "1.0.0+meta+extra",
-        "1.0.0+build\n",
-        "18446744073709551616.0.0",
-    ] {
-        for (target, installed) in [(invalid, "1.0.0"), ("1.0.0", invalid)] {
-            let error =
-                ensure_not_downgrade(target, "same", installed, Some("same"), true).unwrap_err();
-            assert!(
-                error.to_string().contains("update_version_invalid"),
-                "{invalid:?}: {error}"
-            );
-        }
-    }
-}
-
-#[test]
-fn semantic_versions_preserve_precedence_without_narrow_prerelease_numbers() {
-    let ordered = [
-        "1.0.0-alpha",
-        "1.0.0-alpha.1",
-        "1.0.0-alpha.beta",
-        "1.0.0-beta",
-        "1.0.0-beta.2",
-        "1.0.0-beta.11",
-        "1.0.0-rc.1",
-        "1.0.0",
-        "1.0.1",
-        "1.1.0",
-        "2.0.0",
-        "18446744073709551615.0.0",
-    ];
-    for pair in ordered.windows(2) {
-        assert_eq!(
-            compare_versions(pair[0], pair[1]).unwrap(),
-            std::cmp::Ordering::Less
-        );
-        assert_eq!(
-            compare_versions(pair[1], pair[0]).unwrap(),
-            std::cmp::Ordering::Greater
-        );
-    }
-    let smaller = format!("1.0.0-{}", "9".repeat(100));
-    let larger = format!("1.0.0-1{}", "0".repeat(100));
-    assert_eq!(
-        compare_versions(&smaller, &larger).unwrap(),
-        std::cmp::Ordering::Less
-    );
-    assert_eq!(
-        compare_versions(&larger, "1.0.0-alpha").unwrap(),
-        std::cmp::Ordering::Less
-    );
-}
-
-#[test]
-fn semantic_metadata_does_not_bypass_source_build_identity() {
-    let target = "1.0.0+001.new-build";
-    let installed = "1.0.0+old-build";
-    assert_eq!(
-        compare_versions(target, installed).unwrap(),
-        std::cmp::Ordering::Equal
-    );
-    ensure_not_downgrade(target, "same", installed, Some("same"), false).unwrap();
-    let error = ensure_not_downgrade(target, "new", installed, Some("old"), false).unwrap_err();
-    assert!(error.to_string().contains("update_build_conflict"));
-    ensure_not_downgrade(target, "new", installed, Some("old"), true).unwrap();
-}
-
-#[test]
 fn sync_cannot_downgrade_shared_state_below_managed_cli_version() {
     let (temp, root, mut target) = fixture();
     let directory = temp.path().join("bin");
-    let mut new_info = AgentInfo::local();
+    let mut new_info = BuildIdentity::local();
     new_info.version = "99.0.0".into();
     let newer = install_bytes(&root, &new_info, b"newer version").unwrap();
     apply_at(
@@ -552,7 +449,7 @@ fn sync_cannot_downgrade_shared_state_below_managed_cli_version() {
         || Ok(absent(&newer)),
     )
     .unwrap();
-    target.version = AgentInfo::local().version;
+    target.version = BuildIdentity::local().version;
     let error = apply_at(
         &root,
         target,
@@ -608,10 +505,10 @@ fn prune_requires_explicit_ids_and_external_reference_acknowledgement() {
 #[test]
 fn prune_keeps_current_service_cli_and_pending_references() {
     let (temp, root, current) = fixture();
-    let cli = install_bytes(&root, &AgentInfo::local(), b"selected cli").unwrap();
-    let service = install_bytes(&root, &AgentInfo::local(), b"registered recorder").unwrap();
-    let pending = install_bytes(&root, &AgentInfo::local(), b"pending update").unwrap();
-    let unused = install_bytes(&root, &AgentInfo::local(), b"unused old version").unwrap();
+    let cli = install_bytes(&root, &BuildIdentity::local(), b"selected cli").unwrap();
+    let service = install_bytes(&root, &BuildIdentity::local(), b"registered recorder").unwrap();
+    let pending = install_bytes(&root, &BuildIdentity::local(), b"pending update").unwrap();
+    let unused = install_bytes(&root, &BuildIdentity::local(), b"unused old version").unwrap();
     let directory = temp.path().join("bin");
     apply_at(
         &root,
@@ -668,8 +565,8 @@ fn prune_keeps_current_service_cli_and_pending_references() {
 #[test]
 fn prune_is_dry_by_default_and_keeps_unknown_contents() {
     let (_temp, root, current) = fixture();
-    let old = install_bytes(&root, &AgentInfo::local(), b"unused old version").unwrap();
-    let unknown = install_bytes(&root, &AgentInfo::local(), b"unknown extra contents").unwrap();
+    let old = install_bytes(&root, &BuildIdentity::local(), b"unused old version").unwrap();
+    let unknown = install_bytes(&root, &BuildIdentity::local(), b"unknown extra contents").unwrap();
     fs::write(
         unknown.executable.parent().unwrap().join("user-file"),
         b"retain me",
@@ -715,7 +612,7 @@ fn reexecuted_candidate_reports_require_identity_scope_and_exit_agreement() {
         || Ok(absent(&target)),
     )
     .unwrap();
-    let info = AgentInfo::local();
+    let info = BuildIdentity::local();
     validate_apply_report(
         &report,
         &info,
@@ -864,7 +761,7 @@ fn registered_cli_takes_precedence_over_a_different_path_entry() {
     let other_directory = temp.path().join("other-bin");
     let other = other_directory.join(BINARY_NAME);
     write_executable(&other, b"other PATH executable");
-    let second = install_bytes(&root, &AgentInfo::local(), b"next candidate").unwrap();
+    let second = install_bytes(&root, &BuildIdentity::local(), b"next candidate").unwrap();
     let report = apply_at(
         &root,
         second.clone(),
@@ -1346,7 +1243,7 @@ fn windows_launcher_probe_rejects_malformed_pe_without_loader_dialogs() {
     bytes[64..68].copy_from_slice(b"PE\0\0");
     write_executable(&entry, &bytes);
     let error_mode = unsafe { GetThreadErrorMode() };
-    assert!(!verify_compatible_launcher(&root, &entry, &digest(&bytes), &target).unwrap());
+    assert!(!verify_compatible_launcher(&root, &entry, &checksum(&bytes), &target).unwrap());
     assert_eq!(unsafe { GetThreadErrorMode() }, error_mode);
     assert!(!root.join(REGISTRATION).exists());
     assert!(!root.join(JOURNAL).exists());
@@ -1366,7 +1263,7 @@ fn windows_running_incompatible_executable_fails_before_recorder_and_can_retry()
     let old_bytes = fs::read(env::current_exe().unwrap()).unwrap();
     let mut new_bytes = old_bytes.clone();
     new_bytes.extend_from_slice(b"different candidate PE overlay");
-    let target = install_bytes(&root, &AgentInfo::local(), &new_bytes).unwrap();
+    let target = install_bytes(&root, &BuildIdentity::local(), &new_bytes).unwrap();
     let directory = temp.path().join("portable CLI");
     let entry = directory.join(BINARY_NAME);
     write_executable(&entry, &old_bytes);
@@ -1524,7 +1421,7 @@ fn repair_uses_newer_registered_selection_independently_of_the_calling_build() {
         || Ok(absent(&first)),
     )
     .unwrap();
-    let mut newer_info = AgentInfo::local();
+    let mut newer_info = BuildIdentity::local();
     newer_info.version = "9999.0.0".into();
     newer_info.build_id = "f".repeat(64);
     let newer = install_bytes(&root, &newer_info, b"newer selected immutable build").unwrap();
@@ -1538,7 +1435,7 @@ fn repair_uses_newer_registered_selection_independently_of_the_calling_build() {
     )
     .unwrap();
     // The test/calling executable still identifies as the original build.
-    assert_ne!(AgentInfo::local().build_id, newer.build_id);
+    assert_ne!(BuildIdentity::local().build_id, newer.build_id);
     assert_eq!(selected_cli_executable_at(&root).unwrap(), newer.executable);
     let before = fs::read(root.join(REGISTRATION)).unwrap();
     assert_eq!(repair_cli_at(&root).unwrap(), entry);

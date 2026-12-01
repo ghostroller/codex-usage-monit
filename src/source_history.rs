@@ -724,22 +724,6 @@ impl SourceHistoryWriter<'_, '_, '_> {
         })
     }
 
-    fn transaction_fenced_nowait<T>(
-        &self,
-        operation: impl FnOnce(&SourceHistoryStore) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let database = self.store.sqlite_database();
-        self.validate()?;
-        database.write_nowait(|_| {
-            let result = operation(self.store);
-            let fence = self.validate();
-            match (result, fence) {
-                (_, Err(error)) => Err(error),
-                (result, Ok(())) => result,
-            }
-        })
-    }
-
     pub fn save_source_metadata(&self, metadata: &SourceMetadata) -> io::Result<()> {
         self.transaction_fenced(|store| store.save_source_metadata_unfenced(metadata))
     }
@@ -902,8 +886,13 @@ impl SourceHistoryWriter<'_, '_, '_> {
         publication: &PrevalidatedFactPublication,
     ) -> io::Result<FactActivationReport> {
         self.validate_redaction(publication.redaction_profile())?;
-        self.transaction_fenced_nowait(|store| {
-            store.publish_prevalidated_fact_batch_unfenced(publication)
+        let database = self.store.sqlite_database();
+        database.write_nowait(|connection| {
+            let report = self
+                .store
+                .sqlite_publish_fact_batch(connection, publication);
+            self.validate()?;
+            report
         })
     }
 
@@ -917,10 +906,16 @@ impl SourceHistoryWriter<'_, '_, '_> {
         {
             return true;
         }
-        self.transaction_fenced(|store| {
-            Ok(store.cleanup_prevalidated_fact_publication_unfenced(publication))
-        })
-        .unwrap_or(true)
+        self.store
+            .sqlite_database()
+            .write(|connection| {
+                let cleanup = self
+                    .store
+                    .sqlite_cleanup_fact_publication(connection, publication);
+                self.validate()?;
+                cleanup
+            })
+            .is_err()
     }
 
     /// Stages one complete, invisible fact candidate and atomically publishes
@@ -1247,25 +1242,23 @@ impl SourceHistoryStore {
         self.with_source_metadata_shared(source_id, |metadata| Ok(metadata.clone()))
     }
 
-    pub(super) fn load_source_metadata_with_budget(
+    fn sqlite_source_metadata(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
-        budget: &mut SourceHistoryReadBudget,
+        budget: Option<&mut SourceHistoryReadBudget>,
     ) -> io::Result<SourceMetadata> {
-        let database = self.sqlite_database();
-
-        database.read(|connection| {
-            let key =
-                database.namespace(&self.source_directory(source_id).join(SOURCE_METADATA_FILE))?;
-            let envelope = sqlite_state_bounded::<SourceMetadataEnvelope>(
-                connection,
-                &key,
-                MAX_METADATA_FILE_BYTES,
-                Some(budget),
-            )?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "source metadata is missing"))?;
-            self.validate_sqlite_source_metadata(envelope, source_id)
-        })
+        let key = self
+            .sqlite_database()
+            .namespace(&self.source_directory(source_id).join(SOURCE_METADATA_FILE))?;
+        let envelope = sqlite_state_bounded::<SourceMetadataEnvelope>(
+            connection,
+            &key,
+            MAX_METADATA_FILE_BYTES,
+            budget,
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "source metadata is missing"))?;
+        self.validate_sqlite_source_metadata(envelope, source_id)
     }
 
     /// Holds the stable source lock across a metadata-dependent read.
@@ -1280,20 +1273,8 @@ impl SourceHistoryStore {
         source_id: &NodeId,
         operation: impl FnOnce(&SourceMetadata) -> io::Result<T>,
     ) -> io::Result<T> {
-        let database = self.sqlite_database();
-
-        database.read(|connection| {
-            let key =
-                database.namespace(&self.source_directory(source_id).join(SOURCE_METADATA_FILE))?;
-            let envelope = sqlite_state_bounded::<SourceMetadataEnvelope>(
-                connection,
-                &key,
-                MAX_METADATA_FILE_BYTES,
-                None,
-            )?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "source metadata is missing"))?;
-            let metadata = self.validate_sqlite_source_metadata(envelope, source_id)?;
-            operation(&metadata)
+        self.sqlite_database().read(|connection| {
+            operation(&self.sqlite_source_metadata(connection, source_id, None)?)
         })
     }
 
@@ -1306,8 +1287,8 @@ impl SourceHistoryStore {
         database.read_if_exists(|connection| {
                 let prefix = format!("{}/", database.namespace(&self.sources_directory())?);
                 let mut sources = Vec::new();
-                let mut statement = connection.prepare("SELECT state_key,payload FROM history_state WHERE substr(state_key,1,length(?1))=?1 AND substr(state_key,-12)='/source.json' ORDER BY state_key").map_err(database::sql_error)?;
-                let mut rows = statement.query([&prefix]).map_err(database::sql_error)?;
+                let mut statement = connection.prepare("SELECT state_key,payload FROM history_state WHERE state_key>=?1 AND state_key<?2 AND substr(state_key,-12)='/source.json' ORDER BY state_key").map_err(database::sql_error)?;
+                let mut rows = statement.query(rusqlite::params![&prefix, database::prefix_end(&prefix)]).map_err(database::sql_error)?;
                 while let Some(row) = rows.next().map_err(database::sql_error)? {
                     let key = row.get_ref(0).map_err(database::sql_error)?.as_str().map_err(|error| invalid_data(error.to_string()))?;
                     let Some(relative) = key

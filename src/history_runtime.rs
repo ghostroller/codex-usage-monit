@@ -3,10 +3,8 @@
 //! Construction resolves and validates one stable filesystem namespace, but
 //! deliberately does not initialize ownership or retain old quota. Callers choose
 //! the cutover point by invoking [`HistoryRuntime::ensure_v2_active`].
-//! The ownership lease fences upgraded, cooperating writers only. Before that
-//! explicit call, orchestration must stop any old binary that does not know
-//! about the ownership manifest; this module cannot prove such a process is
-//! absent.
+//! Startup verifies recorder status and service registration, then retains the
+//! recorder slot, service cutover gate, and ownership lease through activation.
 
 use std::fs;
 use std::io;
@@ -28,15 +26,12 @@ use crate::project_mapping::{
     PROJECT_MAPPING_REGISTRATION_FAILED_WARNING, ProjectMappingStore, ProjectObservation,
 };
 #[cfg(test)]
-use crate::service::try_acquire_service_cutover_exclusive_at;
 use crate::service::{
     ServiceDefinitionObservation, TryRecorderInstanceLock,
-    current_user_service_definition_observation, ensure_no_recorder_cutover_blocker_at,
-    ensure_service_definition_is_trusted_at, service_coordination_root,
-    try_acquire_service_cutover_shared_at,
+    try_acquire_service_cutover_exclusive_at, try_acquire_service_cutover_shared_at,
 };
+use crate::session_evidence::{LocalSessionDigestEvidence, finalize_local_session_digests};
 use crate::source_export::{
-    LocalSessionDigestEvidence, finalize_local_session_digests,
     local_project_descriptors_with_resolver, normalize_observation_project_keys,
 };
 use crate::source_history::{
@@ -118,14 +113,14 @@ pub struct HistoryRuntime {
     last_gc_schedule_check: Mutex<Option<Instant>>,
     pending_runtime_warning: Mutex<Option<String>>,
     #[cfg(test)]
-    service_coordination_root_override: Option<PathBuf>,
+    pub(crate) service_coordination_root_override: Option<PathBuf>,
     #[cfg(test)]
-    cutover_pause_after_blocker_check: Option<(
+    pub(crate) cutover_pause_after_blocker_check: Option<(
         std::sync::Arc<std::sync::Barrier>,
         std::sync::Arc<std::sync::Barrier>,
     )>,
     #[cfg(test)]
-    service_definition_observation_override: Option<ServiceDefinitionObservation>,
+    pub(crate) service_definition_observation_override: Option<ServiceDefinitionObservation>,
 }
 
 impl HistoryRuntime {
@@ -939,7 +934,10 @@ impl HistoryRuntime {
     /// Ownership and service coordination fence old writers throughout
     /// initialization and crash recovery; derived usage is rebuilt on demand.
     pub fn ensure_v2_active(&mut self) -> io::Result<HistoryOwnershipManifest> {
-        let lease = self.ownership.acquire_writer_lease()?;
+        crate::history_application::activate_history(self)
+    }
+
+    pub(crate) fn activation_status(&self) -> io::Result<OwnershipManifestStatus> {
         let manifest_status = self.ownership.load_manifest()?;
         validate_missing_ownership_database(&self.source_history, &manifest_status)?;
         if let OwnershipManifestStatus::Initialized(manifest) = &manifest_status
@@ -948,36 +946,18 @@ impl HistoryRuntime {
         {
             self.validate_manifest_binding(manifest)?;
             self.validate_sqlite_write_backend(manifest)?;
-            return Ok(manifest.clone());
         }
-        let coordination_root = self.service_coordination_root_for_cutover()?;
-        let _service_gate = match try_acquire_service_cutover_shared_at(&coordination_root)? {
-            TryRecorderInstanceLock::Acquired(guard) => guard,
-            TryRecorderInstanceLock::Busy => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "history cutover is deferred while the current-user service registration is changing",
-                ));
-            }
-        };
-        // A failed service replacement can leave an old automatic-start
-        // registration whose future execution cannot be excluded. The
-        // durable state-root marker deliberately blocks both a fresh cutover
-        // and recovery from Migrating; it has no stale timeout.
-        ensure_no_recorder_cutover_blocker_at(&coordination_root)?;
-        ensure_service_definition_is_trusted_at(
-            &coordination_root,
-            self.service_definition_observation_for_cutover()?,
-        )?;
-        #[cfg(test)]
-        if let Some((entered, resume)) = self.cutover_pause_after_blocker_check.as_ref() {
-            entered.wait();
-            resume.wait();
-        }
+        Ok(manifest_status)
+    }
 
+    pub(crate) fn activate_prevalidated(
+        &self,
+        manifest_status: OwnershipManifestStatus,
+        proof: &crate::history_application::VerifiedHistoryCutover<'_>,
+    ) -> io::Result<HistoryOwnershipManifest> {
         let manifest = match manifest_status {
             OwnershipManifestStatus::Uninitialized => {
-                match self.ownership.initialize_v1_active(&lease)? {
+                match self.ownership.initialize_v1_active(proof.writer())? {
                     InitializeV1Outcome::Initialized(manifest)
                     | InitializeV1Outcome::Existing(manifest) => manifest,
                 }
@@ -987,31 +967,12 @@ impl HistoryRuntime {
         self.validate_manifest_binding(&manifest)?;
         let active = crate::sqlite_history_initialization::activate_sqlite_history(
             &self.ownership,
-            &lease,
+            proof,
             &manifest,
             &self.source_history,
         )?;
         self.validate_manifest_binding(&active)?;
         Ok(active)
-    }
-
-    fn service_coordination_root_for_cutover(&self) -> io::Result<PathBuf> {
-        #[cfg(test)]
-        if let Some(root) = self.service_coordination_root_override.as_ref() {
-            return Ok(root.clone());
-        }
-        service_coordination_root()
-    }
-
-    fn service_definition_observation_for_cutover(
-        &self,
-    ) -> io::Result<ServiceDefinitionObservation> {
-        #[cfg(test)]
-        if let Some(observation) = self.service_definition_observation_override.as_ref() {
-            return Ok(observation.clone());
-        }
-        current_user_service_definition_observation()
-            .map_err(|error| io::Error::other(format!("{error:#}")))
     }
 
     #[cfg(test)]
@@ -2432,6 +2393,27 @@ mod tests {
                 complete: true,
             })
         );
+    }
+
+    #[test]
+    fn cutover_rejects_a_recorder_guard_from_another_state_root() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        let other = runtime(left.path(), false);
+        let runtime = runtime(right.path(), false);
+        let TryRecorderInstanceLock::Acquired(guard) =
+            crate::service::try_acquire_recorder_instance_lock(other.history_root()).unwrap()
+        else {
+            panic!("isolated recorder slot unavailable");
+        };
+        assert!(
+            crate::history_application::activate_history_with_recorder(&runtime, &guard).is_err()
+        );
+        assert_eq!(
+            runtime.ownership.load_manifest().unwrap(),
+            OwnershipManifestStatus::Uninitialized
+        );
+        assert!(!runtime.source_history.sqlite_database().exists().unwrap());
     }
 
     #[test]

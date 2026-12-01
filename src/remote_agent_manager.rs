@@ -2,177 +2,19 @@
 //! This is deliberately independent from the framed data protocol. It does not
 //! negotiate or translate older data protocols.
 
+use crate::release::preparation::{
+    AgentManifest, LAYOUT, LocalStaging, MAX_INFO, TIMEOUT, nonce, preparation_script,
+    safe_diagnostic, successful, verify_match,
+};
+use crate::release::{BuildIdentity, checksum};
+use crate::remote_transport::{SSH_OPTIONS, SshCommandEnvironment};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
-    io::Read,
+    fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
-
-use crate::{
-    private_state_store::PrivateStoreLayout,
-    remote_protocol::REMOTE_PROTOCOL_VERSION,
-    remote_transport::{SSH_OPTIONS, SshCommandEnvironment},
-};
-
-const MAX_BINARY: u64 = 128 * 1024 * 1024;
-const MAX_INFO: usize = 64 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(300);
-const TARGETS: &[&str] = &[
-    "x86_64-pc-windows-msvc",
-    "x86_64-apple-darwin",
-    "aarch64-apple-darwin",
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-];
-const LAYOUT: PrivateStoreLayout = PrivateStoreLayout {
-    store_name: "managed remote agents",
-    data_file_name: "agent",
-    data_path_name: "agent executable",
-    data_subject: "agent executable",
-    lock_file_name: "install.lock",
-    lock_subject: "agent install lock",
-    temporary_subject: "agent staging file",
-    maximum_file_bytes: MAX_BINARY,
-};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AgentInfo {
-    pub schema_version: u32,
-    pub product: String,
-    pub version: String,
-    pub build_id: String,
-    pub target: String,
-    pub protocol_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executable_sha256: Option<String>,
-}
-
-impl AgentInfo {
-    pub fn local() -> Self {
-        Self {
-            schema_version: 1,
-            product: "codex-usage-monit".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            build_id: env!("MONIT_BUILD_ID").into(),
-            target: env!("MONIT_BUILD_TARGET").into(),
-            protocol_version: REMOTE_PROTOCOL_VERSION,
-            executable_sha256: None,
-        }
-    }
-
-    pub fn with_checksum(mut self) -> Result<Self> {
-        self.executable_sha256 = Some(checksum(&read_binary(&env::current_exe()?)?));
-        Ok(self)
-    }
-
-    pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.schema_version == 1 && self.product == "codex-usage-monit",
-            "agent_info_invalid: unsupported bootstrap metadata"
-        );
-        ensure!(
-            is_hash(&self.build_id)
-                && self.version.len() <= 80
-                && !self.version.is_empty()
-                && self
-                    .version
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')),
-            "agent_info_invalid: invalid build identity"
-        );
-        ensure!(
-            TARGETS.contains(&self.target.as_str())
-                || matches!(
-                    self.target.as_str(),
-                    "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
-                ),
-            "agent_target_unsupported: {}",
-            self.target
-        );
-        Ok(())
-    }
-
-    pub fn check_protocol(&self) -> Result<()> {
-        ensure!(
-            self.protocol_version == REMOTE_PROTOCOL_VERSION,
-            "agent_version_mismatch: remote {} protocol {} build {}; local {} requires protocol {} build {}. Use Settings [B] Update node or remote deploy HOST. Old data protocols are not supported.",
-            self.version,
-            self.protocol_version,
-            self.build_id,
-            env!("CARGO_PKG_VERSION"),
-            REMOTE_PROTOCOL_VERSION,
-            env!("MONIT_BUILD_ID")
-        );
-        Ok(())
-    }
-
-    pub fn summary(&self) -> String {
-        format!(
-            "version={} protocol={} build={} target={}",
-            self.version, self.protocol_version, self.build_id, self.target
-        )
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AgentManifest {
-    schema_version: u32,
-    agent: AgentInfo,
-    file: String,
-    size: u64,
-    sha256: String,
-}
-
-fn is_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-fn checksum(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-fn read_binary(path: &Path) -> Result<Vec<u8>> {
-    let file = fs::File::open(path)
-        .with_context(|| format!("agent_artifact_missing: {}", path.display()))?;
-    ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= MAX_BINARY,
-        "agent_artifact_invalid: binary must be a regular file under 128 MiB"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_BINARY + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        !bytes.is_empty() && bytes.len() as u64 <= MAX_BINARY,
-        "agent_artifact_invalid: invalid binary size"
-    );
-    Ok(bytes)
-}
-
-fn artifact_name(target: &str) -> String {
-    crate::release::artifact_name(target)
-}
-
-/// Candidate execution is permitted only after the bootstrap validates it.
-pub(crate) fn install_self(expected_sha256: &str) -> Result<String> {
-    ensure!(
-        is_hash(expected_sha256),
-        "agent_checksum_invalid: expected SHA-256 must be lowercase hex"
-    );
-    ensure!(
-        checksum(&read_binary(&env::current_exe()?)?) == expected_sha256,
-        "agent_checksum_mismatch: candidate executable changed"
-    );
-    Ok(crate::update::install_current()?
-        .to_string_lossy()
-        .into_owned())
-}
 
 #[cfg(test)]
 type CommandRunner<'a> = &'a dyn Fn(&Command) -> Result<Output>;
@@ -293,7 +135,7 @@ impl<'a> AgentConnection<'a> {
         };
         crate::update::validate_apply_report(
             &report,
-            &AgentInfo::local(),
+            &BuildIdentity::local(),
             Path::new(installed),
             scope,
             validation_exit_code,
@@ -301,7 +143,7 @@ impl<'a> AgentConnection<'a> {
         Ok(report)
     }
 
-    pub fn inspect(&self, executable: &str, sha256: bool) -> Result<Option<AgentInfo>> {
+    pub fn inspect(&self, executable: &str, sha256: bool) -> Result<Option<BuildIdentity>> {
         crate::remotes_config::validate_agent_executable(executable).map_err(anyhow::Error::msg)?;
         let mut args = vec!["remote-agent", "info"];
         if sha256 {
@@ -327,7 +169,7 @@ impl<'a> AgentConnection<'a> {
                 output.status.code()
             );
         }
-        let info: AgentInfo = serde_json::from_slice(&output.stdout)
+        let info: BuildIdentity = serde_json::from_slice(&output.stdout)
             .context("agent_info_invalid: expected bootstrap JSON (check shell startup output)")?;
         info.validate()?;
         Ok(Some(info))
@@ -366,7 +208,7 @@ impl<'a> AgentConnection<'a> {
     /// environment override, current-executable copy or upload fallback exists.
     pub fn deploy(&self, executable: &str) -> Result<String> {
         let target = self.target(executable)?;
-        let mut required = AgentInfo::local();
+        let mut required = BuildIdentity::local();
         required.target = target;
         let stage = format!(".codex-usage-monit-release-{}", nonce()?);
         let windows = required.target.contains("windows");
@@ -475,7 +317,7 @@ impl<'a> AgentConnection<'a> {
         let target = self.target(executable)?;
         let staging = LocalStaging::new()?;
         let (path, digest) = self.artifact(&target, bundle, &staging.0)?;
-        let mut required = AgentInfo::local();
+        let mut required = BuildIdentity::local();
         required.target = target.clone();
         let upload = format!(
             ".codex-usage-monit-upload-{}{}",
@@ -535,7 +377,7 @@ impl<'a> AgentConnection<'a> {
     fn install_candidate(
         &self,
         candidate: &str,
-        required: &AgentInfo,
+        required: &BuildIdentity,
         digest: &str,
     ) -> Result<String> {
         let output = self.ssh(&crate::remote_transport::remote_executable_command(
@@ -568,7 +410,7 @@ impl<'a> AgentConnection<'a> {
         directory: &Path,
         staging: &Path,
     ) -> Result<(PathBuf, String)> {
-        let mut expected = AgentInfo::local();
+        let mut expected = BuildIdentity::local();
         expected.target = target.to_owned();
         let bytes = crate::release::read_bundle_binary(directory, &expected)?;
         let digest = checksum(&bytes);
@@ -578,7 +420,7 @@ impl<'a> AgentConnection<'a> {
     }
 }
 
-fn release_script(required: &AgentInfo, stage: &str) -> Result<String> {
+fn release_script(required: &BuildIdentity, stage: &str) -> Result<String> {
     preparation_script(
         &serde_json::to_value(required)?,
         stage,
@@ -586,216 +428,6 @@ fn release_script(required: &AgentInfo, stage: &str) -> Result<String> {
     )
 }
 
-fn preparation_script(required: &serde_json::Value, stage: &str, windows: bool) -> Result<String> {
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(required)?);
-    if windows {
-        Ok(format!(
-            "{}\ntry {{ $e=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')) | ConvertFrom-Json; Invoke-ReleasePreparation $e '{stage}' | ConvertTo-Json -Depth 8 -Compress; exit 0 }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}\n",
-            include_str!("remote_agent_manager/release_bootstrap.ps1")
-        ))
-    } else {
-        Ok(format!(
-            "{}\nimport base64, sys\ntry:\n    print(json.dumps(prepare_release(json.loads(base64.b64decode('{encoded}')), '{stage}')))\nexcept Exception as error:\n    print(str(error), file=sys.stderr)\n    sys.exit(1)\n",
-            include_str!("remote_agent_manager/release_bootstrap.py")
-        ))
-    }
-}
-
-/// A local update follows the explicitly trusted bundle's identity. Remote
-/// deployment separately requires a build matching its center.
-fn read_local_bundle(bundle: &Path, target: &str) -> Result<(AgentInfo, Vec<u8>)> {
-    let manifest = crate::release::ReleaseManifest::read(&bundle.join("release-manifest.json"))?;
-    manifest.artifact(target)?;
-    let expected = AgentInfo {
-        schema_version: manifest.schema_version,
-        product: manifest.product,
-        version: manifest.version,
-        build_id: manifest.build_id,
-        target: target.to_owned(),
-        protocol_version: manifest.protocol_version,
-        executable_sha256: None,
-    };
-    let binary = crate::release::read_bundle_binary(bundle, &expected)?;
-    Ok((expected, binary))
-}
-
-/// Acquisition differs only in transport; activation always runs the verified
-/// target binary's shared `update apply` command.
-pub(crate) fn update_local(
-    version: &str,
-    bundle: Option<&Path>,
-    options: &crate::update::ApplyOptions,
-) -> Result<crate::update::UpdateReport> {
-    let stage = LocalStaging::new()?;
-    let target = AgentInfo::local()
-        .target
-        .replace("-linux-gnu", "-linux-musl");
-    ensure!(
-        TARGETS.contains(&target.as_str()),
-        "release_target_unsupported: {target}"
-    );
-    let windows = target.contains("windows");
-    let (candidate, expected, digest) = if let Some(bundle) = bundle {
-        eprintln!("warning: executing an explicitly trusted development bundle");
-        let (expected, binary) = read_local_bundle(bundle, &target)?;
-        let digest = checksum(&binary);
-        let candidate = stage.0.join(if windows {
-            "candidate.exe"
-        } else {
-            "candidate"
-        });
-        LAYOUT.write_atomically(&candidate, &binary)?;
-        (candidate, expected, digest)
-    } else {
-        let version = version.strip_prefix('v').unwrap_or(version);
-        ensure!(
-            !version.is_empty()
-                && version.len() <= 80
-                && version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')),
-            "release_version_invalid: expected latest or a release version"
-        );
-        let name = format!(".codex-usage-monit-release-{}", nonce()?);
-        let required = serde_json::json!({"target": target, "version": version});
-        let input = stage.0.join(if windows {
-            "bootstrap.ps1"
-        } else {
-            "bootstrap"
-        });
-        let script = preparation_script(&required, &name, windows)?;
-        let bytes = if windows {
-            windows_script_bytes(&script)
-        } else {
-            script.into_bytes()
-        };
-        LAYOUT.write_atomically(&input, &bytes)?;
-        let mut command = if windows {
-            let mut command = Command::new("powershell.exe");
-            command
-                .args(["-NoProfile", "-NonInteractive", "-File"])
-                .arg(&input);
-            command
-        } else {
-            let mut command = Command::new("python3");
-            command.arg("-");
-            command
-        };
-        command.current_dir(&stage.0);
-        let output = crate::bounded_process::output_cancellable_with_stdin(
-            &mut command,
-            TIMEOUT,
-            MAX_INFO,
-            if windows {
-                Stdio::null()
-            } else {
-                Stdio::from(fs::File::open(input)?)
-            },
-            || false,
-        )
-        .context("release_prepare_failed: local download bootstrap unavailable")?;
-        successful(&output, "release_prepare_failed")?;
-        let manifest: AgentManifest =
-            serde_json::from_slice(&output.stdout).context("release_manifest_invalid")?;
-        manifest.agent.validate()?;
-        ensure!(
-            manifest.agent.target == target
-                && (version == "latest" || manifest.agent.version == version)
-                && manifest.schema_version == 1
-                && manifest.file == artifact_name(&target)
-                && manifest.size > 0
-                && manifest.size <= MAX_BINARY
-                && is_hash(&manifest.sha256),
-            "release_manifest_invalid: downloaded identity differs"
-        );
-        (
-            stage
-                .0
-                .join(name)
-                .join(if windows { "agent.exe" } else { "agent" }),
-            manifest.agent,
-            manifest.sha256,
-        )
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))?;
-    }
-    ensure!(
-        checksum(&read_binary(&candidate)?) == digest,
-        "release_checksum_mismatch: candidate changed"
-    );
-    let output = crate::bounded_process::output(
-        Command::new(&candidate).args(["remote-agent", "info", "--sha256"]),
-        Duration::from_secs(30),
-        MAX_INFO,
-    )?;
-    successful(&output, "release_candidate_invalid")?;
-    let actual: AgentInfo = serde_json::from_slice(&output.stdout)?;
-    verify_match(&actual, &expected, &digest)?;
-    let mut command = Command::new(candidate);
-    command.args([
-        "update",
-        "apply",
-        "--scope",
-        match options.scope {
-            crate::update::UpdateScope::Sync => "sync",
-            crate::update::UpdateScope::Node => "node",
-        },
-        "--format",
-        "json",
-    ]);
-    if let Some(directory) = &options.install_dir {
-        command.arg("--install-dir").arg(directory);
-    }
-    if options.adopt {
-        command.arg("--adopt");
-    }
-    if options.allow_dev_build {
-        command.arg("--allow-dev-build");
-    }
-    let output = crate::bounded_process::output(&mut command, Duration::from_secs(300), MAX_INFO)?;
-    if !output.stderr.is_empty() {
-        eprintln!("{}", safe_diagnostic(&output.stderr));
-    }
-    let report: crate::update::UpdateReport = serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("update_apply_failed: {}", safe_diagnostic(&output.stderr)))?;
-    let installed = crate::update::installation_root()?
-        .join("versions")
-        .join(format!("{}-{digest}", actual.version))
-        .join(if windows {
-            "codex-usage-monit.exe"
-        } else {
-            "codex-usage-monit"
-        });
-    crate::update::validate_apply_report(
-        &report,
-        &actual,
-        &installed,
-        options.scope,
-        output.status.code(),
-    )?;
-    Ok(report)
-}
-
-fn safe_diagnostic(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(1200)
-        .collect()
-}
-fn successful(output: &Output, stage: &str) -> Result<()> {
-    ensure!(
-        output.status.success(),
-        "{stage}: SSH/command exit {:?}: {}",
-        output.status.code(),
-        safe_diagnostic(&output.stderr)
-    );
-    Ok(())
-}
 fn powershell(script: &str) -> String {
     // Only fixed templates and generated ASCII nonce paths reach this helper.
     // Dollar/backtick expansion by an outer PowerShell shell would change code.
@@ -838,12 +470,6 @@ fn windows_stage_cleanup(stage: &str, files: &[&str]) -> String {
         "Set-Variable -Name ErrorActionPreference -Value Stop; if ([IO.Directory]::Exists('./{stage}')) {{ if (([IO.File]::GetAttributes('./{stage}') -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{ throw 'agent_stage_cleanup_reparse_point' }}; {deletes}[IO.Directory]::Delete([IO.Path]::GetFullPath('./{stage}'),[bool]0) }}"
     ))
 }
-fn windows_script_bytes(script: &str) -> Vec<u8> {
-    // PowerShell 5.1 requires a BOM to recognize non-ASCII UTF-8 source.
-    let mut bytes = vec![0xef, 0xbb, 0xbf];
-    bytes.extend_from_slice(script.as_bytes());
-    bytes
-}
 fn target_from_uname(text: &str) -> Result<String> {
     match text.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["Darwin", "arm64" | "aarch64"] => Ok("aarch64-apple-darwin".into()),
@@ -863,87 +489,29 @@ fn target_from_uname(text: &str) -> Result<String> {
 fn validate_manifest(manifest: &AgentManifest, target: &str) -> Result<()> {
     manifest.agent.validate()?;
     ensure!(
-        manifest.schema_version == 1
-            && manifest.file == artifact_name(target)
-            && manifest.size > 0
-            && manifest.size <= MAX_BINARY
-            && is_hash(&manifest.sha256),
+        manifest.matches_artifact(target),
         "agent_manifest_invalid: invalid artifact metadata"
     );
-    let mut required = AgentInfo::local();
+    let mut required = BuildIdentity::local();
     required.target = target.into();
     ensure!(
-        manifest.agent.build_id == required.build_id
-            && manifest.agent.protocol_version == required.protocol_version
-            && manifest.agent.target == required.target
-            && manifest.agent.version == required.version,
+        manifest.agent.same_build(&required),
         "agent_artifact_mismatch: artifact {} does not match required {}. Build/package the same source; old protocol compatibility is intentionally unavailable",
         manifest.agent.summary(),
         required.summary()
     );
     Ok(())
 }
-fn verify_match(actual: &AgentInfo, required: &AgentInfo, digest: &str) -> Result<()> {
-    ensure!(
-        actual.build_id == required.build_id
-            && actual.version == required.version
-            && actual.target == required.target
-            && actual.protocol_version == required.protocol_version
-            && actual.executable_sha256.as_deref() == Some(digest),
-        "agent_verification_failed: installed agent identity or checksum differs; configuration was not changed"
-    );
-    Ok(())
-}
-fn nonce() -> Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("agent_random_failed: {error}"))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-struct LocalStaging(PathBuf);
-impl LocalStaging {
-    fn new() -> Result<Self> {
-        let root = env::temp_dir().join(format!("monit-agent-{}", nonce()?));
-        LAYOUT.create_directory_beneath(&root, &root)?;
-        Ok(Self(root))
-    }
-}
-impl Drop for LocalStaging {
-    fn drop(&mut self) {
-        // This fresh private directory contains only fixed-name download and
-        // staging files. Do not recursively traverse a changed directory tree.
-        if let Ok(entries) = fs::read_dir(&self.0) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir())
-                    && entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".codex-usage-monit-release-")
-                {
-                    for name in [
-                        "agent",
-                        "agent.exe",
-                        "manifest.json",
-                        "payload.tar.gz",
-                        "unpacked.tar",
-                    ] {
-                        let _ = fs::remove_file(entry.path().join(name));
-                    }
-                    let _ = fs::remove_dir(entry.path());
-                    continue;
-                }
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        let _ = fs::remove_dir(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    #[cfg(windows)]
+    use crate::release::preparation::windows_script_bytes;
+    use crate::release::{TARGETS, artifact_name};
     use crate::time::UtcTimestamp;
+    use crate::update::acquire::read_local_bundle;
 
     fn output(code: u32, stdout: &[u8], stderr: &[u8]) -> Output {
         #[cfg(unix)]
@@ -989,8 +557,8 @@ mod tests {
             )
     }
 
-    fn release_fixture_identity() -> AgentInfo {
-        let mut info = AgentInfo::local();
+    fn release_fixture_identity() -> BuildIdentity {
+        let mut info = BuildIdentity::local();
         // These fixtures model an eligible remote release, independently of
         // the test runner. Native Windows ARM64 builds are not release assets.
         info.target = if cfg!(windows) {
@@ -1013,7 +581,7 @@ mod tests {
         }
     }
 
-    fn managed_executable(info: &AgentInfo, digest: &str) -> String {
+    fn managed_executable(info: &BuildIdentity, digest: &str) -> String {
         format!(
             "{}/versions/{}-{}/codex-usage-monit{}",
             if info.target.contains("windows") {
@@ -1090,7 +658,7 @@ mod tests {
         ] {
             let mut report = crate::service::ServiceUpgradeReport {
                 outcome: "ready".into(),
-                build_id: AgentInfo::local().build_id,
+                build_id: BuildIdentity::local().build_id,
                 enabled: true,
                 pid: Some(123),
                 last_history_heartbeat: Some(UtcTimestamp::now()),
@@ -1111,8 +679,8 @@ mod tests {
             let report = crate::update::UpdateReport {
                 schema_version: 1,
                 outcome: "complete".into(),
-                build_id: AgentInfo::local().build_id,
-                version: AgentInfo::local().version,
+                build_id: BuildIdentity::local().build_id,
+                version: BuildIdentity::local().version,
                 executable: PathBuf::from("managed-agent"),
                 scope: crate::update::UpdateScope::Sync,
                 recorder: report,
@@ -1162,7 +730,7 @@ mod tests {
         scope: crate::update::UpdateScope,
         installed: &str,
     ) -> crate::update::UpdateReport {
-        let local = AgentInfo::local();
+        let local = BuildIdentity::local();
         crate::update::UpdateReport {
             schema_version: 1,
             outcome: "complete".into(),
@@ -1417,7 +985,7 @@ mod tests {
     #[test]
     fn candidate_install_rejects_nonabsolute_or_multiline_result_before_inspection() {
         let environment = SshCommandEnvironment::default();
-        let required = AgentInfo::local();
+        let required = BuildIdentity::local();
         for path in [
             b"relative-agent".as_slice(),
             b"../agent",
@@ -1476,7 +1044,7 @@ mod tests {
 
     #[test]
     fn bootstrap_is_stable_json_and_rejects_protocol_drift_even_at_same_version() {
-        let local = AgentInfo::local();
+        let local = BuildIdentity::local();
         assert_eq!(local.target, env!("MONIT_BUILD_TARGET"));
         if local.target == "aarch64-pc-windows-msvc" {
             assert!(
@@ -1490,7 +1058,7 @@ mod tests {
             local.validate().unwrap();
         }
         let encoded = serde_json::to_vec(&local).unwrap();
-        let mut remote: AgentInfo = serde_json::from_slice(&encoded).unwrap();
+        let mut remote: BuildIdentity = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(serde_json::to_vec(&remote).unwrap(), encoded);
         remote.protocol_version -= 1;
         let error = remote.check_protocol().unwrap_err().to_string();
@@ -1568,9 +1136,9 @@ mod tests {
                 "{change}"
             );
         }
-        let mut installed = AgentInfo::local();
+        let mut installed = BuildIdentity::local();
         installed.executable_sha256 = Some(checksum(b"changed"));
-        assert!(verify_match(&installed, &AgentInfo::local(), &checksum(b"agent")).is_err());
+        assert!(verify_match(&installed, &BuildIdentity::local(), &checksum(b"agent")).is_err());
     }
 
     #[test]

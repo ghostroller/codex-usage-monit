@@ -37,7 +37,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod entity_detail;
 mod geometry;
+mod prepared_views;
 mod session_management;
+use prepared_views::{PreparedOverview, PreparedTrends, PreparedTurns};
 mod settings_io;
 use settings_io::{MappingChange, SettingsAction, SettingsConfirmation, SettingsIo};
 mod stacked_area;
@@ -76,25 +78,44 @@ use crate::domain::{
 };
 use crate::event_log::{EventLog, LogLevel};
 #[cfg(test)]
+use crate::history::ObservationBuffer;
+#[cfg(test)]
 use crate::history::{HISTORY_ESTIMATOR_REVISION, HISTORY_PROJECT_BREAKDOWN_REVISION};
-use crate::history::{HistoryData, HistoryObservation, LOCAL_BUCKET_MINUTES, ObservationBuffer};
+use crate::history::{HistoryData, HistoryObservation, LOCAL_BUCKET_MINUTES};
+#[cfg(test)]
+use crate::history_application::acquire_runtime_profile_lease;
+use crate::history_application::interactive::refresh::{
+    RecorderHealth, flush_or_reload_history_if_due, flush_staged_history_on_exit,
+    history_source_scope_label, stage_and_load_history_selected,
+    stage_full_and_load_history_selected,
+};
+#[cfg(test)]
+use crate::history_application::interactive::refresh::{
+    TuiHistoryCacheEffect, TuiHistoryStageMode, stage_and_load_history,
+    stage_and_load_history_selected_with_mode, tui_history_cache_effect,
+};
+use crate::history_application::interactive::{
+    DeferredTuiHistoryPreparation, TuiHistoryProjection, TuiHistorySourceState, TuiHistoryStore,
+    compact_node_id, prepare_tui_history_store,
+};
+#[cfg(test)]
+use crate::history_application::interactive::{
+    TUI_HISTORY_PROFILE_BUSY_WARNING, TuiHistoryBackend, TuiHistoryRuntimePreparation,
+    prepare_tui_history_runtime, tui_history_store_from_binding,
+};
 use crate::history_application::{
-    HistoryProjectionRevision, SummaryBackfillObservation, acquire_runtime_profile_lease,
-    apply_runtime_write_metrics, apply_summary_backfill_marker, history_projection_revision,
-    merge_runtime_history_write_result, normalize_history_warnings, query_runtime_history,
-    report_history_observation, runtime_history_write_permitted, stage_runtime_collection,
-    summary_backfill_attempt,
+    SummaryBackfillObservation, apply_summary_backfill_marker, normalize_history_warnings,
+    report_history_observation, summary_backfill_attempt,
 };
-use crate::history_ownership::{HistoryOwnershipState, OwnershipManifestStatus};
-use crate::history_profile_lease::HistoryProfileLeaseGuard;
-use crate::history_query::{
-    HistoryQueryContext, HistorySourceSelection, HistorySourceSelectionStatus,
-    HistorySourceUnavailableReason,
-};
+#[cfg(test)]
+use crate::history_query::HistorySourceUnavailableReason;
+use crate::history_query::{HistorySourceSelection, HistorySourceSelectionStatus};
+#[cfg(test)]
 use crate::history_runtime::HistoryRuntime;
 use crate::model_catalog::PricingTier;
 use crate::open_config::{OpenConfig, OpenConfigStore};
-use crate::perf::{HistoryMetrics, PerfLog};
+#[cfg(test)]
+use crate::perf::PerfLog;
 use crate::project_mapping::{
     ProjectMappingProjection, ProjectMappingStore, ProjectMappings, ProjectMergeSuggestion,
     ProjectMergeSuggestionReason, manual_merge_display_label,
@@ -103,8 +124,13 @@ use crate::remote_bandwidth_budget::{
     REMOTE_BANDWIDTH_HARD_LIMIT_BYTES, REMOTE_BANDWIDTH_SOFT_LIMIT_BYTES,
     RemoteBandwidthBudgetLevel, RemoteBandwidthBudgetStore, RemoteBandwidthTransferKind,
 };
-use crate::remote_overview::{RemoteOverviewHistory, project_remote_overview_history};
-use crate::remote_protocol::RemoteTokenUsage;
+use crate::remote_overview::RemoteOverviewHistory;
+use crate::remote_overview::merge::RemoteOverviewInputs;
+#[cfg(test)]
+use crate::remote_overview::merge::{
+    apply_remote_window_projection, merge_remote_live_into_snapshot_at,
+    project_remote_window_models, remote_live_thread_id,
+};
 use crate::remote_sync_health::{
     RemoteSyncAttemptResult, RemoteSyncErrorCategory, RemoteSyncHealthCompletion,
     RemoteSyncHealthStore, RemoteSyncHostHealth,
@@ -115,10 +141,9 @@ use crate::remotes_config::{
     TryLoadRemotesConfig, validate_remote_host_input,
 };
 use crate::rollout::RolloutCache;
-use crate::service::{
-    RecorderStatusFile, TryRecorderInstanceLock, default_status_file,
-    incompatible_recorder_for_cutover, read_recorder_status, try_acquire_recorder_instance_lock,
-};
+#[cfg(test)]
+use crate::service::{RecorderStatusFile, TryRecorderInstanceLock, default_status_file};
+use crate::session_evidence::LocalSessionDigestEvidence;
 use crate::session_launch::{
     FocusResult, LaunchContext, LaunchResult, PaneId, ResumeTarget, ZellijOptions,
     check_eligibility, check_eligibility_without_cwd_probe, execute_zellij_launch,
@@ -129,10 +154,8 @@ use crate::snapshot::{
     CollectionResult, account_window_projection_pending, collect_account_refresh_for_snapshot,
     collect_snapshot_cached, collect_snapshot_cached_if_changed_coalesced,
 };
-use crate::source_export::LocalSessionDigestEvidence;
 use crate::source_history::{
-    LocalObservationWriteReport, SourceHistoryStore, SourceKind, SourceMetadata,
-    SourceRemoteLiveSnapshot,
+    SourceHistoryStore, SourceKind, SourceMetadata, SourceRemoteLiveSnapshot,
 };
 use crate::source_identity::NodeId;
 use crate::source_model::{LogicalProjectId, ProjectDisplayLabel, ProjectInstanceId};
@@ -156,7 +179,7 @@ use crate::summary_report::{
     summary_api_cost_for_catalog, summary_backfill_scan_complete,
 };
 use crate::time::{Duration as SignedDuration, UtcTimestamp};
-use crate::trace::{TraceFields, TraceLog, TraceOutcome, process_trace_log};
+use crate::trace::{TraceFields, TraceLog, TraceOutcome};
 use crate::trends::{
     TrendPoint, TrendReadout, TrendReadoutValue, TrendsReport, build_trends_report,
 };
@@ -169,12 +192,10 @@ use crate::ui_state::{
 };
 
 const LOCAL_REFRESH: Duration = Duration::from_secs(2);
-const REMOTE_LIVE_STALE_AFTER: SignedDuration = SignedDuration::minutes(15);
 const ACCOUNT_REFRESH: Duration = Duration::from_secs(45);
 const ACCOUNT_REFRESH_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_secs(5), Duration::from_secs(10)];
 const REFRESH_WORKER_PANIC_RETRY: Duration = Duration::from_secs(5);
-const HISTORY_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const HISTORY_VIEW_DAYS: i64 = 8;
 const BACKGROUND_CHANNEL_POLL: Duration = Duration::from_millis(100);
 const STARTUP_PROGRESS_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
@@ -189,726 +210,9 @@ const CLEAR_FILTER_LABEL: &str = "[Del]";
 const FILTER_CLEAR_GAP_WIDTH: u16 = 1;
 const FILTER_MIN_QUERY_WIDTH: u16 = 1;
 const RESUME_CONFIRM_MIN_INNER_WIDTH: u16 = 44;
-const TUI_HISTORY_PROFILE_BUSY_WARNING: &str =
-    "history persistence is read-only because another redaction profile is active";
 const REMOTE_SOURCE_METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const REMOTE_CONFIG_BUSY_RETRY: Duration = Duration::from_millis(250);
 
-enum TuiHistoryBackend {
-    Runtime(Box<HistoryRuntime>),
-    MemoryFallback(Box<ObservationBuffer>),
-}
-
-enum TuiHistoryRuntimePreparation {
-    Ready(Vec<String>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeferredTuiHistoryPreparation {
-    AlreadyPrepared,
-    Ready,
-}
-
-#[derive(Debug, Default)]
-struct TuiRemoteOverviewCache {
-    revision: Option<HistoryProjectionRevision>,
-    history: RemoteOverviewHistory,
-    loaded_at: Option<Instant>,
-    initialized: bool,
-}
-
-#[derive(Clone, Debug)]
-struct TuiHistoryProjectionCache {
-    selection: HistorySourceSelection,
-    since: UtcTimestamp,
-    revision: HistoryProjectionRevision,
-    projection: TuiHistoryProjection,
-    loaded_at: Instant,
-}
-
-/// History state used by the interactive UI.
-///
-/// The canonical store always uses SQLite. If binding fails, a read-only
-/// memory view retains this process's current observation so the UI can render.
-struct TuiHistoryStore {
-    backend: TuiHistoryBackend,
-    profile_lease: Option<HistoryProfileLeaseGuard>,
-    runtime_preparation_pending: bool,
-    setup_warnings: Vec<String>,
-    last_runtime_load_at: Option<Instant>,
-    projection_cache: Option<TuiHistoryProjectionCache>,
-    // Only populated inside a single startup/background refresh. It is dropped
-    // after Overview consumes the same request, never reused by a later refresh.
-    query_context: Option<HistoryQueryContext>,
-    #[cfg(test)]
-    projection_cache_delivery_clones: usize,
-    #[cfg(test)]
-    deferred_runtime_preparation_hook: Option<Box<dyn FnOnce() + Send>>,
-    #[cfg(test)]
-    initial_history_load_hook: Option<Box<dyn FnOnce() + Send>>,
-    remote_overview_cache: TuiRemoteOverviewCache,
-}
-
-#[derive(Clone, Debug)]
-struct TuiHistoryProjection {
-    history: HistoryData,
-    selection: HistorySourceSelection,
-    status: Option<HistorySourceSelectionStatus>,
-    query_error: Option<String>,
-}
-
-impl TuiHistoryStore {
-    fn with_query_request<R>(
-        &mut self,
-        now: UtcTimestamp,
-        query: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        self.query_context = Some(HistoryQueryContext::new(history_view_since(now)));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| query(self)));
-        self.query_context = None;
-        match result {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-
-    fn runtime(
-        runtime: HistoryRuntime,
-        profile_lease: Option<HistoryProfileLeaseGuard>,
-        setup_warnings: Vec<String>,
-    ) -> Self {
-        Self {
-            backend: TuiHistoryBackend::Runtime(Box::new(runtime)),
-            profile_lease,
-            runtime_preparation_pending: false,
-            setup_warnings,
-            last_runtime_load_at: None,
-            projection_cache: None,
-            query_context: None,
-            #[cfg(test)]
-            projection_cache_delivery_clones: 0,
-            #[cfg(test)]
-            deferred_runtime_preparation_hook: None,
-            #[cfg(test)]
-            initial_history_load_hook: None,
-            remote_overview_cache: TuiRemoteOverviewCache::default(),
-        }
-    }
-
-    fn deferred_runtime(runtime: HistoryRuntime, profile_lease: HistoryProfileLeaseGuard) -> Self {
-        let mut store = Self::runtime(runtime, Some(profile_lease), Vec::new());
-        store.runtime_preparation_pending = true;
-        store
-    }
-
-    fn memory_fallback(store: ObservationBuffer, setup_warnings: Vec<String>) -> Self {
-        Self {
-            backend: TuiHistoryBackend::MemoryFallback(Box::new(store)),
-            profile_lease: None,
-            runtime_preparation_pending: false,
-            setup_warnings,
-            last_runtime_load_at: None,
-            projection_cache: None,
-            query_context: None,
-            #[cfg(test)]
-            projection_cache_delivery_clones: 0,
-            #[cfg(test)]
-            deferred_runtime_preparation_hook: None,
-            #[cfg(test)]
-            initial_history_load_hook: None,
-            remote_overview_cache: TuiRemoteOverviewCache::default(),
-        }
-    }
-
-    fn prepare_deferred_runtime(
-        &mut self,
-        _codex_home: &Path,
-        _redact_content: bool,
-        now: UtcTimestamp,
-    ) -> DeferredTuiHistoryPreparation {
-        if !self.runtime_preparation_pending {
-            return DeferredTuiHistoryPreparation::AlreadyPrepared;
-        }
-
-        #[cfg(test)]
-        if let Some(hook) = self.deferred_runtime_preparation_hook.take() {
-            hook();
-        }
-
-        let preparation = match (&mut self.backend, self.profile_lease.as_ref()) {
-            (TuiHistoryBackend::Runtime(runtime), Some(profile_lease)) => {
-                prepare_tui_history_runtime(runtime, profile_lease, now)
-            }
-            _ => {
-                self.runtime_preparation_pending = false;
-                return DeferredTuiHistoryPreparation::AlreadyPrepared;
-            }
-        };
-        self.runtime_preparation_pending = false;
-        match preparation {
-            TuiHistoryRuntimePreparation::Ready(warnings) => {
-                self.setup_warnings.extend(warnings);
-                DeferredTuiHistoryPreparation::Ready
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn set_deferred_runtime_preparation_hook(&mut self, hook: impl FnOnce() + Send + 'static) {
-        self.deferred_runtime_preparation_hook = Some(Box::new(hook));
-    }
-
-    fn history_root(&self) -> Option<&Path> {
-        match &self.backend {
-            TuiHistoryBackend::Runtime(runtime) => Some(runtime.history_root()),
-            TuiHistoryBackend::MemoryFallback(_) => None,
-        }
-    }
-
-    fn namespace(&self) -> &str {
-        match &self.backend {
-            TuiHistoryBackend::Runtime(runtime) => runtime.namespace(),
-            TuiHistoryBackend::MemoryFallback(store) => store.namespace(),
-        }
-    }
-
-    fn local_source_id(&self) -> Option<NodeId> {
-        match &self.backend {
-            TuiHistoryBackend::Runtime(runtime) => {
-                Some(runtime.source_identity().node_id().clone())
-            }
-            TuiHistoryBackend::MemoryFallback(_) => None,
-        }
-    }
-
-    fn source_history_store(&self) -> Option<SourceHistoryStore> {
-        match &self.backend {
-            TuiHistoryBackend::Runtime(runtime) => Some(runtime.source_history().clone()),
-            TuiHistoryBackend::MemoryFallback(_) => None,
-        }
-    }
-
-    fn load_remote_live_states(&self) -> Result<Vec<SourceRemoteLiveSnapshot>, String> {
-        match &self.backend {
-            TuiHistoryBackend::Runtime(runtime) => runtime
-                .source_history()
-                .load_included_remote_live_states()
-                .map_err(|error| format!("remote live state is unavailable: {error}")),
-            TuiHistoryBackend::MemoryFallback(_) => Ok(Vec::new()),
-        }
-    }
-
-    fn load_remote_overview_history(
-        &mut self,
-        unified_seed: Option<&HistoryData>,
-        now: UtcTimestamp,
-    ) -> Result<RemoteOverviewHistory, String> {
-        let TuiHistoryBackend::Runtime(runtime) = &mut self.backend else {
-            return Ok(RemoteOverviewHistory::default());
-        };
-        runtime
-            .validate_active_sqlite_receipt()
-            .map_err(|error| format!("remote Overview history storage is unavailable: {error}"))?;
-        let store = runtime.source_history().clone();
-        let mut metadata = store
-            .list_source_metadata()
-            .map_err(|error| format!("remote Overview source list is unavailable: {error}"))?
-            .into_iter()
-            .filter(|source| source.kind() == SourceKind::Ssh && source.include_in_aggregates())
-            .collect::<Vec<_>>();
-        metadata.sort_by(|left, right| left.source_id().as_str().cmp(right.source_id().as_str()));
-        // Preserve the existing visible revision-error boundary. Additional
-        // local/mapping stamps below only control cache reuse.
-        for source in &metadata {
-            store
-                .active_remote_history_ref(source.source_id(), source.aggregate_redaction_profile())
-                .map_err(|error| format!("remote Overview revision is unavailable: {error}"))?;
-        }
-        let remote_sources = metadata.iter().map(|source| {
-            (
-                source.source_id().clone(),
-                source.display_label().to_owned(),
-            )
-        });
-        if let Some(history) = unified_seed {
-            // The selected All query already supplied this projection. Preserve
-            // source-list and active-ref errors above, but do not probe additional
-            // revisions merely to cache a supplied result. A later unseeded call
-            // rebuilds the optional cache with the usual consistency checks.
-            self.remote_overview_cache = TuiRemoteOverviewCache::default();
-            return Ok(RemoteOverviewHistory::from_unified(
-                history,
-                remote_sources,
-                now,
-            ));
-        }
-        let revision = history_projection_revision(runtime, &HistorySourceSelection::AllIncluded)
-            .ok()
-            .flatten();
-        if self.remote_overview_cache.initialized
-            && revision.is_some()
-            && self.remote_overview_cache.revision == revision
-            && self
-                .remote_overview_cache
-                .loaded_at
-                .is_some_and(|loaded| loaded.elapsed() < HISTORY_FLUSH_INTERVAL)
-        {
-            return Ok(self.remote_overview_cache.history.clone());
-        }
-        let snapshot = query_runtime_history(
-            runtime,
-            &HistorySourceSelection::AllIncluded,
-            history_view_since(now),
-            self.query_context.as_mut(),
-        )
-        .map_err(|error| format!("remote Overview history query failed: {error}"))?;
-        let after = history_projection_revision(runtime, &HistorySourceSelection::AllIncluded)
-            .ok()
-            .flatten();
-        self.remote_overview_cache.revision = (revision == after).then_some(after).flatten();
-        self.remote_overview_cache.history =
-            RemoteOverviewHistory::from_unified(&snapshot.history, remote_sources, now);
-        self.remote_overview_cache.loaded_at = Some(Instant::now());
-        self.remote_overview_cache.initialized = true;
-        Ok(self.remote_overview_cache.history.clone())
-    }
-
-    fn remote_history_sources(&mut self) -> Vec<(NodeId, String)> {
-        let TuiHistoryBackend::Runtime(runtime) = &self.backend else {
-            return Vec::new();
-        };
-        match runtime.source_history().list_source_metadata() {
-            Ok(metadata) => metadata
-                .into_iter()
-                .filter(|source| source.kind() == SourceKind::Ssh)
-                .map(|source| {
-                    (
-                        source.source_id().clone(),
-                        source.display_label().to_owned(),
-                    )
-                })
-                .collect(),
-            Err(error) => {
-                self.setup_warnings
-                    .push(format!("history source list is unavailable: {error}"));
-                Vec::new()
-            }
-        }
-    }
-
-    fn ui_source_state(&mut self) -> TuiHistorySourceState {
-        TuiHistorySourceState {
-            local_source_id: self.local_source_id(),
-            remote_sources: self.remote_history_sources(),
-            source_history_store: self.source_history_store(),
-        }
-    }
-
-    fn merge_setup_warnings(&self, history: &mut HistoryData) {
-        history.warnings.extend(self.setup_warnings.iter().cloned());
-    }
-
-    fn write_permitted(&self) -> bool {
-        !self.runtime_preparation_pending
-            && matches!((&self.backend, self.profile_lease.as_ref()), (TuiHistoryBackend::Runtime(runtime), Some(lease))
-                if lease.state_root() == runtime.state_root()
-                    && lease.profile_id() == runtime.profile_id()
-                    && lease.redaction_profile() == runtime.redaction_profile()
-                    && lease.validate().is_ok()
-                    && runtime_history_write_permitted(runtime).unwrap_or(false))
-    }
-
-    /// Revalidates the process-lifetime profile selection immediately before
-    /// every runtime write. A replaced lock/marker must fail closed even when
-    /// the TUI acquired a valid lease at startup.
-    fn validate_runtime_write_authority(&mut self) -> io::Result<bool> {
-        if self.runtime_preparation_pending {
-            return Ok(false);
-        }
-        if !matches!(&self.backend, TuiHistoryBackend::Runtime(_)) {
-            return Ok(false);
-        }
-        let Some(profile_lease) = self.profile_lease.as_ref() else {
-            return Ok(false);
-        };
-        let validation = match &self.backend {
-            TuiHistoryBackend::Runtime(runtime)
-                if profile_lease.state_root() != runtime.state_root()
-                    || profile_lease.profile_id() != runtime.profile_id()
-                    || profile_lease.redaction_profile() != runtime.redaction_profile() =>
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "history profile lease does not match the TUI runtime",
-                ))
-            }
-            _ => profile_lease.validate(),
-        };
-        if let Err(error) = validation {
-            self.profile_lease = None;
-            self.setup_warnings.push(format!(
-                "history persistence became read-only because its profile lease could not be revalidated: {error}"
-            ));
-            return Err(error);
-        }
-        if let TuiHistoryBackend::Runtime(runtime) = &mut self.backend {
-            runtime.validate_active_sqlite_receipt()?;
-            return runtime_history_write_permitted(runtime);
-        }
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    fn stage(&mut self, observation: &HistoryObservation) {
-        match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => runtime.stage(observation),
-            TuiHistoryBackend::MemoryFallback(store) => store.stage(observation),
-        }
-    }
-
-    fn stage_collection(
-        &mut self,
-        observation: &HistoryObservation,
-        tasks: &[TaskRecord],
-        evidence: &LocalSessionDigestEvidence,
-    ) {
-        match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => {
-                if let Some(warning) =
-                    stage_runtime_collection(runtime, observation, tasks, evidence, false)
-                {
-                    self.setup_warnings.push(warning);
-                }
-            }
-            TuiHistoryBackend::MemoryFallback(store) => store.stage(observation),
-        }
-    }
-
-    #[cfg(test)]
-    fn stage_full_observation(&mut self, observation: &HistoryObservation) {
-        match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => runtime.stage_full_observation(observation),
-            TuiHistoryBackend::MemoryFallback(store) => {
-                store.stage(observation);
-            }
-        }
-    }
-
-    fn stage_full_collection(
-        &mut self,
-        observation: &HistoryObservation,
-        tasks: &[TaskRecord],
-        evidence: &LocalSessionDigestEvidence,
-    ) {
-        match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => {
-                if let Some(warning) =
-                    stage_runtime_collection(runtime, observation, tasks, evidence, true)
-                {
-                    self.setup_warnings.push(warning);
-                }
-            }
-            TuiHistoryBackend::MemoryFallback(store) => {
-                store.stage(observation);
-            }
-        }
-    }
-
-    fn flush_staged(&mut self) -> io::Result<Option<LocalObservationWriteReport>> {
-        if !self.validate_runtime_write_authority()? {
-            return Ok(None);
-        }
-        match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => runtime.flush_staged(),
-            TuiHistoryBackend::MemoryFallback(_) => Err(memory_fallback_write_error()),
-        }
-    }
-
-    fn flush_staged_if_due(
-        &mut self,
-        interval: Duration,
-    ) -> io::Result<Option<LocalObservationWriteReport>> {
-        if !self.validate_runtime_write_authority()? {
-            return Ok(None);
-        }
-        match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => runtime.flush_staged_if_due(interval),
-            // The fallback retains staged observations only in memory.
-            TuiHistoryBackend::MemoryFallback(_) => Ok(None),
-        }
-    }
-
-    fn flush_staged_reconcile(
-        &mut self,
-        from: UtcTimestamp,
-        to: UtcTimestamp,
-    ) -> io::Result<Option<LocalObservationWriteReport>> {
-        if !self.validate_runtime_write_authority()? {
-            return Ok(None);
-        }
-        match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => runtime.flush_staged_reconcile(from, to),
-            TuiHistoryBackend::MemoryFallback(_) => Err(memory_fallback_write_error()),
-        }
-    }
-
-    #[cfg(test)]
-    fn load_since_with_staged(&mut self, since: UtcTimestamp) -> HistoryData {
-        self.load_since_with_staged_selected(&HistorySourceSelection::AllIncluded, since)
-            .history
-    }
-
-    fn projection_revision(
-        &self,
-        selection: &HistorySourceSelection,
-    ) -> io::Result<Option<HistoryProjectionRevision>> {
-        match &self.backend {
-            TuiHistoryBackend::Runtime(runtime) => history_projection_revision(runtime, selection),
-            TuiHistoryBackend::MemoryFallback(_) => Ok(None),
-        }
-    }
-
-    /// Validates (and, for a proven no-op write, rebases) the cache without
-    /// cloning its potentially large projection. The two-second maintenance
-    /// poll uses this probe when it only needs to decide whether to reload.
-    fn projection_cache_valid(
-        &mut self,
-        selection: &HistorySourceSelection,
-        since: UtcTimestamp,
-        rebase_revision: bool,
-    ) -> bool {
-        let Some(revision) = self.projection_revision(selection).ok().flatten() else {
-            return false;
-        };
-        let Some(cache) = self.projection_cache.as_mut() else {
-            return false;
-        };
-        if cache.selection != *selection
-            || cache.since != since
-            || cache.loaded_at.elapsed() >= HISTORY_FLUSH_INTERVAL
-            || if rebase_revision {
-                !cache
-                    .revision
-                    .same_query_inputs_except_local_revision(&revision)
-            } else {
-                cache.revision != revision
-            }
-        {
-            return false;
-        }
-        if rebase_revision {
-            cache.revision = revision;
-        }
-        true
-    }
-
-    fn clone_cached_projection(&mut self) -> Option<TuiHistoryProjection> {
-        let cache = self.projection_cache.as_ref()?;
-        #[cfg(test)]
-        {
-            self.projection_cache_delivery_clones =
-                self.projection_cache_delivery_clones.saturating_add(1);
-        }
-        let mut projection = cache.projection.clone();
-        if !self.write_permitted() {
-            projection.history.read_only = true;
-        }
-        self.merge_setup_warnings(&mut projection.history);
-        normalize_history_warnings(&mut projection.history);
-        Some(projection)
-    }
-
-    fn cached_projection(
-        &mut self,
-        selection: &HistorySourceSelection,
-        since: UtcTimestamp,
-        rebase_revision: bool,
-    ) -> Option<TuiHistoryProjection> {
-        self.projection_cache_valid(selection, since, rebase_revision)
-            .then(|| self.clone_cached_projection())
-            .flatten()
-    }
-
-    fn cache_projection_if_revision_consistent(
-        &mut self,
-        selection: &HistorySourceSelection,
-        since: UtcTimestamp,
-        projection: &TuiHistoryProjection,
-        revision_before: Option<HistoryProjectionRevision>,
-        revision_after: Option<HistoryProjectionRevision>,
-    ) -> bool {
-        let Some(revision) =
-            revision_before.filter(|before| Some(before) == revision_after.as_ref())
-        else {
-            self.invalidate_projection_cache();
-            return false;
-        };
-        self.projection_cache = Some(TuiHistoryProjectionCache {
-            selection: selection.clone(),
-            since,
-            revision,
-            projection: projection.clone(),
-            loaded_at: Instant::now(),
-        });
-        true
-    }
-
-    fn invalidate_projection_cache(&mut self) {
-        self.projection_cache = None;
-    }
-
-    /// Performs an ownership-consistent disk query for the exact requested
-    /// projection. This deliberately bypasses the TUI's 30-second reload gate;
-    /// source switches must filter before aggregation and must never reuse an
-    /// all-source cache entry.
-    fn load_since_with_staged_selected(
-        &mut self,
-        selection: &HistorySourceSelection,
-        since: UtcTimestamp,
-    ) -> TuiHistoryProjection {
-        let runtime_backend = matches!(&self.backend, TuiHistoryBackend::Runtime(_));
-        let revision_before = runtime_backend
-            .then(|| self.projection_revision(selection).ok().flatten())
-            .flatten();
-        let (mut history, status, query_error, cacheable) = match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => {
-                match query_runtime_history(runtime, selection, since, self.query_context.as_mut())
-                {
-                    Ok(snapshot) => (
-                        snapshot.history,
-                        Some(snapshot.source_selection_status),
-                        None,
-                        true,
-                    ),
-                    Err(error) => {
-                        let mut history = HistoryData::default();
-                        // Only an all-source failure may expose the in-memory
-                        // staged local slice. Exact source failures remain
-                        // empty rather than silently falling back to All.
-                        if matches!(selection, HistorySourceSelection::AllIncluded) {
-                            runtime
-                                .staging_history()
-                                .overlay_staged_since(&mut history, since);
-                        }
-                        history
-                            .warnings
-                            .push(format!("history query failed: {error}"));
-                        (history, None, Some(error.to_string()), false)
-                    }
-                }
-            }
-            TuiHistoryBackend::MemoryFallback(store) => match selection {
-                HistorySourceSelection::AllIncluded => (
-                    store.load_since_with_staged(since),
-                    Some(HistorySourceSelectionStatus::Applied),
-                    None,
-                    false,
-                ),
-                HistorySourceSelection::Local(_) | HistorySourceSelection::Remote(_) => {
-                    // Quota is account-global, so preserve it (plus memory
-                    // diagnostics/read-only state) while failing closed for
-                    // source-scoped local usage.
-                    let mut history = store.load_since_with_staged(since);
-                    history.half_hour_buckets.clear();
-                    history.weekly_local_points.clear();
-                    history.summary_backfill_attempted_at = None;
-                    history.summary_backfill_attempt_complete = None;
-                    history.warnings.push(
-                        "source selection is unavailable while using a read-only memory view"
-                            .to_owned(),
-                    );
-                    (
-                        history,
-                        Some(HistorySourceSelectionStatus::Unavailable(
-                            HistorySourceUnavailableReason::UnavailableInMemoryView,
-                        )),
-                        None,
-                        false,
-                    )
-                }
-            },
-        };
-        if runtime_backend {
-            self.last_runtime_load_at = Some(Instant::now());
-        }
-        if !self.write_permitted() {
-            history.read_only = true;
-        }
-        self.merge_setup_warnings(&mut history);
-        normalize_history_warnings(&mut history);
-        let projection = TuiHistoryProjection {
-            history,
-            selection: selection.clone(),
-            status,
-            query_error,
-        };
-        if cacheable && projection.query_error.is_none() {
-            let revision_after = self.projection_revision(selection).ok().flatten();
-            self.cache_projection_if_revision_consistent(
-                selection,
-                since,
-                &projection,
-                revision_before,
-                revision_after,
-            );
-        } else if runtime_backend {
-            self.invalidate_projection_cache();
-        }
-        projection
-    }
-
-    fn reload_since_if_stale_with_staged_selected(
-        &mut self,
-        selection: &HistorySourceSelection,
-        since: UtcTimestamp,
-    ) -> Option<TuiHistoryProjection> {
-        if matches!(&self.backend, TuiHistoryBackend::Runtime(_))
-            && self.projection_cache_valid(selection, since, false)
-        {
-            return None;
-        }
-        Some(self.load_since_with_staged_selected(selection, since))
-    }
-
-    fn mark_summary_backfill_attempt(
-        &mut self,
-        completed_at: UtcTimestamp,
-        complete: bool,
-    ) -> io::Result<crate::history::SummaryBackfillAttempt> {
-        if !self.validate_runtime_write_authority()? {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                TUI_HISTORY_PROFILE_BUSY_WARNING,
-            ));
-        }
-        let result = match &mut self.backend {
-            TuiHistoryBackend::Runtime(runtime) => {
-                runtime.mark_summary_backfill_attempt(completed_at, complete)
-            }
-            TuiHistoryBackend::MemoryFallback(_) => Err(memory_fallback_write_error()),
-        };
-        if result.is_ok() {
-            self.invalidate_projection_cache();
-        }
-        result
-    }
-}
-
-fn memory_fallback_write_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "history persistence is disabled while the source-aware runtime is unavailable",
-    )
-}
-
-fn compact_node_id(node_id: &NodeId) -> &str {
-    let value = node_id.as_str();
-    value
-        .strip_prefix("node-")
-        .unwrap_or(value)
-        .get(..8)
-        .unwrap_or(value)
-}
 const TASK_TOKENS_WIDTH: u16 = 10;
 const TASK_TOKEN_SHARE_WIDTH: u16 = 8;
 const TASK_QUOTA_WIDTH: u16 = 8;
@@ -2623,12 +1927,6 @@ fn send_refresh_completion_catching_panics<Work, OnPanic>(
     let _ = sender.send(completion);
 }
 
-struct TuiHistorySourceState {
-    local_source_id: Option<NodeId>,
-    remote_sources: Vec<(NodeId, String)>,
-    source_history_store: Option<SourceHistoryStore>,
-}
-
 #[derive(Clone, Debug)]
 struct HistoryRefreshCompletion {
     generation: u64,
@@ -2704,12 +2002,6 @@ fn account_refresh_is_complete(result: &CollectionResult) -> bool {
     account_limits_are_fresh(result)
         && !result.account.rate_limit_reset_credits_partial
         && reset_credits_complete
-}
-
-#[derive(Clone, Debug, Default)]
-struct RecorderHealth {
-    status: Option<RecorderStatusFile>,
-    error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2852,6 +2144,31 @@ impl RemoteUiActionKind {
         }
     }
 
+    fn host_change(&self) -> Option<crate::remotes_config::HostConfigChange> {
+        use crate::remotes_config::{HostConfigChange, RemoteHostEdit};
+        match self {
+            Self::Add {
+                ssh_host,
+                agent_executable,
+                redact_content,
+            } => Some(HostConfigChange::Add {
+                ssh_host: ssh_host.clone(),
+                agent_executable: Some(agent_executable.clone()),
+                redact_content: Some(*redact_content),
+            }),
+            Self::Edit {
+                ssh_host,
+                agent_executable,
+                redact_content,
+            } => Some(HostConfigChange::Edit(RemoteHostEdit {
+                ssh_host: Some(ssh_host.clone()),
+                agent_executable: Some(agent_executable.clone()),
+                redact_content: Some(*redact_content),
+            })),
+            _ => None,
+        }
+    }
+
     fn may_change_history_projection(&self) -> bool {
         matches!(
             self,
@@ -2879,6 +2196,42 @@ enum RemoteUiActionOutcome {
     NeedsAttention(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteUiActionError {
+    Cancelled,
+    ConfigBusy,
+    ConfigUnavailable,
+    ConfigChanged,
+    Local(String),
+    LauncherUnavailable,
+    Helper(String),
+}
+
+impl RemoteUiActionError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "command_terminated",
+            Self::ConfigBusy => "config_busy",
+            Self::ConfigUnavailable => "config_unavailable",
+            Self::ConfigChanged => "config_changed",
+            Self::Local(_) => "action_failed",
+            Self::LauncherUnavailable => "launcher_unavailable",
+            Self::Helper(detail) => remote_ui_action_error_kind(detail),
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Cancelled => REMOTE_ACTION_TERMINATED,
+            Self::ConfigBusy => "remote config busy",
+            Self::ConfigUnavailable => "remote config unavailable",
+            Self::ConfigChanged => "configuration changed",
+            Self::LauncherUnavailable => "launcher unavailable",
+            Self::Local(detail) | Self::Helper(detail) => detail,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RemoteUiActionCompletion {
     request: RemoteUiActionRequest,
@@ -2897,10 +2250,6 @@ impl RemoteActionCancellation {
 
     fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
-    }
-
-    fn explains(&self, error: &str) -> bool {
-        self.is_cancelled() && error == REMOTE_ACTION_TERMINATED
     }
 }
 
@@ -3144,6 +2493,11 @@ impl View {
 }
 
 struct App {
+    #[cfg(test)]
+    overview_projections: usize,
+    prepared_overview: Option<Arc<PreparedOverview>>,
+    prepared_turns: Option<PreparedTurns>,
+    prepared_trends: Option<PreparedTrends>,
     session_management: SessionManagementState,
     session_delete_hitbox: Option<SessionDeleteHitbox>,
     snapshot: Snapshot,
@@ -3201,13 +2555,8 @@ struct App {
     project_mapping_reveal_pending: bool,
     project_mapping_store: ProjectMappingStore,
     remote_source_history_store: Option<SourceHistoryStore>,
-    remote_live_states: Vec<SourceRemoteLiveSnapshot>,
-    remote_overview_history: RemoteOverviewHistory,
+    remote_overview: RemoteOverviewInputs,
     trusted_remote_parent_edges: HashSet<(String, String)>,
-    // Remote freshness/load quality is an overlay. Keep the collector's own
-    // partial bit so removing or refreshing an SSH source cannot permanently
-    // contaminate unrelated local/account quality.
-    local_snapshot_partial: bool,
     last_remote_source_metadata_reload: Option<Instant>,
     remote_config_retry_not_before: Option<Instant>,
     remote_health_store: Option<RemoteSyncHealthStore>,
@@ -3320,9 +2669,13 @@ struct App {
 
 impl App {
     fn new(result: CollectionResult, theme: Theme) -> Self {
-        let local_snapshot_partial = result.snapshot.partial;
         let local_snapshot = result.snapshot.clone();
         Self {
+            #[cfg(test)]
+            overview_projections: 0,
+            prepared_overview: None,
+            prepared_turns: None,
+            prepared_trends: None,
             session_management: SessionManagementState::default(),
             session_delete_hitbox: None,
             snapshot: result.snapshot,
@@ -3374,10 +2727,8 @@ impl App {
             project_mapping_reveal_pending: true,
             project_mapping_store: ProjectMappingStore::discover(),
             remote_source_history_store: None,
-            remote_live_states: Vec::new(),
-            remote_overview_history: RemoteOverviewHistory::default(),
+            remote_overview: RemoteOverviewInputs::default(),
             trusted_remote_parent_edges: HashSet::new(),
-            local_snapshot_partial,
             last_remote_source_metadata_reload: None,
             remote_config_retry_not_before: None,
             remote_health_store: discover_remote_sync_health_store(),
@@ -3600,6 +2951,7 @@ impl App {
         self.remote_update_scopes = state.remote_update_scopes.clone();
         self.table_columns = state.table_columns;
         self.task_list_mode = state.task_list_mode.into();
+        self.invalidate_overview_rows();
         self.expanded_task_threads.clear();
         self.task_source_filter = state.task_source_filter.into();
         self.reconcile_task_filter(true);
@@ -3620,6 +2972,7 @@ impl App {
             let query_now = UtcTimestamp::now().max(self.snapshot.as_of);
             self.summary_backfill_pending = summary_history_backfill_needed(&history, query_now);
         }
+        self.prepared_trends = None;
         self.history = history;
         if !summary_inputs_unchanged {
             self.summary_cache = None;
@@ -4172,16 +3525,13 @@ impl App {
 
     fn selected_thread_id(&self) -> Option<&str> {
         let task = self.snapshot.tasks.get(self.selected_task)?;
-        self.filtered_task_indices()
-            .contains(&self.selected_task)
+        self.task_visible(self.selected_task)
             .then_some(task.thread_id.as_str())
     }
 
     fn selected_task_record(&self) -> Option<&TaskRecord> {
         let task = self.snapshot.tasks.get(self.selected_task)?;
-        self.filtered_task_indices()
-            .contains(&self.selected_task)
-            .then_some(task)
+        self.task_visible(self.selected_task).then_some(task)
     }
 
     fn nearest_visible_task_ancestor(
@@ -4220,7 +3570,11 @@ impl App {
     }
 
     fn selected_turn_record(&self) -> Option<&TurnRecord> {
-        let index = *self.filtered_turn_indices().get(self.selected_turn)?;
+        let index = if let Some(turns) = self.current_turns() {
+            *turns.indices.get(self.selected_turn)?
+        } else {
+            *self.filtered_turn_indices().get(self.selected_turn)?
+        };
         self.snapshot.turns.get(index)
     }
 
@@ -4274,11 +3628,15 @@ impl App {
     }
 
     fn selected_task_turn_count(&self) -> usize {
-        self.filtered_turn_indices().len()
+        self.current_turns().map_or_else(
+            || self.filtered_turn_indices().len(),
+            |turns| turns.indices.len(),
+        )
     }
 
     fn selected_task_raw_turn_count(&self) -> usize {
-        self.raw_turn_indices().len()
+        self.current_turns()
+            .map_or_else(|| self.raw_turn_indices().len(), |turns| turns.raw_count)
     }
 
     fn turns_visible(&self) -> bool {
@@ -5867,6 +5225,7 @@ impl App {
     fn set_task_collapsed(&mut self, index: usize, collapsed: bool) -> bool {
         if index == DELETED_TASK_ROOT {
             let changed = self.session_management.expanded == collapsed;
+            self.invalidate_overview_rows();
             self.session_management.expanded = !collapsed;
             if changed {
                 self.selected_task = DELETED_TASK_ROOT;
@@ -5891,6 +5250,7 @@ impl App {
         else {
             return false;
         };
+        self.invalidate_overview_rows();
         let changed = if collapsed {
             self.expanded_task_threads.remove(&thread_id)
         } else {
@@ -5923,6 +5283,7 @@ impl App {
             .collect()
     }
 
+    #[cfg(test)]
     fn all_filtered_task_threads_collapsed(&self) -> bool {
         let collapsible = self.filtered_collapsible_task_threads();
         !collapsible.is_empty()
@@ -5940,6 +5301,7 @@ impl App {
             .iter()
             .all(|thread_id| !self.expanded_task_threads.contains(thread_id));
         let mut changed = false;
+        self.invalidate_overview_rows();
         for thread_id in collapsible {
             changed |= if expand {
                 self.expanded_task_threads.insert(thread_id)
@@ -6081,11 +5443,22 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn replace(&mut self, result: CollectionResult, refreshed_account: bool) {
-        let completing_initial_load =
-            self.history_initialization_pending || initial_collection_loading(&self.snapshot);
-        let force_local_materialization = account_window_projection_pending(&result.snapshot);
-        self.replace_displayed_collection(result, refreshed_account);
+        self.apply_overview_delivery(
+            Some(result),
+            refreshed_account,
+            None,
+            None,
+            UtcTimestamp::now(),
+        );
+    }
+
+    fn finish_collection(
+        &mut self,
+        completing_initial_load: bool,
+        force_local_materialization: bool,
+    ) {
         if completing_initial_load && let Some(tracker) = self.startup_progress_tracker.take() {
             tracker.finish();
             self.startup_progress = tracker.snapshot();
@@ -6100,34 +5473,68 @@ impl App {
         };
     }
 
-    fn replace_displayed_collection(
+    fn apply_overview_delivery(
         &mut self,
-        mut result: CollectionResult,
+        result: Option<CollectionResult>,
         refreshed_account: bool,
-    ) {
-        self.local_snapshot_partial = result.snapshot.partial;
-        self.local_snapshot = result.snapshot.clone();
-        self.trusted_remote_parent_edges = merge_remote_live_into_snapshot(
-            &mut result.snapshot,
-            &self.remote_live_states,
-            &self.remote_overview_history,
-        );
-        if refreshed_account {
-            self.schedule_next_account_refresh(&result, Instant::now());
+        live: Option<Result<Vec<SourceRemoteLiveSnapshot>, String>>,
+        history: Option<Result<RemoteOverviewHistory, String>>,
+        now: UtcTimestamp,
+    ) -> bool {
+        let finishing = result.as_ref().map(|r| {
+            (
+                self.history_initialization_pending || initial_collection_loading(&self.snapshot),
+                account_window_projection_pending(&r.snapshot),
+            )
+        });
+        let changed = self.project_overview(result, refreshed_account, live, history, now);
+        if let Some((initial, force)) = finishing {
+            self.finish_collection(initial, force);
         }
-        let next_snapshot_as_of = result.snapshot.as_of;
+        changed
+    }
+
+    fn project_overview(
+        &mut self,
+        result: Option<CollectionResult>,
+        refreshed_account: bool,
+        live: Option<Result<Vec<SourceRemoteLiveSnapshot>, String>>,
+        history: Option<Result<RemoteOverviewHistory, String>>,
+        now: UtcTimestamp,
+    ) -> bool {
+        let remote_changed = self
+            .remote_overview
+            .update(&self.snapshot, live, history, now);
+        if result.is_none() && !remote_changed {
+            return false;
+        }
+        let anchor = self.overview_refresh_anchor();
+        let mut snapshot = if let Some(local) = result {
+            if refreshed_account {
+                self.schedule_next_account_refresh(&local, Instant::now());
+            }
+            self.account = local.account;
+            self.local_snapshot = local.snapshot.clone();
+            local.snapshot
+        } else {
+            self.local_snapshot.clone()
+        };
+        #[cfg(test)]
+        {
+            self.overview_projections += 1;
+        }
+        self.trusted_remote_parent_edges = self.remote_overview.project(&mut snapshot, now);
+        let next_snapshot_as_of = snapshot.as_of;
         let summary_inputs_unchanged = self.summary_cache.as_ref().is_some_and(|cache| {
             summary_snapshot_inputs_eq(
                 &self.snapshot,
-                &result.snapshot,
+                &snapshot,
                 cache,
                 self.summary_range,
                 next_snapshot_as_of.max(self.snapshot.as_of),
             )
         });
-        let anchor = self.overview_refresh_anchor();
-        self.snapshot = result.snapshot;
-        self.account = result.account;
+        self.snapshot = snapshot;
         if summary_inputs_unchanged {
             if let Some(cache) = self.summary_cache.as_mut()
                 && cache.range == self.summary_range
@@ -6140,6 +5547,7 @@ impl App {
         } else {
             self.summary_cache = None;
         }
+        self.invalidate_overview_rows();
         let existing_threads = self
             .snapshot
             .tasks
@@ -6171,128 +5579,26 @@ impl App {
         self.scroll_drag = None;
         self.resume_confirmation_hitbox = None;
         self.restore_overview_refresh_anchor(anchor);
+        true
     }
 
-    fn replace_remote_live_states(&mut self, states: Vec<SourceRemoteLiveSnapshot>) -> bool {
-        self.replace_remote_live_states_at(states, UtcTimestamp::now())
-    }
-
+    #[cfg(test)]
     fn replace_remote_live_states_at(
         &mut self,
         states: Vec<SourceRemoteLiveSnapshot>,
         now: UtcTimestamp,
     ) -> bool {
-        if self.remote_live_states == states
-            && !remote_live_quality_requires_remerge(&self.snapshot, &states, now)
-            && !has_remote_live_load_error(&self.snapshot)
-        {
-            return false;
-        }
-        let anchor = self.overview_refresh_anchor();
-        self.remote_live_states = states;
-        self.snapshot = self.local_snapshot.clone();
-        self.snapshot.partial = self.local_snapshot_partial;
-        self.trusted_remote_parent_edges = merge_remote_live_into_snapshot_at(
-            &mut self.snapshot,
-            &self.remote_live_states,
-            &self.remote_overview_history,
-            now,
-        );
-        self.summary_cache = None;
-        self.expanded_task_threads.retain(|thread_id| {
-            self.snapshot
-                .tasks
-                .iter()
-                .any(|task| &task.thread_id == thread_id)
-        });
-        self.restore_overview_refresh_anchor(anchor);
-        self.task_table_hitbox = None;
-        self.turn_table_hitbox = None;
-        true
+        self.project_overview(None, false, Some(Ok(states)), None, now)
     }
 
+    #[cfg(test)]
     fn replace_remote_overview_history(&mut self, history: RemoteOverviewHistory) -> bool {
-        if self.remote_overview_history == history
-            && !self
-                .snapshot
-                .warnings
-                .iter()
-                .any(|warning| warning.starts_with("remote history load failed:"))
-        {
-            return false;
-        }
-        let anchor = self.overview_refresh_anchor();
-        self.remote_overview_history = history;
-        self.snapshot = self.local_snapshot.clone();
-        self.snapshot.partial = self.local_snapshot_partial;
-        self.trusted_remote_parent_edges = merge_remote_live_into_snapshot_at(
-            &mut self.snapshot,
-            &self.remote_live_states,
-            &self.remote_overview_history,
-            UtcTimestamp::now(),
-        );
-        self.summary_cache = None;
-        self.expanded_task_threads.retain(|thread_id| {
-            self.snapshot
-                .tasks
-                .iter()
-                .any(|task| &task.thread_id == thread_id)
-        });
-        self.restore_overview_refresh_anchor(anchor);
-        self.task_table_hitbox = None;
-        self.turn_table_hitbox = None;
-        true
+        self.project_overview(None, false, None, Some(Ok(history)), UtcTimestamp::now())
     }
 
-    fn record_remote_overview_history_load_error(&mut self, message: String) -> bool {
-        let message = terminal_safe_text(&format!("remote history load failed: {message}"));
-        if self
-            .snapshot
-            .warnings
-            .iter()
-            .any(|warning| warning == &message)
-        {
-            return false;
-        }
-        self.snapshot.partial = true;
-        self.snapshot.warnings.push(message);
-        self.snapshot.warnings.sort();
-        self.snapshot.warnings.dedup();
-        true
-    }
-
-    fn record_remote_live_load_error(&mut self, message: String) -> bool {
-        self.record_remote_live_load_error_at(message, UtcTimestamp::now())
-    }
-
+    #[cfg(test)]
     fn record_remote_live_load_error_at(&mut self, message: String, now: UtcTimestamp) -> bool {
-        let mut changed = false;
-        if remote_live_quality_requires_remerge(&self.snapshot, &self.remote_live_states, now) {
-            self.snapshot = self.local_snapshot.clone();
-            self.snapshot.partial = self.local_snapshot_partial;
-            self.trusted_remote_parent_edges = merge_remote_live_into_snapshot_at(
-                &mut self.snapshot,
-                &self.remote_live_states,
-                &self.remote_overview_history,
-                now,
-            );
-            self.summary_cache = None;
-            changed = true;
-        }
-        let message = terminal_safe_text(&format!("remote live load failed: {message}"));
-        if self
-            .snapshot
-            .warnings
-            .iter()
-            .any(|warning| warning == &message)
-        {
-            return changed;
-        }
-        self.snapshot.partial = true;
-        self.snapshot.warnings.push(message);
-        self.snapshot.warnings.sort();
-        self.snapshot.warnings.dedup();
-        true
+        self.project_overview(None, false, Some(Err(message)), None, now)
     }
 
     fn record_refresh_worker_failure(
@@ -6317,7 +5623,7 @@ impl App {
         let warning = terminal_safe_text(failure.warning());
         push_warning(&mut self.snapshot, &warning);
         push_warning(&mut self.local_snapshot, &warning);
-        self.local_snapshot_partial = true;
+        self.local_snapshot.partial = true;
         if failure.stops_refresh() {
             self.refresh_stopped = true;
             self.worker_running = false;
@@ -6380,6 +5686,7 @@ impl App {
                     .iter()
                     .any(|candidate| candidate == &warning)
                 {
+                    self.prepared_trends = None;
                     self.history.warnings.push(warning);
                     self.history.warnings.sort();
                     self.history.warnings.dedup();
@@ -9230,562 +8537,6 @@ fn prepare_deferred_initial_tui(
     )
 }
 
-fn prepare_tui_history_store(config: &CollectConfig) -> TuiHistoryStore {
-    tui_history_store_from_binding(
-        config,
-        HistoryRuntime::discover(&config.codex_home, config.redact_content),
-    )
-}
-
-fn tui_history_store_from_binding(
-    config: &CollectConfig,
-    runtime: io::Result<HistoryRuntime>,
-) -> TuiHistoryStore {
-    match runtime {
-        Ok(runtime) => match acquire_runtime_profile_lease(&runtime) {
-            Ok(profile_lease) => TuiHistoryStore::deferred_runtime(runtime, profile_lease),
-            Err(error) => TuiHistoryStore::runtime(
-                runtime,
-                None,
-                vec![format!(
-                    "history persistence is read-only because the requested profile cannot be selected: {error}"
-                )],
-            ),
-        },
-        Err(error) => TuiHistoryStore::memory_fallback(
-            ObservationBuffer::new(None, &config.codex_home, config.redact_content),
-            vec![format!(
-                "source-aware history runtime unavailable; showing only this process's collected history in a read-only memory view; no history will be persisted until the source-aware state is repaired: {error}"
-            )],
-        ),
-    }
-}
-
-fn prepare_tui_history_runtime(
-    runtime: &mut HistoryRuntime,
-    profile_lease: &HistoryProfileLeaseGuard,
-    now: UtcTimestamp,
-) -> TuiHistoryRuntimePreparation {
-    let mut warnings = Vec::new();
-    if profile_lease.state_root() != runtime.state_root()
-        || profile_lease.profile_id() != runtime.profile_id()
-        || profile_lease.redaction_profile() != runtime.redaction_profile()
-    {
-        warnings.push(
-            "source-aware history profile lease does not match the TUI runtime; history persistence is read-only"
-                .to_owned(),
-        );
-        return TuiHistoryRuntimePreparation::Ready(warnings);
-    }
-    if let Err(error) = profile_lease.validate() {
-        warnings.push(format!(
-            "source-aware history profile lease could not be verified; history persistence is read-only: {error}"
-        ));
-        return TuiHistoryRuntimePreparation::Ready(warnings);
-    }
-    match runtime.ownership().load_manifest() {
-        Ok(OwnershipManifestStatus::Initialized(manifest))
-            if manifest.state() == HistoryOwnershipState::V2Active
-                && manifest.is_sqlite_backend() =>
-        {
-            if let Err(error) = runtime.validate_active_sqlite_receipt() {
-                warnings.push(format!(
-                    "active history storage could not be verified: {error}"
-                ));
-            }
-            return TuiHistoryRuntimePreparation::Ready(warnings);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            warnings.push(format!(
-                "source-aware history ownership could not be verified; history persistence is read-only: {error}"
-            ));
-            return TuiHistoryRuntimePreparation::Ready(warnings);
-        }
-    }
-
-    let history_root = runtime.history_root();
-    // The recorder singleton is only a cutover fence. The process-lifetime
-    // profile lease remains held after this short guard is dropped, while
-    // ordinary V2 writes use their own short writer lease.
-    let _cutover_guard = match try_acquire_recorder_instance_lock(history_root) {
-        Ok(TryRecorderInstanceLock::Acquired(guard)) => guard,
-        Ok(TryRecorderInstanceLock::Busy) => {
-            if matches!(
-                runtime.ownership().load_manifest(),
-                Ok(OwnershipManifestStatus::Initialized(manifest))
-                    if manifest.state() == HistoryOwnershipState::V2Active && manifest.is_sqlite_backend()
-            ) {
-                if let Err(error) = runtime.validate_active_sqlite_receipt() {
-                    warnings.push(format!(
-                        "active history storage could not be verified: {error}"
-                    ));
-                }
-                return TuiHistoryRuntimePreparation::Ready(warnings);
-            }
-            warnings.push(
-                "SQLite history initialization is deferred while the recorder is active; only current in-memory observations are available until initialization completes"
-                    .to_owned(),
-            );
-            return TuiHistoryRuntimePreparation::Ready(warnings);
-        }
-        Err(error) => {
-            warnings.push(format!(
-                "SQLite history initialization lock could not be verified; history persistence is read-only: {error}"
-            ));
-            return TuiHistoryRuntimePreparation::Ready(warnings);
-        }
-    };
-
-    // The lifetime lock proves that a cooperating recorder cannot start or
-    // continue during this check. Re-read legacy status only after acquiring
-    // it because pre-v0.4 recorders do not participate in the lock protocol.
-    let status_path = default_status_file(runtime.history_root());
-    match incompatible_recorder_for_cutover(&status_path, runtime.namespace(), now) {
-        Ok(Some(status)) => {
-            if let Err(error) = runtime.ensure_ownership_initialized() {
-                warnings.push(format!("history ownership initialization failed: {error}"));
-            }
-            warnings.push(format!(
-                "SQLite history initialization deferred while legacy recorder pid {} may still be active",
-                status.pid
-            ));
-        }
-        Ok(None) => {
-            if let Err(error) = runtime.ensure_v2_active() {
-                warnings.push(format!("SQLite history initialization failed: {error}"));
-            }
-        }
-        Err(error) => {
-            if let Err(initialization_error) = runtime.ensure_ownership_initialized() {
-                warnings.push(format!(
-                    "history ownership initialization failed: {initialization_error}"
-                ));
-            }
-            warnings.push(format!(
-                "SQLite history initialization deferred because recorder status could not be verified at {}: {error}",
-                status_path.display()
-            ));
-        }
-    }
-    if let Err(error) = profile_lease.validate() {
-        warnings.push(format!(
-            "source-aware history profile lease changed during cutover: {error}"
-        ));
-        return TuiHistoryRuntimePreparation::Ready(warnings);
-    }
-    TuiHistoryRuntimePreparation::Ready(warnings)
-}
-
-#[cfg(test)]
-fn stage_and_load_history(
-    store: &mut TuiHistoryStore,
-    observation: &HistoryObservation,
-    tasks: &[TaskRecord],
-    evidence: &LocalSessionDigestEvidence,
-    now: UtcTimestamp,
-    perf_log: &PerfLog,
-    force_flush: bool,
-) -> (HistoryData, RecorderHealth) {
-    let (projection, health) = stage_and_load_history_selected_with_mode(
-        store,
-        observation,
-        tasks,
-        evidence,
-        now,
-        perf_log,
-        TuiHistoryStageMode::Incremental { force_flush },
-        &HistorySourceSelection::AllIncluded,
-    );
-    (projection.history, health)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stage_and_load_history_selected(
-    store: &mut TuiHistoryStore,
-    observation: &HistoryObservation,
-    tasks: &[TaskRecord],
-    evidence: &LocalSessionDigestEvidence,
-    now: UtcTimestamp,
-    perf_log: &PerfLog,
-    force_flush: bool,
-    selection: &HistorySourceSelection,
-) -> (TuiHistoryProjection, RecorderHealth) {
-    stage_and_load_history_selected_with_mode(
-        store,
-        observation,
-        tasks,
-        evidence,
-        now,
-        perf_log,
-        TuiHistoryStageMode::Incremental { force_flush },
-        selection,
-    )
-}
-
-fn stage_full_and_load_history_selected(
-    store: &mut TuiHistoryStore,
-    observation: &HistoryObservation,
-    tasks: &[TaskRecord],
-    evidence: &LocalSessionDigestEvidence,
-    now: UtcTimestamp,
-    perf_log: &PerfLog,
-    selection: &HistorySourceSelection,
-) -> (TuiHistoryProjection, RecorderHealth) {
-    stage_and_load_history_selected_with_mode(
-        store,
-        observation,
-        tasks,
-        evidence,
-        now,
-        perf_log,
-        TuiHistoryStageMode::Full,
-        selection,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum TuiHistoryStageMode {
-    Incremental { force_flush: bool },
-    Full,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TuiHistoryCacheEffect {
-    Preserve,
-    RebaseRevision,
-    Invalidate,
-}
-
-fn tui_history_cache_effect(
-    write_result: &io::Result<Option<LocalObservationWriteReport>>,
-) -> TuiHistoryCacheEffect {
-    match write_result {
-        Ok(None) => TuiHistoryCacheEffect::Preserve,
-        Err(_) => TuiHistoryCacheEffect::Invalidate,
-        Ok(Some(report)) => {
-            let shards_written = report
-                .account
-                .shards_written
-                .saturating_add(report.buckets.shards_written)
-                .saturating_add(report.weekly.shards_written)
-                .saturating_add(report.session_digests.shards_written)
-                .saturating_add(report.garbage_collection.shards_pruned);
-            if shards_written == 0 && report.garbage_collection.warning.is_none() {
-                TuiHistoryCacheEffect::RebaseRevision
-            } else {
-                TuiHistoryCacheEffect::Invalidate
-            }
-        }
-    }
-}
-
-fn append_tui_history_write_trace_fields(
-    fields: TraceFields,
-    write_result: &io::Result<Option<LocalObservationWriteReport>>,
-) -> TraceFields {
-    match write_result {
-        Ok(Some(report)) => fields
-            .label("writeBackend", "v2")
-            .usize("accountShardsWritten", report.account.shards_written)
-            .usize("accountShardsSkipped", report.account.shards_skipped)
-            .usize("accountRecordCount", report.account_records)
-            .usize("bucketShardsWritten", report.buckets.shards_written)
-            .usize("bucketShardsSkipped", report.buckets.shards_skipped)
-            .usize("bucketRecordCount", report.bucket_records)
-            .usize("bucketTombstoneCount", report.bucket_tombstones)
-            .usize("weeklyShardsWritten", report.weekly.shards_written)
-            .usize("weeklyShardsSkipped", report.weekly.shards_skipped)
-            .usize("weeklyRecordCount", report.weekly_records)
-            .usize("weeklyTombstoneCount", report.weekly_tombstones)
-            .usize("digestShardsWritten", report.session_digests.shards_written)
-            .usize("digestShardsSkipped", report.session_digests.shards_skipped)
-            .usize("digestRecordCount", report.session_digest_records)
-            .usize("digestTombstoneCount", report.session_digest_tombstones)
-            .usize(
-                "garbageCollectionShardsPruned",
-                report.garbage_collection.shards_pruned,
-            ),
-        Ok(None) => fields.label("writeBackend", "none"),
-        Err(_) => fields.label("writeBackend", "error"),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stage_and_load_history_selected_with_mode(
-    store: &mut TuiHistoryStore,
-    observation: &HistoryObservation,
-    tasks: &[TaskRecord],
-    evidence: &LocalSessionDigestEvidence,
-    now: UtcTimestamp,
-    perf_log: &PerfLog,
-    mode: TuiHistoryStageMode,
-    selection: &HistorySourceSelection,
-) -> (TuiHistoryProjection, RecorderHealth) {
-    let trace = process_trace_log().span_with("history.stage_load", || {
-        TraceFields::new()
-            .label("mode", history_stage_mode_label(mode))
-            .label("sourceScope", history_source_scope_label(selection))
-            .usize("taskCount", tasks.len())
-            .usize("bucketCount", observation.half_hour_buckets.len())
-            .usize("weeklyPointCount", observation.weekly_local_points.len())
-    });
-    let total_started = Instant::now();
-    let stage_started = Instant::now();
-    match mode {
-        TuiHistoryStageMode::Incremental { .. } => {
-            store.stage_collection(observation, tasks, evidence);
-        }
-        TuiHistoryStageMode::Full => {
-            store.stage_full_collection(observation, tasks, evidence);
-        }
-    }
-    let stage_elapsed = stage_started.elapsed();
-    let record_started = Instant::now();
-    let since = history_view_since(now);
-    let write_result = match mode {
-        TuiHistoryStageMode::Full => store.flush_staged_reconcile(since, now),
-        TuiHistoryStageMode::Incremental { force_flush: true } => store.flush_staged(),
-        TuiHistoryStageMode::Incremental { force_flush: false } => {
-            store.flush_staged_if_due(HISTORY_FLUSH_INTERVAL)
-        }
-    };
-    let write_failed = write_result.is_err();
-    let record_elapsed = record_started.elapsed();
-    let load_started = Instant::now();
-    let cache_effect = tui_history_cache_effect(&write_result);
-    if cache_effect == TuiHistoryCacheEffect::Invalidate {
-        store.invalidate_projection_cache();
-    }
-    let cached = match cache_effect {
-        TuiHistoryCacheEffect::Preserve => store.cached_projection(selection, since, false),
-        TuiHistoryCacheEffect::RebaseRevision => store.cached_projection(selection, since, true),
-        TuiHistoryCacheEffect::Invalidate => None,
-    };
-    let cache_hit = cached.is_some();
-    let mut projection =
-        cached.unwrap_or_else(|| store.load_since_with_staged_selected(selection, since));
-    let load_elapsed = load_started.elapsed();
-    let mut metrics =
-        HistoryMetrics::with_durations(total_started.elapsed(), record_elapsed, Some(load_elapsed));
-    metrics.stage_us = u64::try_from(stage_elapsed.as_micros()).unwrap_or(u64::MAX);
-    metrics.record_performed = match &write_result {
-        Ok(report) => report.is_some(),
-        Err(_) => true,
-    };
-    apply_runtime_write_metrics(&mut metrics, &write_result);
-    metrics.quota_points = u64::try_from(projection.history.quota_points.len()).unwrap_or(u64::MAX);
-    metrics.local_buckets =
-        u64::try_from(projection.history.half_hour_buckets.len()).unwrap_or(u64::MAX);
-    metrics.weekly_local_points =
-        u64::try_from(projection.history.weekly_local_points.len()).unwrap_or(u64::MAX);
-    merge_runtime_history_write_result(
-        &mut projection.history,
-        &write_result,
-        "history persistence",
-    );
-    normalize_history_warnings(&mut projection.history);
-    let record_performed = metrics.record_performed;
-    if record_performed {
-        perf_log.record_history(metrics);
-    } else {
-        perf_log.record_history_runtime(total_started.elapsed());
-    }
-    let recorder_health = load_recorder_health(store);
-    let outcome = if write_failed || projection.query_error.is_some() {
-        TraceOutcome::Partial
-    } else {
-        TraceOutcome::Ok
-    };
-    trace.finish_with(outcome, || {
-        append_tui_history_write_trace_fields(
-            TraceFields::new()
-                .u64(
-                    "stageUs",
-                    u64::try_from(stage_elapsed.as_micros()).unwrap_or(u64::MAX),
-                )
-                .u64(
-                    "recordUs",
-                    u64::try_from(record_elapsed.as_micros()).unwrap_or(u64::MAX),
-                )
-                .u64(
-                    "loadUs",
-                    u64::try_from(load_elapsed.as_micros()).unwrap_or(u64::MAX),
-                )
-                .bool("recordPerformed", record_performed)
-                .bool("readOnly", projection.history.read_only)
-                .bool("writeFailed", write_failed)
-                .bool("queryFailed", projection.query_error.is_some())
-                .bool("projectionCacheHit", cache_hit)
-                .usize("quotaPointCount", projection.history.quota_points.len())
-                .usize("bucketCount", projection.history.half_hour_buckets.len())
-                .usize(
-                    "weeklyPointCount",
-                    projection.history.weekly_local_points.len(),
-                ),
-            &write_result,
-        )
-    });
-    (projection, recorder_health)
-}
-
-fn history_stage_mode_label(mode: TuiHistoryStageMode) -> &'static str {
-    match mode {
-        TuiHistoryStageMode::Incremental { force_flush: true } => "incremental_force_flush",
-        TuiHistoryStageMode::Incremental { force_flush: false } => "incremental",
-        TuiHistoryStageMode::Full => "full",
-    }
-}
-
-fn history_source_scope_label(selection: &HistorySourceSelection) -> &'static str {
-    match selection {
-        HistorySourceSelection::AllIncluded => "all",
-        HistorySourceSelection::Local(_) => "local",
-        HistorySourceSelection::Remote(_) => "remote",
-    }
-}
-
-fn flush_or_reload_history_if_due(
-    store: &mut TuiHistoryStore,
-    now: UtcTimestamp,
-    perf_log: &PerfLog,
-    selection: &HistorySourceSelection,
-) -> Option<(TuiHistoryProjection, RecorderHealth)> {
-    let total_started = Instant::now();
-    let record_started = Instant::now();
-    let write_result = store.flush_staged_if_due(HISTORY_FLUSH_INTERVAL);
-    let record_elapsed = record_started.elapsed();
-    let record_performed = match &write_result {
-        Ok(report) => report.is_some(),
-        Err(_) => true,
-    };
-    let load_started = Instant::now();
-    let since = history_view_since(now);
-    let cache_effect = tui_history_cache_effect(&write_result);
-    if cache_effect == TuiHistoryCacheEffect::Invalidate {
-        store.invalidate_projection_cache();
-    }
-    let cache_valid = match cache_effect {
-        TuiHistoryCacheEffect::Preserve => store.projection_cache_valid(selection, since, false),
-        TuiHistoryCacheEffect::RebaseRevision => {
-            store.projection_cache_valid(selection, since, true)
-        }
-        TuiHistoryCacheEffect::Invalidate => false,
-    };
-    if cache_valid && !record_performed {
-        perf_log.record_history_runtime(total_started.elapsed());
-        return None;
-    }
-    let cached = cache_valid
-        .then(|| store.clone_cached_projection())
-        .flatten();
-    let reloaded =
-        cached.or_else(|| store.reload_since_if_stale_with_staged_selected(selection, since));
-    let (mut projection, load_elapsed) = match reloaded {
-        Some(projection) => (projection, Some(load_started.elapsed())),
-        None => {
-            perf_log.record_history_runtime(total_started.elapsed());
-            return None;
-        }
-    };
-    let mut metrics =
-        HistoryMetrics::with_durations(total_started.elapsed(), record_elapsed, load_elapsed);
-    metrics.record_performed = record_performed;
-    apply_runtime_write_metrics(&mut metrics, &write_result);
-    metrics.quota_points = u64::try_from(projection.history.quota_points.len()).unwrap_or(u64::MAX);
-    metrics.local_buckets =
-        u64::try_from(projection.history.half_hour_buckets.len()).unwrap_or(u64::MAX);
-    metrics.weekly_local_points =
-        u64::try_from(projection.history.weekly_local_points.len()).unwrap_or(u64::MAX);
-    merge_runtime_history_write_result(
-        &mut projection.history,
-        &write_result,
-        "history persistence",
-    );
-    normalize_history_warnings(&mut projection.history);
-    metrics.warnings = metrics
-        .warnings
-        .max(u64::try_from(projection.history.warnings.len()).unwrap_or(u64::MAX));
-    metrics.read_only |= projection.history.read_only;
-    perf_log.record_history(metrics);
-    let recorder_health = load_recorder_health(store);
-    Some((projection, recorder_health))
-}
-
-fn flush_staged_history_on_exit(
-    history_store: &Arc<Mutex<TuiHistoryStore>>,
-    perf_log: &PerfLog,
-    event_log: &EventLog,
-) {
-    let total_started = Instant::now();
-    let mut store = match history_store.try_lock() {
-        Ok(store) => store,
-        Err(std::sync::TryLockError::Poisoned(_)) => {
-            // A panic may have interrupted a multi-field staging update. The
-            // durable state remains the source of truth; do not flush this copy.
-            event_log.record(
-                LogLevel::Error,
-                "history.flush_on_exit",
-                "history state was interrupted; uncommitted history was not flushed",
-            );
-            return;
-        }
-        // Never turn a prompt terminal exit into a wait for an expensive
-        // initial rollout/history worker. The worker owns the staged data and
-        // the process is already exiting; a recorder or the next refresh can
-        // persist a later observation.
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
-    let record_started = Instant::now();
-    let write_result = store.flush_staged();
-    if let Err(error) = &write_result {
-        event_log.record(LogLevel::Warn, "history.flush_on_exit", &error.to_string());
-    }
-    if matches!(&write_result, Ok(None)) {
-        return;
-    }
-    let mut metrics =
-        HistoryMetrics::with_durations(total_started.elapsed(), record_started.elapsed(), None);
-    metrics.record_performed = true;
-    apply_runtime_write_metrics(&mut metrics, &write_result);
-    perf_log.record_history(metrics);
-}
-
-fn load_recorder_health(store: &TuiHistoryStore) -> RecorderHealth {
-    let Some(history_root) = store.history_root() else {
-        return RecorderHealth {
-            status: None,
-            error: Some("recorder state directory is unavailable".to_string()),
-        };
-    };
-    let path = default_status_file(history_root);
-    match read_recorder_status(&path) {
-        Ok(Some(status))
-            if status
-                .history_namespace
-                .as_deref()
-                .is_some_and(|namespace| namespace != store.namespace()) =>
-        {
-            RecorderHealth {
-                status: None,
-                error: Some(format!(
-                    "recorder targets history namespace {}, expected {}",
-                    status.history_namespace.as_deref().unwrap_or("unknown"),
-                    store.namespace()
-                )),
-            }
-        }
-        Ok(status) => RecorderHealth {
-            status,
-            error: None,
-        },
-        Err(error) => RecorderHealth {
-            status: None,
-            error: Some(format!("{}: {error}", path.display())),
-        },
-    }
-}
-
 pub fn debug_startup(
     config: CollectConfig,
     theme_override: Option<Theme>,
@@ -9803,7 +8554,7 @@ pub fn debug_startup(
     let mut terminal = Terminal::new(TestBackend::new(width, height))?;
     terminal_span.finish_with(|| format!("width={width} height={height}"));
     let draw_span = trace.span("tui.first_frame");
-    terminal.draw(|frame| render(frame, &mut app))?;
+    draw_view(&mut terminal, &mut app)?;
     draw_span.finish_with(|| format!("backend=test width={width} height={height}"));
 
     // `debug-startup` deliberately renders the same lightweight placeholder
@@ -9827,7 +8578,7 @@ pub fn debug_startup(
     );
     let refreshed = apply_refresh_completion(&mut app, completion);
     let ready_draw_span = trace.span("tui.data_ready_frame");
-    terminal.draw(|frame| render(frame, &mut app))?;
+    draw_view(&mut terminal, &mut app)?;
     ready_draw_span.finish_with(|| format!("backend=test width={width} height={height}"));
     data_ready_span.finish_with(|| format!("refreshed={refreshed}"));
     trace.finish(
@@ -9859,7 +8610,7 @@ fn poll_refresh_worker(
                 app.record_refresh_worker_failure(failure, Instant::now(), UtcTimestamp::now());
         } else {
             app.apply_deleted_session_records(initial.deleted_sessions);
-            app.replace_displayed_collection(initial.result, false);
+            app.project_overview(Some(initial.result), false, None, None, UtcTimestamp::now());
             app.event_log.lifecycle(
                 "tui.local_ready",
                 "preview",
@@ -9912,10 +8663,15 @@ fn apply_refresh_completion_at(
     if completion.summary_backfill {
         app.summary_backfill_running = false;
     }
-    if let Some(result) = completion.result {
-        app.replace(result, completion.refreshed_account);
-        refresh_changed = true;
-    } else {
+    let no_collection = completion.result.is_none();
+    refresh_changed |= app.apply_overview_delivery(
+        completion.result,
+        completion.refreshed_account,
+        completion.remote_live,
+        completion.remote_overview_history,
+        observed_at,
+    );
+    if no_collection {
         app.finish_unchanged_refresh();
     }
     if let Some(history) = completion.history
@@ -9925,6 +8681,9 @@ fn apply_refresh_completion_at(
     }
     let received_source_state = completion.history_source_state.is_some();
     if let Some(source_state) = completion.history_source_state {
+        if app.history_local_source_id != source_state.local_source_id {
+            app.invalidate_overview_rows();
+        }
         app.history_local_source_id = source_state.local_source_id;
         app.history_remote_sources = source_state.remote_sources;
         app.remote_source_history_store = source_state.source_history_store;
@@ -9935,18 +8694,6 @@ fn apply_refresh_completion_at(
     if let Some(recorder_health) = completion.recorder_health {
         app.replace_recorder_health(recorder_health);
         refresh_changed = true;
-    }
-    if let Some(remote_live) = completion.remote_live {
-        refresh_changed |= match remote_live {
-            Ok(states) => app.replace_remote_live_states(states),
-            Err(error) => app.record_remote_live_load_error(error),
-        };
-    }
-    if let Some(remote_history) = completion.remote_overview_history {
-        refresh_changed |= match remote_history {
-            Ok(history) => app.replace_remote_overview_history(history),
-            Err(error) => app.record_remote_overview_history_load_error(error),
-        };
     }
     if let Some(failure) = completion.worker_failure {
         refresh_changed |= app.record_refresh_worker_failure(failure, now, observed_at);
@@ -10080,7 +8827,7 @@ impl App {
             return;
         }
         let mut states = Vec::new();
-        if !self.remote_live_states.is_empty() {
+        if !self.remote_overview.live_states().is_empty() {
             states.push((
                 LogLevel::Info,
                 "remote.live_overlay",
@@ -10205,7 +8952,7 @@ fn run_loop(
         if first_frame {
             let draw_span = config.startup_trace.span("tui.first_frame");
             let draw_started = Instant::now();
-            terminal.draw(|frame| render(frame, app))?;
+            draw_view(terminal, app)?;
             config.perf_log.record_draw(draw_started.elapsed());
             draw_span.finish("backend=crossterm");
             app.event_log.lifecycle(
@@ -10222,7 +8969,7 @@ fn run_loop(
             let reasons = redraw_reasons;
             let draw_span = config.startup_trace.span("tui.draw");
             let draw_started = Instant::now();
-            terminal.draw(|frame| render(frame, app))?;
+            draw_view(terminal, app)?;
             config.perf_log.record_draw(draw_started.elapsed());
             draw_span.finish_with(|| format!("backend=crossterm reason={}", reasons.label()));
             redraw_reasons.clear();
@@ -11522,10 +10269,26 @@ fn execute_remote_ui_action(
     let result = trace_remote_ui_action(
         &request,
         &config.trace_log,
-        cancellation,
-        || -> Result<RemoteUiActionOutcome, String> {
+        || -> Result<RemoteUiActionOutcome, RemoteUiActionError> {
             if cancellation.is_cancelled() {
-                return Err(REMOTE_ACTION_TERMINATED.to_owned());
+                return Err(RemoteUiActionError::Cancelled);
+            }
+            if let Some(change) = request.kind.host_change() {
+                let store = RemotesConfigStore::discover().with_lock_wait(
+                    crate::file_lock::LockWait::UntilCancelled(Arc::clone(&cancellation.0)),
+                );
+                return store
+                    .change_host(
+                        request.host_id.clone(),
+                        change,
+                        Some(request.config_revision),
+                    )
+                    .map(|_| RemoteUiActionOutcome::Complete)
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::Interrupted => RemoteUiActionError::Cancelled,
+                        io::ErrorKind::WouldBlock => RemoteUiActionError::ConfigChanged,
+                        _ => RemoteUiActionError::Local(terminal_safe_text(&error.to_string())),
+                    });
             }
             if !matches!(
                 &request.kind,
@@ -11538,9 +10301,9 @@ fn execute_remote_ui_action(
                 validate_remote_ui_action_config(&RemotesConfigStore::discover(), &request)?;
             }
             let executable =
-                std::env::current_exe().map_err(|_| "launcher unavailable".to_owned())?;
+                std::env::current_exe().map_err(|_| RemoteUiActionError::LauncherUnavailable)?;
             let command = remote_ui_action_command(&executable, config, &request)
-                .map_err(|_| "launcher unavailable".to_owned())?;
+                .map_err(|_| RemoteUiActionError::LauncherUnavailable)?;
             // Capturing both streams prevents a child process from corrupting
             // the alternate-screen TUI. The parent trace span deliberately
             // covers the whole helper lifetime; the trace path is not passed
@@ -11551,12 +10314,12 @@ fn execute_remote_ui_action(
                         .get_ref()
                         .is_some_and(|cause| cause.is::<crate::bounded_process::CommandCancelled>())
                     {
-                        REMOTE_ACTION_TERMINATED.to_owned()
+                        RemoteUiActionError::Cancelled
                     } else {
-                        format!("remote helper failed: {error}")
+                        RemoteUiActionError::Helper(format!("remote helper failed: {error}"))
                     }
                 })?;
-            let result = remote_ui_action_output(&output)?;
+            let result = remote_ui_action_output(&output).map_err(RemoteUiActionError::Helper)?;
             if matches!(result, RemoteUiActionOutcome::Complete)
                 && matches!(
                     request.kind,
@@ -11578,10 +10341,13 @@ fn execute_remote_ui_action(
         Ok(RemoteUiActionOutcome::NeedsAttention(detail)) => {
             operation.finish(LogLevel::Warn, detail)
         }
-        Err(error) if cancellation.explains(error) => operation.finish(LogLevel::Info, "cancelled"),
-        Err(error) => operation.finish(LogLevel::Error, error),
+        Err(RemoteUiActionError::Cancelled) => operation.finish(LogLevel::Info, "cancelled"),
+        Err(error) => operation.finish(LogLevel::Error, error.detail()),
     }
-    RemoteUiActionCompletion { request, result }
+    RemoteUiActionCompletion {
+        request,
+        result: result.map_err(|error| error.detail().to_owned()),
+    }
 }
 
 fn remote_ui_agent_success_detail(output: &Output, log: &EventLog) -> String {
@@ -11625,14 +10391,14 @@ fn remote_action_event(kind: &RemoteUiActionKind) -> &'static str {
 fn validate_remote_ui_action_config(
     store: &RemotesConfigStore,
     request: &RemoteUiActionRequest,
-) -> Result<(), String> {
+) -> Result<(), RemoteUiActionError> {
     let current = match store.try_load_or_create() {
         Ok(TryLoadRemotesConfig::Loaded(current)) => current,
-        Ok(TryLoadRemotesConfig::Busy) => return Err("remote config busy".to_owned()),
-        Err(_) => return Err("remote config unavailable".to_owned()),
+        Ok(TryLoadRemotesConfig::Busy) => return Err(RemoteUiActionError::ConfigBusy),
+        Err(_) => return Err(RemoteUiActionError::ConfigUnavailable),
     };
     if current.config_revision() != request.config_revision {
-        return Err("configuration changed".to_owned());
+        return Err(RemoteUiActionError::ConfigChanged);
     }
     Ok(())
 }
@@ -11748,9 +10514,8 @@ fn remote_ui_action_output(output: &Output) -> Result<RemoteUiActionOutcome, Str
 fn trace_remote_ui_action(
     request: &RemoteUiActionRequest,
     trace_log: &TraceLog,
-    cancellation: &RemoteActionCancellation,
-    action: impl FnOnce() -> Result<RemoteUiActionOutcome, String>,
-) -> Result<RemoteUiActionOutcome, String> {
+    action: impl FnOnce() -> Result<RemoteUiActionOutcome, RemoteUiActionError>,
+) -> Result<RemoteUiActionOutcome, RemoteUiActionError> {
     let span = trace_log.span_with("tui.remote.action", || {
         TraceFields::new()
             .label("action", request.kind.label())
@@ -11782,13 +10547,13 @@ fn trace_remote_ui_action(
         Ok(RemoteUiActionOutcome::NeedsAttention(_)) => {
             span.finish(TraceOutcome::Partial, TraceFields::new())
         }
-        Err(error) if cancellation.explains(error) => span.finish(
+        Err(RemoteUiActionError::Cancelled) => span.finish(
             TraceOutcome::Cancelled,
             TraceFields::new().label("reason", "user_cancelled"),
         ),
         Err(error) => span.finish(
             TraceOutcome::Error,
-            TraceFields::new().label("errorKind", remote_ui_action_error_kind(error)),
+            TraceFields::new().label("errorKind", error.kind()),
         ),
     }
     result
@@ -11846,6 +10611,15 @@ fn remote_ui_action_command(
     config: &CollectConfig,
     request: &RemoteUiActionRequest,
 ) -> io::Result<Command> {
+    if matches!(
+        request.kind,
+        RemoteUiActionKind::Add { .. } | RemoteUiActionKind::Edit { .. }
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host configuration is handled locally",
+        ));
+    }
     let mut command = Command::new(executable);
     let inheritance = TuiProcessTreeInheritanceContract::generate()?;
     inheritance.apply(&mut command);
@@ -11881,31 +10655,15 @@ fn append_remote_ui_action_args(command: &mut Command, request: &RemoteUiActionR
         }
     }
     match &request.kind {
-        RemoteUiActionKind::Add {
-            ssh_host,
-            agent_executable,
-            redact_content,
-        }
-        | RemoteUiActionKind::Edit {
-            ssh_host,
-            agent_executable,
-            redact_content,
-        } => {
-            command
-                .arg("--ssh-host")
-                .arg(ssh_host)
-                .arg("--agent-executable")
-                .arg(agent_executable)
-                .arg("--redact-content")
-                .arg(redact_content.to_string());
-        }
         RemoteUiActionKind::Deploy { scope, adopt } => {
             command.arg("--scope").arg(scope.argument());
             if *adopt {
                 command.arg("--adopt");
             }
         }
-        RemoteUiActionKind::Pair
+        RemoteUiActionKind::Add { .. }
+        | RemoteUiActionKind::Edit { .. }
+        | RemoteUiActionKind::Pair
         | RemoteUiActionKind::Remove
         | RemoteUiActionKind::Test
         | RemoteUiActionKind::Sync
@@ -11917,11 +10675,29 @@ fn append_remote_ui_action_args(command: &mut Command, request: &RemoteUiActionR
     }
 }
 
+#[cfg(test)]
 fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_at(frame, app, UtcTimestamp::now());
 }
 
+#[cfg(test)]
 fn render_at(frame: &mut Frame<'_>, app: &mut App, now: UtcTimestamp) {
+    app.prepare_view(now);
+    render_prepared(frame, app);
+}
+
+fn draw_view<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+) -> Result<(), B::Error> {
+    let now = UtcTimestamp::now();
+    app.prepare_view(now);
+    terminal
+        .draw(|frame| render_prepared(frame, app))
+        .map(|_| ())
+}
+
+fn render_prepared(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     app.task_table_hitbox = None;
     app.turn_table_hitbox = None;
@@ -12038,8 +10814,8 @@ fn render_at(frame: &mut Frame<'_>, app: &mut App, now: UtcTimestamp) {
 
     match app.view {
         View::Overview => render_overview(frame, root[1], app),
-        View::Trends => render_trends_at(frame, root[1], app, now),
-        View::Summary => render_summary_at(frame, root[1], app, now),
+        View::Trends => render_trends(frame, root[1], app),
+        View::Summary => render_summary(frame, root[1], app),
         View::Health => render_health(frame, root[1], app),
         View::Settings => render_settings(frame, root[1], app),
     };
@@ -16690,8 +15466,7 @@ fn render_summary_daily(
     }
 }
 
-fn render_summary_at(frame: &mut Frame<'_>, area: Rect, app: &mut App, now: UtcTimestamp) {
-    ensure_summary_cache(app, now);
+fn render_summary(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let rows = app.summary_rows();
     if rows.is_empty() {
         app.summary_selected_id = None;
@@ -16982,7 +15757,7 @@ fn prepare_trend_data_at(app: &App, now: UtcTimestamp) -> TrendsReport {
     )
 }
 
-fn render_trends_at(frame: &mut Frame<'_>, area: Rect, app: &mut App, now: UtcTimestamp) {
+fn render_trends(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let compact = area.width < 120 || area.height < 29;
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -16993,7 +15768,13 @@ fn render_trends_at(frame: &mut Frame<'_>, area: Rect, app: &mut App, now: UtcTi
     if body.is_empty() {
         return;
     }
-    let data = prepare_trend_data_at(app, now);
+    let Some(data) = app
+        .prepared_trends
+        .as_ref()
+        .map(|view| Arc::clone(&view.report))
+    else {
+        return;
+    };
     let source_scope = app.history_source_scope_label();
     let visible_panels: &[TrendPanelId] = if compact {
         match app.trend_section {
@@ -19570,19 +18351,12 @@ fn task_table_constraints(columns: UiTableColumns, api_cost_width: u16) -> Vec<C
 }
 
 fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: bool) {
-    let filtered = app.filtered_task_rows();
-    let selected_position = filtered
-        .iter()
-        .position(|row| row.index == app.selected_task);
-    let (block, controls) = task_panel_block(
-        area,
-        app,
-        window_only,
-        filtered
-            .iter()
-            .filter(|row| row.kind == TaskRowKind::Session)
-            .count(),
-    );
+    let Some(prepared) = app.prepared_overview.as_ref().cloned() else {
+        return;
+    };
+    let filtered = &prepared.rows;
+    let selected_position = prepared.positions.get(&app.selected_task).copied();
+    let (block, controls) = task_panel_block(area, app, window_only, prepared.session_count);
     app.task_controls_hitbox = Some(controls);
     let table_inner = block.inner(area);
     let visible_capacity = usize::from(table_inner.height.saturating_sub(1));
@@ -19642,11 +18416,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         .last()
         .copied()
         .unwrap_or(table_inner);
-    if tree_mode
-        || filtered
-            .iter()
-            .any(|row| row.kind == TaskRowKind::DeletedRoot)
-    {
+    if tree_mode || prepared.positions.contains_key(&DELETED_TASK_ROOT) {
         app.task_tree_marker_hitboxes = filtered
             .iter()
             .skip(offset)
@@ -20072,7 +18842,10 @@ fn task_panel_block(
         spans.push(Span::raw(" "));
         title_x = title_x.saturating_add(1);
     }
-    let expand_all = app.all_filtered_task_threads_collapsed();
+    let expand_all = app
+        .prepared_overview
+        .as_ref()
+        .is_some_and(|view| view.all_collapsed);
     let collapse_width = if compact {
         3
     } else {
@@ -20080,7 +18853,10 @@ fn task_panel_block(
     };
     let collapse_all = title_hitbox(area, title_x, collapse_width);
     let collapse_style = Style::default().fg(palette.muted);
-    let collapse_available = !app.filtered_collapsible_task_threads().is_empty();
+    let collapse_available = app
+        .prepared_overview
+        .as_ref()
+        .is_some_and(|view| view.collapsible);
     let collapse_shortcut_style = if tree_selected && collapse_available && app.shortcuts_active() {
         Style::default()
             .fg(palette.accent)
@@ -20614,11 +19390,13 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         (regions[0], Some(regions[1]))
     };
 
-    let turns = app
-        .filtered_turn_indices()
-        .into_iter()
-        .filter_map(|index| app.snapshot.turns.get(index))
-        .collect::<Vec<_>>();
+    let Some(turns) = app
+        .prepared_turns
+        .as_ref()
+        .map(|view| Arc::clone(&view.indices))
+    else {
+        return;
+    };
     app.selected_turn = app.selected_turn.min(turns.len().saturating_sub(1));
 
     let title_base = if window_only {
@@ -20663,7 +19441,8 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
             .iter()
             .skip(offset)
             .take(visible_capacity)
-            .map(|turn| {
+            .map(|&index| {
+                let turn = &app.snapshot.turns[index];
                 let cost = turn_usage_for_scope_with_api_long_context(
                     &app.snapshot,
                     cost_scope,
@@ -20698,7 +19477,8 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         .skip(offset)
         .take(visible_capacity)
         .enumerate()
-        .map(|(visible_position, turn)| {
+        .map(|(visible_position, &index)| {
+            let turn = &app.snapshot.turns[index];
             let usage = turn_usage_for_scope_with_api_long_context(
                 &app.snapshot,
                 app.window_scope,
@@ -20845,7 +19625,9 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         } else {
             WindowScope::FiveHours
         };
-        let selected_turn = turns.get(app.selected_turn).copied();
+        let selected_turn = turns
+            .get(app.selected_turn)
+            .map(|&index| &app.snapshot.turns[index]);
         let selected_usage = selected_turn
             .map(|turn| {
                 let mut usage = turn_usage_for_scope_with_api_long_context(
@@ -22049,805 +20831,6 @@ fn task_display_label(task: &TaskRecord, omit_project: bool) -> String {
 
 fn task_project_name(task: &TaskRecord) -> Option<&str> {
     task.cwd.as_deref()?.file_name()?.to_str()
-}
-
-fn merge_remote_live_into_snapshot(
-    snapshot: &mut Snapshot,
-    states: &[SourceRemoteLiveSnapshot],
-    history: &RemoteOverviewHistory,
-) -> HashSet<(String, String)> {
-    merge_remote_live_into_snapshot_at(snapshot, states, history, UtcTimestamp::now())
-}
-
-fn merge_remote_live_into_snapshot_at(
-    snapshot: &mut Snapshot,
-    states: &[SourceRemoteLiveSnapshot],
-    history: &RemoteOverviewHistory,
-    now: UtcTimestamp,
-) -> HashSet<(String, String)> {
-    // A manual/automatic remote sync can finish after the local rollout
-    // snapshot was captured. Project through the merge time so a newly
-    // persisted remote bucket is visible immediately instead of waiting for
-    // the next local refresh solely to advance `snapshot.as_of`.
-    let projection_as_of = snapshot.as_of.max(now);
-    let projection =
-        project_remote_overview_history(history, &snapshot.window_analyses, projection_as_of);
-    let trusted_parent_edges = projection
-        .tasks
-        .iter()
-        .filter_map(|task| {
-            task.parent_thread_id
-                .as_ref()
-                .map(|parent| (task.thread_id.clone(), parent.clone()))
-        })
-        .collect::<HashSet<_>>();
-    snapshot.tasks.retain(|task| {
-        !task.thread_id.starts_with("remote:")
-            && !task
-                .source
-                .as_deref()
-                .is_some_and(|source| source.starts_with("remote:"))
-    });
-    snapshot
-        .turns
-        .retain(|turn| !turn.thread_id.starts_with("remote:"));
-    let local_turn_count = snapshot.turns.len();
-    snapshot
-        .sources
-        .retain(|source| !source.source.starts_with("remote:"));
-    snapshot.warnings.retain(|warning| {
-        !warning.starts_with("remote live ") && !warning.starts_with("remote history ")
-    });
-    snapshot
-        .warnings
-        .extend(projection.warnings.iter().cloned());
-
-    for window in &projection.windows {
-        if let Some(analysis) = snapshot
-            .window_analyses
-            .iter_mut()
-            .find(|analysis| analysis.duration_mins == window.duration_mins)
-        {
-            apply_remote_window_projection(analysis, window);
-        }
-    }
-    for task in projection.tasks.iter().cloned() {
-        if let Some(existing) = snapshot
-            .tasks
-            .iter_mut()
-            .find(|existing| existing.thread_id == task.thread_id)
-        {
-            // A logical replica can resolve to an already-rendered local task.
-            // Keep the collector's exact status/source and use unified history
-            // only for its window analysis.
-            existing.turn_count = existing.turn_count.max(task.turn_count);
-            if existing.parent_thread_id.is_none() {
-                existing.parent_thread_id = task.parent_thread_id;
-            }
-        } else {
-            snapshot.tasks.push(task);
-        }
-    }
-    for turn in projection.turns.iter().cloned() {
-        if !snapshot.turns.iter().any(|existing| {
-            existing.thread_id == turn.thread_id && existing.turn_id == turn.turn_id
-        }) {
-            snapshot.turns.push(turn);
-        }
-    }
-
-    let logical_threads = projection
-        .windows
-        .iter()
-        .flat_map(|window| window.replaced_local_threads.iter().cloned())
-        .chain(
-            projection
-                .tasks
-                .iter()
-                .filter(|task| task.source.as_deref() == Some("remote:replica"))
-                .map(|task| task.thread_id.clone()),
-        )
-        .collect::<HashSet<_>>();
-
-    for state in states {
-        let node = state.source.source_id().as_str();
-        let origin = terminal_safe_text(state.source.display_label());
-        let source_name = format!("remote:{origin}");
-        let (quality, stale) = remote_live_quality(state, now);
-        let mut quality_parts = state.partial_reasons.clone();
-        quality_parts.extend(state.warning_codes.iter().cloned());
-        quality_parts.sort();
-        quality_parts.dedup();
-        let message = format!(
-            "live revision {}; active + recent 24h cumulative task/turn tokens{}; bounded status overlay; Overview window usage comes from synced history",
-            state.live_revision,
-            if quality_parts.is_empty() {
-                String::new()
-            } else {
-                format!("; {}", quality_parts.join(","))
-            }
-        );
-        snapshot.sources.push(SourceStatus {
-            source: source_name.clone(),
-            status: quality.to_owned(),
-            as_of: state.received_at,
-            message: Some(message),
-        });
-        if quality != "ok" {
-            snapshot.partial = true;
-            snapshot.warnings.push(format!(
-                "remote live {origin} is {quality} (received {})",
-                state.received_at.to_rfc3339()
-            ));
-        }
-
-        let project_labels = state
-            .project_descriptors
-            .iter()
-            .map(|descriptor| {
-                (
-                    descriptor.observed_project_key.as_str(),
-                    descriptor.display_label.as_str(),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        for task in &state.snapshot.tasks {
-            let thread_id = if logical_threads.contains(task.thread_id.as_str())
-                && snapshot
-                    .tasks
-                    .iter()
-                    .any(|existing| existing.thread_id == task.thread_id.as_str())
-            {
-                task.thread_id.as_str().to_owned()
-            } else {
-                remote_live_thread_id(node, task.thread_id.as_str())
-            };
-            let parent_thread_id = task.parent_thread_id.as_ref().map(|parent| {
-                if logical_threads.contains(parent.as_str())
-                    && snapshot
-                        .tasks
-                        .iter()
-                        .any(|existing| existing.thread_id == parent.as_str())
-                {
-                    parent.as_str().to_owned()
-                } else {
-                    remote_live_thread_id(node, parent.as_str())
-                }
-            });
-            let title = task.title_preview.clone().unwrap_or_else(|| {
-                format!("Remote task {}", short_thread_id(task.thread_id.as_str()))
-            });
-            let cwd = task
-                .observed_project_key
-                .as_ref()
-                .and_then(|key| project_labels.get(key.as_str()))
-                .map(PathBuf::from);
-            let token_usage = local_token_usage(task.token_usage);
-            let status = if stale
-                && matches!(
-                    task.status,
-                    TaskStatus::Running
-                        | TaskStatus::WaitingApproval
-                        | TaskStatus::WaitingInput
-                        | TaskStatus::Idle
-                        | TaskStatus::Unknown
-                ) {
-                TaskStatus::Stale
-            } else {
-                task.status
-            };
-            let live_turn_count = usize::try_from(task.turn_count).unwrap_or(usize::MAX);
-            if let Some(existing) = snapshot
-                .tasks
-                .iter_mut()
-                .find(|existing| existing.thread_id == thread_id)
-            {
-                let is_local_logical = !existing
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| source.starts_with("remote:"));
-                existing.turn_count = existing.turn_count.max(live_turn_count);
-                if existing.parent_thread_id.is_none() {
-                    existing.parent_thread_id = parent_thread_id;
-                }
-                if !is_local_logical {
-                    existing.title = title;
-                    if cwd.is_some() {
-                        existing.cwd = cwd;
-                    }
-                    existing.source = Some(source_name.clone());
-                    existing.created_at = existing.created_at.or(task.created_at);
-                    existing.updated_at = existing.updated_at.max(Some(task.updated_at));
-                    existing.status = status;
-                    existing.status_provenance = if stale {
-                        Provenance::Stale
-                    } else {
-                        Provenance::Inferred
-                    };
-                    existing.status_confidence = if stale {
-                        Confidence::Low
-                    } else {
-                        Confidence::Medium
-                    };
-                    existing.token_usage = token_usage;
-                }
-            } else {
-                snapshot.tasks.push(TaskRecord {
-                    thread_id,
-                    parent_thread_id,
-                    archived: false,
-                    title,
-                    cwd,
-                    source: Some(source_name.clone()),
-                    created_at: task.created_at,
-                    updated_at: Some(task.updated_at),
-                    status,
-                    status_provenance: if stale {
-                        Provenance::Stale
-                    } else {
-                        Provenance::Inferred
-                    },
-                    status_confidence: if stale {
-                        Confidence::Low
-                    } else {
-                        Confidence::Medium
-                    },
-                    token_usage,
-                    turn_count: live_turn_count,
-                    estimated_output_speed_with_subagents: None,
-                    window_token_usage: TokenUsage::default(),
-                    local_token_share_percent: 0.0,
-                    estimated_quota_percent: 0.0,
-                    quota_confidence: Confidence::Unknown,
-                    api_equivalent_cost: None,
-                });
-            }
-        }
-        for turn in &state.snapshot.turns {
-            let token_usage = local_token_usage(turn.token_usage);
-            let status =
-                if stale && matches!(turn.status, TurnStatus::InProgress | TurnStatus::Unknown) {
-                    TurnStatus::Stale
-                } else {
-                    turn.status
-                };
-            let duration_ms = match (turn.started_at, turn.completed_at) {
-                (Some(started), Some(completed)) => {
-                    u64::try_from(completed.signed_duration_since(started).num_milliseconds()).ok()
-                }
-                _ => None,
-            };
-            let thread_id = if logical_threads.contains(turn.thread_id.as_str())
-                && snapshot
-                    .tasks
-                    .iter()
-                    .any(|task| task.thread_id == turn.thread_id.as_str())
-            {
-                turn.thread_id.as_str().to_owned()
-            } else {
-                remote_live_thread_id(node, turn.thread_id.as_str())
-            };
-            if let Some(existing) = snapshot.turns.iter_mut().find(|existing| {
-                existing.thread_id == thread_id && existing.turn_id == turn.turn_id
-            }) {
-                let local_logical = snapshot
-                    .tasks
-                    .iter()
-                    .find(|task| task.thread_id == thread_id)
-                    .and_then(|task| task.source.as_deref())
-                    .is_none_or(|source| !source.starts_with("remote:"));
-                if existing.model.is_none() {
-                    existing.model = turn.model.clone();
-                }
-                if existing.reasoning_effort.is_none() {
-                    existing.reasoning_effort = turn.reasoning_effort.clone();
-                }
-                if existing.service_tier.is_none() {
-                    existing.service_tier = turn.service_tier.clone();
-                }
-                if existing.message_preview.is_none() {
-                    existing.message_preview = turn.message_preview.clone();
-                }
-                if !local_logical {
-                    existing.started_at = turn.started_at.or(existing.started_at);
-                    existing.completed_at = turn.completed_at.or(existing.completed_at);
-                    existing.duration_ms = duration_ms.or(existing.duration_ms);
-                    existing.status = status;
-                    existing.token_usage = token_usage;
-                }
-            } else {
-                snapshot.turns.push(TurnRecord {
-                    thread_id,
-                    turn_id: turn.turn_id.clone(),
-                    model: turn.model.clone(),
-                    reasoning_effort: turn.reasoning_effort.clone(),
-                    service_tier: turn.service_tier.clone(),
-                    message_preview: turn.message_preview.clone(),
-                    started_at: turn.started_at,
-                    completed_at: turn.completed_at,
-                    duration_ms,
-                    estimated_output_speed: None,
-                    estimated_output_speed_with_subagents: None,
-                    status,
-                    token_usage,
-                    window_token_usage: TokenUsage::default(),
-                    local_token_share_percent: 0.0,
-                    estimated_quota_percent: 0.0,
-                    quota_confidence: Confidence::Unknown,
-                    api_equivalent_cost: None,
-                });
-            }
-        }
-    }
-    ensure_remote_task_ancestor_closure(&mut snapshot.tasks, &trusted_parent_edges);
-    apply_preferred_remote_window_usage(snapshot);
-    // The collector already sorts the local slice by recency, but remote
-    // projection/live rows are appended afterwards. Sort the complete merged
-    // list so a recently updated remote task is not pinned below every local
-    // task. This is stable on equal timestamps, preserving the deterministic
-    // order established by each source.
-    snapshot
-        .tasks
-        .sort_by_key(|task| std::cmp::Reverse(task.updated_at));
-    snapshot.turns[local_turn_count..].sort_by(|left, right| {
-        right
-            .started_at
-            .cmp(&left.started_at)
-            .then_with(|| left.thread_id.cmp(&right.thread_id))
-            .then_with(|| left.turn_id.cmp(&right.turn_id))
-    });
-    snapshot
-        .sources
-        .sort_by(|left, right| left.source.cmp(&right.source));
-    snapshot.warnings.sort();
-    snapshot.warnings.dedup();
-    trusted_parent_edges
-}
-
-fn apply_remote_window_projection(
-    analysis: &mut WindowAnalysis,
-    remote: &crate::remote_overview::RemoteOverviewWindow,
-) {
-    apply_remote_window_projection_mode(analysis, remote, false);
-}
-
-fn apply_remote_window_projection_mode(
-    analysis: &mut WindowAnalysis,
-    remote: &crate::remote_overview::RemoteOverviewWindow,
-    api_long_context: bool,
-) {
-    analysis.threads.retain(|usage| {
-        !usage.thread_id.starts_with("remote:")
-            && !remote.replaced_local_threads.contains(&usage.thread_id)
-    });
-    analysis.turns.retain(|usage| {
-        !usage.thread_id.starts_with("remote:")
-            && !remote.replaced_local_threads.contains(&usage.thread_id)
-    });
-    analysis.threads.extend(remote.threads.iter().cloned());
-    analysis.turns.extend(remote.turns.iter().cloned());
-    let task_tokens = analysis
-        .threads
-        .iter()
-        .map(|usage| usage.usage.token_usage.total_tokens)
-        .fold(0_u64, u64::saturating_add);
-    let mut combined = TokenUsage::default();
-    let mut merged_thread_api_cost = ApiCostAmount::default();
-    for usage in &analysis.threads {
-        combined.add_assign(usage.usage.token_usage);
-        merged_thread_api_cost.add_assign(usage.usage.api_equivalent_cost);
-    }
-    let live_tail_residual = combined
-        .delta_from(remote.model_token_usage)
-        .filter(|residual| !residual.is_zero());
-    let has_live_tail = live_tail_residual.is_some()
-        || combined.total_tokens > remote.model_token_usage.total_tokens;
-    let model_dominates_threads = remote.model_token_usage.delta_from(combined).is_some();
-    let threads_dominate_model = combined.delta_from(remote.model_token_usage).is_some();
-    let model_thread_inconsistent = !model_dominates_threads && !threads_dominate_model;
-    let window_tokens = if model_dominates_threads {
-        remote.model_token_usage
-    } else if threads_dominate_model {
-        combined
-    } else if remote.model_token_usage.total_tokens >= combined.total_tokens {
-        // Token sub-counters can cross when the unified model history and the
-        // thread/project projection have different coverage. The all-source
-        // model total is the stronger lower bound when its total is larger;
-        // retain it and report the incompatible breakdown instead of silently
-        // falling back to a smaller thread total.
-        remote.model_token_usage
-    } else {
-        combined
-    };
-    let total_tokens = window_tokens.total_tokens;
-    for usage in &mut analysis.threads {
-        usage.usage.local_token_share_percent = if total_tokens == 0 {
-            0.0
-        } else {
-            usage.usage.token_usage.total_tokens as f64 / total_tokens as f64 * 100.0
-        };
-    }
-    for usage in &mut analysis.turns {
-        usage.usage.local_token_share_percent = if total_tokens == 0 {
-            0.0
-        } else {
-            usage.usage.token_usage.total_tokens as f64 / total_tokens as f64 * 100.0
-        };
-    }
-    analysis.attribution.local_token_usage = window_tokens;
-    if let Some(models) = remote.models.as_ref() {
-        let mut model_reasons = BTreeSet::new();
-        if model_thread_inconsistent {
-            model_reasons.insert("remote_model_thread_totals_inconsistent".to_owned());
-        } else if task_tokens < total_tokens {
-            model_reasons.insert("remote_project_breakdown_partial".to_owned());
-        }
-        analysis.models = project_remote_window_models(
-            models,
-            window_tokens,
-            remote.estimated_cost_units,
-            remote.api_long_context_extra_cost_units,
-            analysis
-                .attribution
-                .window
-                .as_ref()
-                .map_or(0.0, |window| window.used_percent),
-            api_long_context,
-            &mut model_reasons,
-        );
-        analysis.partial_reasons.extend(model_reasons);
-    }
-    // The all-source API total is independently useful even when an older or
-    // partial history generation cannot provide a model breakdown. Do not
-    // gate the authoritative total on `remote.models` being available.
-    if let Some(api_equivalent_cost) = remote.api_equivalent_cost.as_ref() {
-        analysis.api_equivalent_cost = api_equivalent_cost.clone();
-        let remote_api_cost = analysis.api_equivalent_cost.amount;
-        if let Some(residual) = merged_thread_api_cost.checked_delta_from(remote_api_cost) {
-            if !residual.is_zero() {
-                // The unified history can lag the live local rollout tail.
-                // Thread rows are already source-deduplicated above, so a
-                // monotonic aggregate is authoritative for the window total.
-                // Its model attribution is intentionally left partial: the
-                // historical model aggregate does not expose enough source
-                // detail to assign this delta safely.
-                analysis.api_equivalent_cost.amount = merged_thread_api_cost;
-                analysis
-                    .api_equivalent_cost
-                    .partial_reasons
-                    .push("remote_live_tail_model_api_breakdown_partial".to_owned());
-            } else if has_live_tail {
-                // The token view has moved past the persisted history, but the
-                // thread records do not contain a complete billable cost delta
-                // for that tail.
-                analysis
-                    .api_equivalent_cost
-                    .partial_reasons
-                    .push("remote_live_tail_api_cost_partial".to_owned());
-            }
-        } else if remote_api_cost
-            .checked_delta_from(merged_thread_api_cost)
-            .is_none()
-        {
-            // Neither view dominates component-wise. Preserve every known
-            // lower bound without pretending the overlapping aggregates can
-            // be added together.
-            analysis.api_equivalent_cost.amount =
-                remote_api_cost.componentwise_max(merged_thread_api_cost);
-            analysis
-                .api_equivalent_cost
-                .partial_reasons
-                .push("remote_thread_api_totals_inconsistent".to_owned());
-        } else if has_live_tail {
-            // Tokens can be newer than the persisted history even when no
-            // complete API-cost delta is available for the live tail.
-            analysis
-                .api_equivalent_cost
-                .partial_reasons
-                .push("remote_live_tail_api_cost_partial".to_owned());
-        }
-        if model_thread_inconsistent {
-            analysis
-                .api_equivalent_cost
-                .partial_reasons
-                .push("remote_model_thread_totals_inconsistent".to_owned());
-        }
-        analysis.api_equivalent_cost.partial_reasons.sort();
-        analysis.api_equivalent_cost.partial_reasons.dedup();
-    }
-    analysis.partial_reasons.extend(
-        remote
-            .partial_reasons
-            .iter()
-            .filter(|reason| api_long_context || reason.as_str() != "long_context_usage_unknown")
-            .cloned(),
-    );
-    analysis.partial_reasons.sort();
-    analysis.partial_reasons.dedup();
-    analysis.partial |= !analysis.partial_reasons.is_empty();
-    if let Some(long_context) = analysis.api_long_context.as_mut() {
-        apply_remote_window_projection_mode(long_context, remote, true);
-    }
-}
-
-fn project_remote_window_models(
-    models: &[crate::remote_overview::RemoteOverviewModelUsage],
-    expected_tokens: TokenUsage,
-    total_estimated_cost_units: u128,
-    total_long_context_extra_cost_units: Option<u128>,
-    used_percent: f64,
-    api_long_context: bool,
-    partial_reasons: &mut BTreeSet<String>,
-) -> Vec<ModelUsage> {
-    let mut models = models.to_vec();
-    let mut quota_projection_complete = true;
-
-    let mut represented = TokenUsage::default();
-    for model in &models {
-        represented.add_assign(model.token_usage);
-    }
-    match expected_tokens.delta_from(represented) {
-        Some(residual) if !residual.is_zero() => {
-            quota_projection_complete = false;
-            if let Some(unknown) = models.iter_mut().find(|model| model.model == "unknown") {
-                unknown.token_usage.add_assign(residual);
-                unknown.api_equivalent_cost.observed_tokens = unknown
-                    .api_equivalent_cost
-                    .observed_tokens
-                    .saturating_add(residual.total_tokens);
-                unknown.api_equivalent_cost_complete = false;
-                unknown.api_equivalent_cost_incomplete_tokens = unknown
-                    .api_equivalent_cost_incomplete_tokens
-                    .saturating_add(residual.total_tokens);
-            } else {
-                models.push(crate::remote_overview::RemoteOverviewModelUsage {
-                    model: "unknown".to_owned(),
-                    token_usage: residual,
-                    api_equivalent_cost: ApiCostAmount {
-                        observed_tokens: residual.total_tokens,
-                        ..ApiCostAmount::default()
-                    },
-                    api_equivalent_cost_incomplete_tokens: residual.total_tokens,
-                    ..crate::remote_overview::RemoteOverviewModelUsage::default()
-                });
-            }
-            partial_reasons.insert("remote_model_breakdown_partial".to_owned());
-            partial_reasons.insert("remote_model_api_cost_partial".to_owned());
-        }
-        Some(_) => {}
-        None => {
-            quota_projection_complete = false;
-            models.clear();
-            models.push(crate::remote_overview::RemoteOverviewModelUsage {
-                model: "unknown".to_owned(),
-                token_usage: expected_tokens,
-                estimated_cost_units: total_estimated_cost_units,
-                api_long_context_extra_cost_units: total_long_context_extra_cost_units,
-                api_equivalent_cost: ApiCostAmount {
-                    observed_tokens: expected_tokens.total_tokens,
-                    ..ApiCostAmount::default()
-                },
-                api_equivalent_cost_incomplete_tokens: expected_tokens.total_tokens,
-                ..crate::remote_overview::RemoteOverviewModelUsage::default()
-            });
-            partial_reasons.insert("remote_model_breakdown_inconsistent".to_owned());
-            partial_reasons.insert("remote_model_api_cost_partial".to_owned());
-        }
-    }
-
-    let total_cost_units = if api_long_context {
-        total_long_context_extra_cost_units
-            .map(|extra| total_estimated_cost_units.saturating_add(extra))
-    } else {
-        Some(total_estimated_cost_units)
-    };
-    models
-        .into_iter()
-        .map(|model| {
-            let model_cost_units = if api_long_context {
-                model
-                    .api_long_context_extra_cost_units
-                    .map(|extra| model.estimated_cost_units.saturating_add(extra))
-            } else {
-                Some(model.estimated_cost_units)
-            };
-            let estimated_quota_percent = match (
-                quota_projection_complete
-                    .then_some(model_cost_units)
-                    .flatten(),
-                quota_projection_complete
-                    .then_some(total_cost_units)
-                    .flatten(),
-            ) {
-                (Some(model_units), Some(total_units)) if total_units > 0 => {
-                    used_percent.clamp(0.0, 100.0) * model_units as f64 / total_units as f64
-                }
-                _ => {
-                    if !model.token_usage.is_zero() {
-                        partial_reasons.insert("remote_quota_estimate_partial".to_owned());
-                    }
-                    0.0
-                }
-            };
-            let quota_confidence = if !quota_projection_complete
-                || model.token_usage.is_zero()
-                || total_cost_units == Some(0)
-            {
-                Confidence::Unknown
-            } else if model_cost_units.is_some() && total_cost_units.is_some() {
-                Confidence::Low
-            } else {
-                Confidence::Unknown
-            };
-            ModelUsage {
-                model: model.model,
-                token_usage: model.token_usage,
-                local_token_share_percent: if expected_tokens.total_tokens == 0 {
-                    0.0
-                } else {
-                    model.token_usage.total_tokens as f64 / expected_tokens.total_tokens as f64
-                        * 100.0
-                },
-                estimated_quota_percent,
-                quota_confidence,
-                api_equivalent_cost: model.api_equivalent_cost,
-            }
-        })
-        .collect()
-}
-
-fn ensure_remote_task_ancestor_closure(
-    tasks: &mut Vec<TaskRecord>,
-    trusted_parent_edges: &HashSet<(String, String)>,
-) {
-    let missing = tasks
-        .iter()
-        .filter(|task| {
-            task.thread_id.starts_with("remote:")
-                || task
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| source.starts_with("remote:"))
-                || task.parent_thread_id.as_ref().is_some_and(|parent| {
-                    trusted_parent_edges.contains(&(task.thread_id.clone(), parent.clone()))
-                })
-        })
-        .filter_map(|task| task.parent_thread_id.as_ref())
-        .filter(|parent| !tasks.iter().any(|task| &task.thread_id == *parent))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for thread_id in missing {
-        tasks.push(TaskRecord {
-            title: format!("Remote task {}", short_thread_id(&thread_id)),
-            thread_id,
-            parent_thread_id: None,
-            archived: false,
-            cwd: None,
-            source: Some("remote:history".to_string()),
-            created_at: None,
-            updated_at: None,
-            status: TaskStatus::Completed,
-            status_provenance: Provenance::Inferred,
-            status_confidence: Confidence::Low,
-            token_usage: TokenUsage::default(),
-            turn_count: 0,
-            estimated_output_speed_with_subagents: None,
-            window_token_usage: TokenUsage::default(),
-            local_token_share_percent: 0.0,
-            estimated_quota_percent: 0.0,
-            quota_confidence: Confidence::Unknown,
-            api_equivalent_cost: None,
-        });
-    }
-}
-
-fn apply_preferred_remote_window_usage(snapshot: &mut Snapshot) {
-    let Some(analysis) = snapshot
-        .window_analyses
-        .iter()
-        .find(|analysis| analysis.duration_mins == 300)
-    else {
-        return;
-    };
-    let task_usage = analysis
-        .threads
-        .iter()
-        .map(|usage| (usage.thread_id.clone(), usage.usage))
-        .collect::<HashMap<_, _>>();
-    let turn_usage = analysis
-        .turns
-        .iter()
-        .map(|usage| {
-            (
-                (usage.thread_id.clone(), usage.turn_id.clone()),
-                usage.usage,
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    for task in &mut snapshot.tasks {
-        if let Some(usage) = task_usage.get(&task.thread_id).copied() {
-            task.window_token_usage = usage.token_usage;
-            task.local_token_share_percent = usage.local_token_share_percent;
-            task.estimated_quota_percent = usage.estimated_quota_percent;
-            task.quota_confidence = usage.quota_confidence;
-            task.api_equivalent_cost = Some(usage.api_equivalent_cost);
-        }
-    }
-    for turn in &mut snapshot.turns {
-        if let Some(usage) = turn_usage
-            .get(&(turn.thread_id.clone(), turn.turn_id.clone()))
-            .copied()
-        {
-            turn.window_token_usage = usage.token_usage;
-            turn.local_token_share_percent = usage.local_token_share_percent;
-            turn.estimated_quota_percent = usage.estimated_quota_percent;
-            turn.quota_confidence = usage.quota_confidence;
-            turn.api_equivalent_cost = Some(usage.api_equivalent_cost);
-        }
-    }
-}
-
-fn remote_live_quality(
-    state: &SourceRemoteLiveSnapshot,
-    now: UtcTimestamp,
-) -> (&'static str, bool) {
-    let stale = now.signed_duration_since(state.received_at) > REMOTE_LIVE_STALE_AFTER;
-    let partial = !state.range_complete
-        || !state.partial_reasons.is_empty()
-        || !state.warning_codes.is_empty();
-    if stale {
-        ("stale", true)
-    } else if partial {
-        ("partial", false)
-    } else {
-        ("ok", false)
-    }
-}
-
-/// A refresh can return byte-for-byte identical durable live state while its
-/// receive timestamp crosses the freshness boundary. Compare the derived
-/// source quality so that transition redraws exactly once without making every
-/// unchanged polling cycle rebuild the Overview snapshot.
-fn remote_live_quality_requires_remerge(
-    snapshot: &Snapshot,
-    states: &[SourceRemoteLiveSnapshot],
-    now: UtcTimestamp,
-) -> bool {
-    states.iter().any(|state| {
-        let source_name = format!(
-            "remote:{}",
-            terminal_safe_text(state.source.display_label())
-        );
-        let (quality, _) = remote_live_quality(state, now);
-        snapshot
-            .sources
-            .iter()
-            .find(|source| source.source == source_name)
-            .is_none_or(|source| source.status != quality)
-    })
-}
-
-fn has_remote_live_load_error(snapshot: &Snapshot) -> bool {
-    snapshot
-        .warnings
-        .iter()
-        .any(|warning| warning.starts_with("remote live load failed:"))
-}
-
-fn remote_live_thread_id(node_id: &str, thread_id: &str) -> String {
-    format!("remote:{node_id}:{thread_id}")
-}
-
-fn local_token_usage(usage: RemoteTokenUsage) -> TokenUsage {
-    TokenUsage {
-        unclassified_tokens: usage.unclassified_tokens,
-        input_tokens: usage.input_tokens,
-        cached_input_tokens: usage.cached_input_tokens,
-        cache_write_input_tokens: usage.cache_write_input_tokens,
-        output_tokens: usage.output_tokens,
-        reasoning_output_tokens: usage.reasoning_output_tokens,
-        total_tokens: usage.total_tokens,
-    }
 }
 
 fn format_tokens(tokens: TokenUsage) -> String {

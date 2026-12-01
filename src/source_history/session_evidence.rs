@@ -1404,18 +1404,23 @@ impl SourceHistoryStore {
         self.sqlite_prevalidate_fact_batch(source_id, redaction_profile, batch_id)
     }
 
+    #[cfg(test)]
     pub(super) fn publish_prevalidated_fact_batch_unfenced(
         &self,
         publication: &PrevalidatedFactPublication,
     ) -> io::Result<FactActivationReport> {
-        self.sqlite_publish_fact_batch(publication)
+        self.sqlite_database()
+            .write_nowait(|connection| self.sqlite_publish_fact_batch(connection, publication))
     }
 
+    #[cfg(test)]
     pub(super) fn cleanup_prevalidated_fact_publication_unfenced(
         &self,
         publication: &PrevalidatedFactPublication,
     ) -> bool {
-        self.sqlite_cleanup_fact_publication(publication).is_err()
+        self.sqlite_database()
+            .write(|connection| self.sqlite_cleanup_fact_publication(connection, publication))
+            .is_err()
     }
 
     pub fn load_active_fact_set(
@@ -1887,10 +1892,6 @@ fn validate_sorted_unique_days(days: &[UtcDay]) -> io::Result<()> {
     Ok(())
 }
 
-fn fact_manifest_path(directory: &Path, shard_key: &ThreadShardKey) -> PathBuf {
-    directory.join(format!("{}.json", shard_key.as_str()))
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FactNamespaceUsage {
     bytes: u64,
@@ -2182,7 +2183,7 @@ mod tests {
         range_end: UtcTimestamp,
     ) -> SourceSessionDigest {
         let (fingerprint, project_breakdown_fingerprint) =
-            crate::source_export::canonical_fact_fingerprints_for_test(
+            crate::session_evidence::canonical_fact_fingerprints_for_test(
                 fact.replica(),
                 range_start,
                 range_end,
@@ -3645,9 +3646,27 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        store
-            .activate_staged_fact_batch(&source_id(), RedactionProfile::Redacted, &first.batch_id)
-            .unwrap();
+        let (activation, io) = store.sqlite_database().measure_io(|| {
+            store.activate_staged_fact_batch(
+                &source_id(),
+                RedactionProfile::Redacted,
+                &first.batch_id,
+            )
+        });
+        assert!(activation.unwrap().activated);
+        assert_eq!(
+            io.reused_scopes, 0,
+            "fact activation must pass explicit SQL connections"
+        );
+        assert_eq!(
+            io.calls, 1,
+            "prevalidation must use its explicit read snapshot"
+        );
+        assert_eq!(io.connection_opens, 1);
+        assert_eq!(
+            io.write_connection_opens, 3,
+            "candidate, publication and cleanup have independent commit boundaries"
+        );
         let initial = store
             .load_active_fact_set(
                 &source_id(),

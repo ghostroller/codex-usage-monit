@@ -607,14 +607,14 @@ fn materialize_local_thread_fact_batch(
         &collection.dataset.tasks,
         publication.observation(),
     );
-    let digest_evidence = crate::source_export::materialize_local_session_digest_evidence(
+    let digest_evidence = crate::session_evidence::materialize_local_session_digest_evidence(
         &collection.dataset.calls,
         &normalized_observation.half_hour_buckets,
         observed_at,
         true,
     )
     .map_err(LocalFactMaterializationFailure::candidate)?;
-    let current_digests = crate::source_export::finalize_local_session_digests(
+    let current_digests = crate::session_evidence::finalize_local_session_digests(
         runtime.source_identity(),
         &digest_evidence,
         &normalized_observation,

@@ -1,12 +1,16 @@
 //! One release identity and one artifact per platform, shared by installers and
 //! remote deployment. Archive bytes and executable bytes have separate hashes.
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::remote_protocol::REMOTE_PROTOCOL_VERSION;
+
+pub(crate) mod preparation;
 
 pub(crate) const MAX_BINARY: u64 = 128 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 64 * 1024;
@@ -17,6 +21,159 @@ pub(crate) const TARGETS: &[&str] = &[
     "aarch64-unknown-linux-musl",
     "x86_64-pc-windows-msvc",
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BuildIdentity {
+    pub schema_version: u32,
+    pub product: String,
+    pub version: String,
+    pub build_id: String,
+    pub target: String,
+    pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_sha256: Option<String>,
+}
+
+impl BuildIdentity {
+    pub fn local() -> Self {
+        Self {
+            schema_version: 1,
+            product: "codex-usage-monit".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            build_id: env!("MONIT_BUILD_ID").into(),
+            target: env!("MONIT_BUILD_TARGET").into(),
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            executable_sha256: None,
+        }
+    }
+
+    pub fn with_checksum(mut self) -> Result<Self> {
+        self.executable_sha256 = Some(executable_checksum(&std::env::current_exe()?)?);
+        Ok(self)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == 1 && self.product == "codex-usage-monit",
+            "agent_info_invalid: unsupported bootstrap metadata"
+        );
+        ensure!(
+            is_hash(&self.build_id) && valid_version(&self.version),
+            "agent_info_invalid: invalid build identity"
+        );
+        ensure!(
+            TARGETS.contains(&self.target.as_str())
+                || matches!(
+                    self.target.as_str(),
+                    "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+                ),
+            "agent_target_unsupported: {}",
+            self.target
+        );
+        Ok(())
+    }
+
+    pub fn check_protocol(&self) -> Result<()> {
+        ensure!(
+            self.protocol_version == REMOTE_PROTOCOL_VERSION,
+            "agent_version_mismatch: remote {} protocol {} build {}; local {} requires protocol {} build {}. Use Settings [B] Update node or remote deploy HOST. Old data protocols are not supported.",
+            self.version,
+            self.protocol_version,
+            self.build_id,
+            env!("CARGO_PKG_VERSION"),
+            REMOTE_PROTOCOL_VERSION,
+            env!("MONIT_BUILD_ID")
+        );
+        Ok(())
+    }
+
+    /// Match the release and ABI even when only one peer requested an executable checksum.
+    pub(crate) fn same_build(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.build_id == other.build_id
+            && self.target == other.target
+            && self.protocol_version == other.protocol_version
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "version={} protocol={} build={} target={}",
+            self.version, self.protocol_version, self.build_id, self.target
+        )
+    }
+}
+
+pub(crate) fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 80
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// Package versions order releases; source build hashes never imply recency.
+pub(crate) fn ensure_not_downgrade(
+    target_version: &str,
+    target_build: &str,
+    current_version: &str,
+    current_build: Option<&str>,
+    allow_dev_build: bool,
+) -> Result<()> {
+    use std::cmp::Ordering;
+    let ordering = compare_versions(target_version, current_version)?;
+    ensure!(
+        ordering != Ordering::Less,
+        "update_downgrade_blocked: target {target_version} is older than installed {current_version}; update this center before changing the shared node"
+    );
+    ensure!(
+        ordering != Ordering::Equal
+            || current_build.is_none_or(|build| build == target_build)
+            || allow_dev_build,
+        "update_build_conflict: equal package versions have different source builds; only an explicit development bundle may replace a same-version build"
+    );
+    Ok(())
+}
+
+fn compare_versions(left: &str, right: &str) -> Result<std::cmp::Ordering> {
+    let left = semver::Version::parse(left)
+        .context("update_version_invalid: invalid target semantic package version")?;
+    let right = semver::Version::parse(right)
+        .context("update_version_invalid: invalid installed semantic package version")?;
+    // Build metadata is validated, but source identity is checked separately.
+    Ok(left.cmp_precedence(&right))
+}
+
+pub(crate) fn checksum(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Hash the opened executable with bounded memory, even if it grows while being read.
+pub(crate) fn binary_checksum(file: fs::File) -> io::Result<String> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !(1..=MAX_BINARY).contains(&metadata.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid executable type or size",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let size = io::copy(&mut file.take(MAX_BINARY + 1), &mut hasher)?;
+    if !(1..=MAX_BINARY).contains(&size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid executable size",
+        ));
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub(crate) fn executable_checksum(path: &Path) -> Result<String> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("agent_artifact_missing: {}", path.display()))?;
+    binary_checksum(file)
+        .context("agent_artifact_invalid: binary must be a regular file under 128 MiB")
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,12 +247,7 @@ impl ReleaseManifest {
                 && self.product == "codex-usage-monit"
                 && is_hash(&self.build_id)
                 && self.protocol_version > 0
-                && !self.version.is_empty()
-                && self.version.len() <= 80
-                && self
-                    .version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')),
+                && valid_version(&self.version),
             "release_manifest_invalid: unsupported identity"
         );
         ensure!(
@@ -133,20 +285,19 @@ impl ReleaseManifest {
             .context("release_artifact_missing: manifest does not contain this platform")
     }
 
-    pub fn check_identity(&self, expected: &crate::remote_agent_manager::AgentInfo) -> Result<()> {
+    fn check_identity(&self, expected: &BuildIdentity) -> Result<&ReleaseArtifact> {
         ensure!(
             self.version == expected.version
                 && self.build_id == expected.build_id
                 && self.protocol_version == expected.protocol_version,
             "agent_artifact_mismatch: release does not match the center's exact version/build/protocol"
         );
-        self.artifact(&expected.target)?;
-        Ok(())
+        self.artifact(&expected.target)
     }
 
     pub fn verify_current(&self, target: &str, version: Option<&str>) -> Result<()> {
-        let actual = crate::remote_agent_manager::AgentInfo::local().with_checksum()?;
-        self.check_identity(&actual)?;
+        let actual = BuildIdentity::local().with_checksum()?;
+        let artifact = self.check_identity(&actual)?;
         ensure!(
             actual.target == target,
             "release_target_mismatch: candidate platform differs"
@@ -157,7 +308,6 @@ impl ReleaseManifest {
                 "release_version_mismatch: requested version differs"
             );
         }
-        let artifact = self.artifact(target)?;
         ensure!(
             actual.executable_sha256.as_deref() == Some(&artifact.binary_sha256)
                 && fs::metadata(std::env::current_exe()?)?.len() == artifact.binary_size,
@@ -167,30 +317,29 @@ impl ReleaseManifest {
     }
 }
 
-pub(crate) fn read_bundle_binary(
-    directory: &Path,
-    expected: &crate::remote_agent_manager::AgentInfo,
-) -> Result<Vec<u8>> {
+pub(crate) fn read_bundle_binary(directory: &Path, expected: &BuildIdentity) -> Result<Vec<u8>> {
     let manifest = ReleaseManifest::read(&directory.join("release-manifest.json"))?;
-    manifest.check_identity(expected)?;
-    let artifact = manifest.artifact(&expected.target)?;
-    let bytes = read_bounded(&directory.join(&artifact.file), MAX_BINARY)?;
-    ensure!(
-        bytes.len() as u64 == artifact.size
-            && format!("{:x}", Sha256::digest(&bytes)) == artifact.sha256,
-        "agent_checksum_mismatch: release asset differs from manifest"
-    );
-    let binary = if expected.target.contains("windows") {
-        bytes
-    } else {
-        unpack_binary(&bytes, artifact.binary_size)?
-    };
-    ensure!(
-        binary.len() as u64 == artifact.binary_size
-            && format!("{:x}", Sha256::digest(&binary)) == artifact.binary_sha256,
-        "agent_checksum_mismatch: executable differs from manifest"
-    );
-    Ok(binary)
+    manifest.check_identity(expected)?.read_binary(directory)
+}
+
+impl ReleaseArtifact {
+    pub(crate) fn read_binary(&self, directory: &Path) -> Result<Vec<u8>> {
+        let bytes = read_bounded(&directory.join(&self.file), MAX_BINARY)?;
+        ensure!(
+            bytes.len() as u64 == self.size && checksum(&bytes) == self.sha256,
+            "agent_checksum_mismatch: release asset differs from manifest"
+        );
+        let binary = if self.target.contains("windows") {
+            bytes
+        } else {
+            unpack_binary(&bytes, self.binary_size)?
+        };
+        ensure!(
+            binary.len() as u64 == self.binary_size && checksum(&binary) == self.binary_sha256,
+            "agent_checksum_mismatch: executable differs from manifest"
+        );
+        Ok(binary)
+    }
 }
 
 /// The distribution archive has exactly one ordinary short-name member. A
@@ -253,6 +402,124 @@ fn unpack_binary(bytes: &[u8], expected_size: u64) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn executable_checksum_covers_multiple_buffers_and_rejects_invalid_sizes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(binary_checksum(file.reopen().unwrap()).is_err());
+        let mut bytes = vec![0xa5; 256 * 1024];
+        bytes.push(0x07);
+        fs::write(file.path(), &bytes).unwrap();
+        assert_eq!(
+            binary_checksum(file.reopen().unwrap()).unwrap(),
+            checksum(&bytes)
+        );
+        file.as_file().set_len(MAX_BINARY + 1).unwrap();
+        assert!(binary_checksum(file.reopen().unwrap()).is_err());
+    }
+    #[test]
+    fn semantic_downgrade_is_never_enabled_by_development_override() {
+        for (older, newer) in [
+            ("0.5.0", "0.6.0"),
+            ("1.0.0-rc.2", "1.0.0-rc.10"),
+            ("1.0.0-rc.1", "1.0.0"),
+            ("1.2.9", "1.2.10"),
+        ] {
+            let error = ensure_not_downgrade(older, "a", newer, Some("b"), true).unwrap_err();
+            assert!(error.to_string().contains("update_downgrade_blocked"));
+            ensure_not_downgrade(newer, "b", older, Some("a"), false).unwrap();
+        }
+        assert!(
+            ensure_not_downgrade("0.6.0", "a", "0.6.0", Some("b"), false)
+                .unwrap_err()
+                .to_string()
+                .contains("update_build_conflict")
+        );
+        ensure_not_downgrade("0.6.0", "a", "0.6.0", Some("b"), true).unwrap();
+        ensure_not_downgrade("0.6.0+build", "a", "0.6.0", Some("a"), false).unwrap();
+    }
+
+    #[test]
+    fn semantic_versions_reject_invalid_complete_input_on_either_side() {
+        for invalid in [
+            "",
+            "1.0",
+            "v1.0.0",
+            "01.0.0",
+            "1.00.0",
+            "1.0.00",
+            "1.0.0-01",
+            "1.0.0-rc.01",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0+foo..bar",
+            "1.0.0+bad_name",
+            "1.0.0+meta+extra",
+            "1.0.0+build\n",
+            "18446744073709551616.0.0",
+        ] {
+            for (target, installed) in [(invalid, "1.0.0"), ("1.0.0", invalid)] {
+                let error = ensure_not_downgrade(target, "same", installed, Some("same"), true)
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("update_version_invalid"),
+                    "{invalid:?}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_versions_preserve_precedence_without_narrow_prerelease_numbers() {
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.0.1",
+            "1.1.0",
+            "2.0.0",
+            "18446744073709551615.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            assert_eq!(
+                compare_versions(pair[0], pair[1]).unwrap(),
+                std::cmp::Ordering::Less
+            );
+            assert_eq!(
+                compare_versions(pair[1], pair[0]).unwrap(),
+                std::cmp::Ordering::Greater
+            );
+        }
+        let smaller = format!("1.0.0-{}", "9".repeat(100));
+        let larger = format!("1.0.0-1{}", "0".repeat(100));
+        assert_eq!(
+            compare_versions(&smaller, &larger).unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_versions(&larger, "1.0.0-alpha").unwrap(),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn semantic_metadata_does_not_bypass_source_build_identity() {
+        let target = "1.0.0+001.new-build";
+        let installed = "1.0.0+old-build";
+        assert_eq!(
+            compare_versions(target, installed).unwrap(),
+            std::cmp::Ordering::Equal
+        );
+        ensure_not_downgrade(target, "same", installed, Some("same"), false).unwrap();
+        let error = ensure_not_downgrade(target, "new", installed, Some("old"), false).unwrap_err();
+        assert!(error.to_string().contains("update_build_conflict"));
+        ensure_not_downgrade(target, "new", installed, Some("old"), true).unwrap();
+    }
 
     fn archive(kind: u8, name: &[u8], tail: bool) -> Vec<u8> {
         let mut tar = vec![0; 2048];

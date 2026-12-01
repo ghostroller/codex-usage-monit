@@ -160,16 +160,8 @@ fn raw_state(
     Ok(Some(payload.to_vec()))
 }
 
-fn candidate_namespace(
-    store: &SourceHistoryStore,
-    database: &database::HistoryDatabase,
-    source: &NodeId,
-    redaction: RedactionProfile,
-    job: &FactJob,
-) -> io::Result<String> {
+fn candidate_namespace(source: &NodeId, redaction: RedactionProfile, job: &FactJob) -> String {
     generation_namespace(
-        store,
-        database,
         source,
         redaction,
         &job.expected.thread_shard_key,
@@ -202,28 +194,17 @@ fn validate_job(
         ));
     }
     validate_sorted_unique_days(&job.seen_days.iter().copied().collect::<Vec<_>>())?;
-    let database = store.sqlite_database();
-    if job.key
-        != super::manifest_key(
-            store,
-            &database,
-            source,
-            redaction,
-            &job.expected.thread_shard_key,
-        )?
-    {
+    if job.key != super::manifest_key(source, redaction, &job.expected.thread_shard_key) {
         return Err(invalid_data(
             "GC candidate manifest key does not match its namespace",
         ));
     }
     let original = generation_namespace(
-        store,
-        &database,
         source,
         redaction,
         &job.expected.thread_shard_key,
         &job.expected.active_generation,
-    )?;
+    );
     if job.retire_namespace.is_none()
         && job
             .cursor
@@ -256,16 +237,14 @@ pub(super) fn exempt_namespace(
         return Ok(None);
     };
     validate_job(store, source, redaction, &job)?;
-    let candidate = candidate_namespace(store, database, source, redaction, &job)?;
+    let candidate = candidate_namespace(source, redaction, &job);
     if let Some(namespace) = &job.retire_namespace {
         let original = generation_namespace(
-            store,
-            database,
             source,
             redaction,
             &job.expected.thread_shard_key,
             &job.expected.active_generation,
-        )?;
+        );
         if namespace != &candidate && namespace != &original {
             return Err(invalid_data("GC retirement namespace is invalid"));
         }
@@ -436,13 +415,7 @@ pub(crate) fn prepare_gc_evidence_unit(
                         &manifest.thread_shard_key,
                     )?;
                     if manifest_key
-                        != super::manifest_key(
-                            store,
-                            &database,
-                            source,
-                            redaction,
-                            &manifest.thread_shard_key,
-                        )?
+                        != super::manifest_key(source, redaction, &manifest.thread_shard_key)
                     {
                         return Err(invalid_data(
                             "GC active manifest key does not match its shard",
@@ -471,7 +444,7 @@ pub(crate) fn prepare_gc_evidence_unit(
                 }
             } else {
                 let job = next.job.as_mut().expect("fact GC job");
-                let candidate = candidate_namespace(store, &database, source, redaction, job)?;
+                let candidate = candidate_namespace(source, redaction, job);
                 if let Some(retired) = &job.retire_namespace {
                     let predicate = format!("namespace={}", sqlite_gc::sql_string(retired));
                     let (rows, complete) = database.read(|connection| {
@@ -501,13 +474,11 @@ pub(crate) fn prepare_gc_evidence_unit(
                         job.cancelled = true;
                     } else {
                         let original = generation_namespace(
-                            store,
-                            &database,
                             source,
                             redaction,
                             &job.expected.thread_shard_key,
                             &job.expected.active_generation,
-                        )?;
+                        );
                         let predicate = format!("namespace={}", sqlite_gc::sql_string(&original));
                         let (rows, complete) = database.read(|connection| {
                             sqlite_gc::read_rows(
@@ -645,14 +616,7 @@ pub(crate) fn prepare_gc_evidence_unit(
                     redaction,
                     &batch_id,
                 )?;
-                let timestamp_key = staged_key(
-                    store,
-                    &database,
-                    source,
-                    redaction,
-                    &batch_id,
-                    "staged-at.json",
-                )?;
+                let timestamp_key = staged_key(source, redaction, &batch_id, "staged-at.json");
                 let timestamp_bytes = database
                     .read(|connection| raw_state(connection, &timestamp_key, budget))?
                     .ok_or_else(|| {
@@ -665,14 +629,8 @@ pub(crate) fn prepare_gc_evidence_unit(
                         .checked_sub_signed(Duration::hours(FACT_STAGING_TTL_HOURS))
                         .unwrap_or(UtcTimestamp::MIN)
                 {
-                    let publication_key = staged_key(
-                        store,
-                        &database,
-                        source,
-                        redaction,
-                        &batch_id,
-                        STAGED_PUBLICATION_FILE,
-                    )?;
+                    let publication_key =
+                        staged_key(source, redaction, &batch_id, STAGED_PUBLICATION_FILE);
                     let mut deletion = vec![
                         (batch_key.clone(), descriptor_bytes),
                         (timestamp_key, timestamp_bytes),
@@ -729,8 +687,7 @@ pub(crate) fn prepare_gc_evidence_unit(
                 let generation = generation_name
                     .parse::<FactBatchId>()
                     .map_err(|e| invalid_data(e.to_string()))?;
-                let manifest_key =
-                    super::manifest_key(store, &database, source, redaction, &shard)?;
+                let manifest_key = super::manifest_key(source, redaction, &shard);
                 let active_bytes =
                     database.read(|connection| raw_state(connection, &manifest_key, budget))?;
                 let active = active_bytes
@@ -751,14 +708,7 @@ pub(crate) fn prepare_gc_evidence_unit(
                         &shard,
                     )?;
                 }
-                let descriptor_key = staged_key(
-                    store,
-                    &database,
-                    source,
-                    redaction,
-                    &generation,
-                    STAGED_BATCH_FILE,
-                )?;
+                let descriptor_key = staged_key(source, redaction, &generation, STAGED_BATCH_FILE);
                 let staged_bytes =
                     database.read(|connection| raw_state(connection, &descriptor_key, budget))?;
                 let staged = staged_bytes

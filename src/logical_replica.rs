@@ -187,7 +187,7 @@ pub(crate) fn active_facts_cover_digest(
             fact.exact_event_identity()
                 && fact.replica().thread_id() == digest.replica().thread_id()
         })
-        && crate::source_export::validate_fact_digest_bindings_against_facts(
+        && crate::session_evidence::validate_fact_digest_bindings_against_facts(
             digest.replica(),
             &facts,
             std::slice::from_ref(validated_binding),
@@ -407,7 +407,7 @@ mod tests {
         )
         .unwrap();
         let (fingerprint, project_fingerprint) =
-            crate::source_export::canonical_fact_fingerprints_for_test(
+            crate::session_evidence::canonical_fact_fingerprints_for_test(
                 &replica,
                 at(0),
                 at(0) + Duration::days(1),

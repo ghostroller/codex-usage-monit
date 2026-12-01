@@ -8,49 +8,54 @@ use super::*;
 mod gc;
 pub(crate) use gc::prepare_gc_evidence_unit;
 
+// Keys are relative to the selected profile database. These identifiers were
+// validated by the domain types and use the original persisted spelling.
+fn source_namespace(source_id: &NodeId, redaction: RedactionProfile) -> String {
+    format!(
+        "{}/{}/{}",
+        super::super::SOURCES_DIRECTORY,
+        source_id.as_str(),
+        redaction.directory_name()
+    )
+}
+
 fn generation_namespace(
-    store: &SourceHistoryStore,
-    database: &database::HistoryDatabase,
     source_id: &NodeId,
     redaction: RedactionProfile,
     shard_key: &ThreadShardKey,
     generation: &FactBatchId,
-) -> io::Result<String> {
-    database.namespace(
-        &store
-            .source_facts_directory(source_id, redaction)
-            .join(shard_key.as_str())
-            .join(generation.as_str()),
+) -> String {
+    format!(
+        "{}/{FACTS_DIRECTORY}/{}/{}",
+        source_namespace(source_id, redaction),
+        shard_key.as_str(),
+        generation.as_str()
     )
 }
 
 fn staged_key(
-    store: &SourceHistoryStore,
-    database: &database::HistoryDatabase,
     source_id: &NodeId,
     redaction: RedactionProfile,
     batch_id: &FactBatchId,
     file: &str,
-) -> io::Result<String> {
-    database.namespace(
-        &store
-            .source_fact_staging_directory(source_id, redaction)
-            .join(batch_id.as_str())
-            .join(file),
+) -> String {
+    format!(
+        "{}/{FACT_STAGING_DIRECTORY}/{}/{file}",
+        source_namespace(source_id, redaction),
+        batch_id.as_str()
     )
 }
 
 fn manifest_key(
-    store: &SourceHistoryStore,
-    database: &database::HistoryDatabase,
     source_id: &NodeId,
     redaction: RedactionProfile,
     shard_key: &ThreadShardKey,
-) -> io::Result<String> {
-    database.namespace(&fact_manifest_path(
-        &store.source_fact_manifests_directory(source_id, redaction),
-        shard_key,
-    ))
+) -> String {
+    format!(
+        "{}/{FACT_MANIFESTS_DIRECTORY}/{}.json",
+        source_namespace(source_id, redaction),
+        shard_key.as_str()
+    )
 }
 
 fn record_days(records: &[UsageEventFactRecord]) -> Vec<UtcDay> {
@@ -75,7 +80,7 @@ fn validate_proof(
             UsageEventFactChange::Tombstone => None,
         })
         .collect::<Vec<_>>();
-    crate::source_export::validate_fact_digest_bindings_against_facts(
+    crate::session_evidence::validate_fact_digest_bindings_against_facts(
         replica,
         &facts,
         bindings,
@@ -85,7 +90,6 @@ fn validate_proof(
 
 fn read_descriptor(
     store: &SourceHistoryStore,
-    database: &database::HistoryDatabase,
     connection: &rusqlite::Connection,
     source_id: &NodeId,
     redaction: RedactionProfile,
@@ -95,7 +99,7 @@ fn read_descriptor(
         .source_fact_staging_directory(source_id, redaction)
         .join(batch_id.as_str())
         .join(STAGED_BATCH_FILE);
-    let key = database.namespace(&path)?;
+    let key = staged_key(source_id, redaction, batch_id, STAGED_BATCH_FILE);
     let descriptor = sqlite_state_bounded(connection, &key, MAX_FACT_MANIFEST_BYTES, None)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "staged fact batch is missing"))?;
     validate_staged_batch(
@@ -145,10 +149,10 @@ fn ensure_sql_fact_cap_with_limit(
     // per-generation event limits are enforced separately.
     let gc_exempt = gc::exempt_namespace(store, database, connection, source_id, redaction)?;
     let (record_bytes, generation_count): (i64, i64) = connection.query_row(
-        "SELECT COALESCE(sum(length(payload)),0),count(DISTINCT namespace) FROM history_records WHERE substr(namespace,1,length(?1))=?1 AND substr(namespace,length(?1)+1,6)='facts/' AND namespace<>?2", rusqlite::params![&root, gc_exempt.as_deref().unwrap_or("")], |row| Ok((row.get(0)?, row.get(1)?)),
+        "SELECT COALESCE(sum(length(payload)),0),count(DISTINCT namespace) FROM history_records WHERE namespace>=?1 AND namespace<?3 AND substr(namespace,length(?1)+1,6)='facts/' AND namespace<>?2", rusqlite::params![&root, gc_exempt.as_deref().unwrap_or(""), database::prefix_end(&root)], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(database::sql_error)?;
     let (state_bytes, state_count): (i64, i64) = connection.query_row(
-        "SELECT COALESCE(sum(length(payload)),0),count(*) FROM history_state WHERE substr(state_key,1,length(?1))=?1 AND (substr(state_key,length(?1)+1,15)='fact-manifests/' OR substr(state_key,length(?1)+1,13)='fact-staging/')", [&root], |row| Ok((row.get(0)?, row.get(1)?)),
+        "SELECT COALESCE(sum(length(payload)),0),count(*) FROM history_state WHERE state_key>=?1 AND state_key<?2 AND (substr(state_key,length(?1)+1,15)='fact-manifests/' OR substr(state_key,length(?1)+1,13)='fact-staging/')", rusqlite::params![&root, database::prefix_end(&root)], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(database::sql_error)?;
     let allowance = gc::bookkeeping_allowance(store, database, connection, source_id, redaction)?;
     let usage = FactNamespaceUsage {
@@ -282,89 +286,74 @@ impl SourceHistoryStore {
 
     pub(super) fn sqlite_read_fact_manifest(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         redaction: RedactionProfile,
         replica: &SessionReplicaKey,
         shard_key: &ThreadShardKey,
         budget: Option<&mut SourceHistoryReadBudget>,
     ) -> io::Result<Option<ActiveFactManifest>> {
-        let database = self.sqlite_database();
-
-        database
-            .read_if_exists(|connection| {
-                let key = manifest_key(self, &database, source_id, redaction, shard_key)?;
-                let manifest = sqlite_state_bounded::<ActiveFactManifest>(
-                    connection,
-                    &key,
-                    MAX_FACT_MANIFEST_BYTES,
-                    budget,
-                )?;
-                if let Some(manifest) = &manifest {
-                    validate_active_manifest(
-                        manifest,
-                        &self.profile_id,
-                        source_id,
-                        redaction,
-                        replica,
-                        shard_key,
-                    )?;
-                }
-                Ok(manifest)
-            })
-            .map(|value| value.flatten())
+        let key = manifest_key(source_id, redaction, shard_key);
+        let manifest = sqlite_state_bounded::<ActiveFactManifest>(
+            connection,
+            &key,
+            MAX_FACT_MANIFEST_BYTES,
+            budget,
+        )?;
+        if let Some(manifest) = &manifest {
+            validate_active_manifest(
+                manifest,
+                &self.profile_id,
+                source_id,
+                redaction,
+                replica,
+                shard_key,
+            )?;
+        }
+        Ok(manifest)
     }
 
     pub(super) fn sqlite_read_fact_generation(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         redaction: RedactionProfile,
         manifest: &ActiveFactManifest,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<UsageEventFactRecord>> {
-        let database = self.sqlite_database();
-        database.read(|connection| {
-            let namespace = generation_namespace(
-                self,
-                &database,
-                source_id,
-                redaction,
-                &manifest.thread_shard_key,
-                &manifest.active_generation,
-            )?;
-            let mut records = database::records::<UsageEventFactRecord>(
-                connection,
-                &namespace,
-                i64::MIN,
-                budget,
-            )?;
-            let mut ids = BTreeSet::new();
-            for record in &records {
-                validate_fact_record_namespace(record, &manifest.replica)?;
-                if !ids.insert(record.event_id()) {
-                    return Err(invalid_data(
-                        "fact generation contains duplicate usage event IDs",
-                    ));
-                }
-                if manifest
-                    .retained_since
-                    .is_some_and(|cutoff| record.occurred_at() < cutoff)
-                {
-                    return Err(invalid_data(
-                        "active fact generation contains a record below its retention floor",
-                    ));
-                }
-            }
-            if records.len() != manifest.record_count
-                || record_days(&records) != manifest.shard_days
-            {
+        let namespace = generation_namespace(
+            source_id,
+            redaction,
+            &manifest.thread_shard_key,
+            &manifest.active_generation,
+        );
+        let mut records =
+            database::records::<UsageEventFactRecord>(connection, &namespace, i64::MIN, budget)?;
+        let mut ids = BTreeSet::new();
+        for record in &records {
+            validate_fact_record_namespace(record, &manifest.replica)?;
+            if !ids.insert(record.event_id()) {
                 return Err(invalid_data(
-                    "active fact generation does not match its manifest",
+                    "fact generation contains duplicate usage event IDs",
                 ));
             }
-            sort_fact_records(&mut records);
-            validate_fact_generation_limits(&records)?;
-            Ok(records)
-        })
+            if manifest
+                .retained_since
+                .is_some_and(|cutoff| record.occurred_at() < cutoff)
+            {
+                return Err(invalid_data(
+                    "active fact generation contains a record below its retention floor",
+                ));
+            }
+        }
+        if records.len() != manifest.record_count || record_days(&records) != manifest.shard_days {
+            return Err(invalid_data(
+                "active fact generation does not match its manifest",
+            ));
+        }
+        sort_fact_records(&mut records);
+        validate_fact_generation_limits(&records)?;
+        Ok(records)
     }
 
     pub(super) fn sqlite_load_active_fact_set(
@@ -375,11 +364,12 @@ impl SourceHistoryStore {
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Option<ActiveFactSet>> {
         let database = self.sqlite_database();
-        database.read(|_| {
-            let source = self.load_source_metadata_with_budget(source_id, budget)?;
+        database.read(|connection| {
+            let source = self.sqlite_source_metadata(connection, source_id, Some(budget))?;
             let replica = SessionReplicaKey::new(source_id.clone(), thread_id.clone());
             let shard_key = ThreadShardKey::from_replica(&replica);
             let Some(manifest) = self.sqlite_read_fact_manifest(
+                connection,
                 source_id,
                 redaction,
                 &replica,
@@ -394,8 +384,8 @@ impl SourceHistoryStore {
                 source_id,
                 manifest.remote_binding.as_ref(),
             )?;
-            let records =
-                self.sqlite_read_fact_generation(source_id, redaction, &manifest, budget)?;
+            let records = self
+                .sqlite_read_fact_generation(connection, source_id, redaction, &manifest, budget)?;
             Ok(Some(ActiveFactSet {
                 replica,
                 redaction_profile: redaction,
@@ -424,10 +414,11 @@ impl SourceHistoryStore {
         let shard_key = ThreadShardKey::from_replica(&batch.replica);
         // Read and prove the candidate outside the writer/config fences. The
         // publication transaction rechecks the complete active version.
-        let (source, current, mut records) = database.read(|_| {
-            let source = self.load_source_metadata(source_id)?;
+        let (source, current, mut records) = database.read(|connection| {
+            let source = self.sqlite_source_metadata(connection, source_id, None)?;
             validate_fact_remote_binding(source.kind(), source_id, batch.remote_binding.as_ref())?;
             let current = self.sqlite_read_fact_manifest(
+                connection,
                 source_id,
                 redaction,
                 &batch.replica,
@@ -446,6 +437,7 @@ impl SourceHistoryStore {
                     .map(|manifest| {
                         let mut budget = SourceHistoryReadBudget::for_query();
                         self.sqlite_read_fact_generation(
+                            connection,
                             source_id,
                             redaction,
                             manifest,
@@ -503,11 +495,12 @@ impl SourceHistoryStore {
         };
         encode_pretty_bounded(&descriptor, MAX_FACT_MANIFEST_BYTES)?;
         database.write(|connection| {
-            let latest_source = self.load_source_metadata(source_id)?;
+            let latest_source = self.sqlite_source_metadata(connection, source_id, None)?;
             if latest_source.kind() != source.kind() {
                 return Err(invalid_data("source kind changed before fact staging"));
             }
             let latest = self.sqlite_read_fact_manifest(
+                connection,
                 source_id,
                 redaction,
                 &batch.replica,
@@ -520,28 +513,14 @@ impl SourceHistoryStore {
                     "active fact version changed before staging",
                 ));
             }
-            let key = staged_key(
-                self,
-                &database,
-                source_id,
-                redaction,
-                &batch.batch_id,
-                STAGED_BATCH_FILE,
-            )?;
+            let key = staged_key(source_id, redaction, &batch.batch_id, STAGED_BATCH_FILE);
             if database::state::<StagedFactBatch>(connection, &key)?.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "fact batch is already staged",
                 ));
             }
-            let namespace = generation_namespace(
-                self,
-                &database,
-                source_id,
-                redaction,
-                &shard_key,
-                &batch.batch_id,
-            )?;
+            let namespace = generation_namespace(source_id, redaction, &shard_key, &batch.batch_id);
             let occupied: bool = connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM history_records WHERE namespace=?1 LIMIT 1)",
@@ -571,14 +550,7 @@ impl SourceHistoryStore {
             database::set_state(connection, &key, &descriptor)?;
             database::set_state(
                 connection,
-                &staged_key(
-                    self,
-                    &database,
-                    source_id,
-                    redaction,
-                    &batch.batch_id,
-                    "staged-at.json",
-                )?,
+                &staged_key(source_id, redaction, &batch.batch_id, "staged-at.json"),
                 &UtcTimestamp::now(),
             )?;
             ensure_sql_fact_cap(self, &database, connection, source_id, redaction)
@@ -593,15 +565,15 @@ impl SourceHistoryStore {
     ) -> io::Result<PrevalidatedFactPublication> {
         let database = self.sqlite_database();
         let (descriptor, current, manifest) = database.read(|connection| {
-            let source = self.load_source_metadata(source_id)?;
-            let descriptor =
-                read_descriptor(self, &database, connection, source_id, redaction, batch_id)?;
+            let source = self.sqlite_source_metadata(connection, source_id, None)?;
+            let descriptor = read_descriptor(self, connection, source_id, redaction, batch_id)?;
             validate_fact_remote_binding(
                 source.kind(),
                 source_id,
                 descriptor.remote_binding.as_ref(),
             )?;
             let current = self.sqlite_read_fact_manifest(
+                connection,
                 source_id,
                 redaction,
                 &descriptor.replica,
@@ -652,8 +624,13 @@ impl SourceHistoryStore {
                 record_count: descriptor.record_count,
             };
             let mut budget = SourceHistoryReadBudget::for_query();
-            let records =
-                self.sqlite_read_fact_generation(source_id, redaction, &manifest, &mut budget)?;
+            let records = self.sqlite_read_fact_generation(
+                connection,
+                source_id,
+                redaction,
+                &manifest,
+                &mut budget,
+            )?;
             validate_proof(
                 &descriptor.replica,
                 &records,
@@ -670,8 +647,7 @@ impl SourceHistoryStore {
         };
         encode_pretty_bounded(&manifest, MAX_FACT_MANIFEST_BYTES)?;
         database.write(|connection| {
-            let persisted =
-                read_descriptor(self, &database, connection, source_id, redaction, batch_id)?;
+            let persisted = read_descriptor(self, connection, source_id, redaction, batch_id)?;
             if persisted != descriptor {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -680,14 +656,7 @@ impl SourceHistoryStore {
             }
             database::set_state(
                 connection,
-                &staged_key(
-                    self,
-                    &database,
-                    source_id,
-                    redaction,
-                    batch_id,
-                    STAGED_PUBLICATION_FILE,
-                )?,
+                &staged_key(source_id, redaction, batch_id, STAGED_PUBLICATION_FILE),
                 &manifest,
             )?;
             ensure_sql_fact_cap(self, &database, connection, source_id, redaction)
@@ -701,205 +670,195 @@ impl SourceHistoryStore {
         })
     }
 
-    pub(super) fn sqlite_publish_fact_batch(
+    pub(in crate::source_history) fn sqlite_publish_fact_batch(
         &self,
+        connection: &rusqlite::Connection,
         publication: &PrevalidatedFactPublication,
     ) -> io::Result<FactActivationReport> {
-        let database = self.sqlite_database();
         let descriptor = &publication.descriptor;
-        database.write_nowait(|connection| {
-            let source = self.load_source_metadata(&descriptor.source_id)?;
-            validate_fact_remote_binding(
-                source.kind(),
-                &descriptor.source_id,
-                descriptor.remote_binding.as_ref(),
-            )?;
-            if read_descriptor(
-                self,
-                &database,
-                connection,
-                &descriptor.source_id,
-                descriptor.redaction_profile,
-                &descriptor.batch_id,
-            )? != *descriptor
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "staged fact descriptor changed after prevalidation",
-                ));
-            }
-            let current = self.sqlite_read_fact_manifest(
-                &descriptor.source_id,
-                descriptor.redaction_profile,
-                &descriptor.replica,
-                &descriptor.thread_shard_key,
-                None,
-            )?;
-            match &publication.mode {
-                PrevalidatedFactPublicationMode::NoOp => {
-                    let already_active = current.as_ref().is_some_and(|manifest| {
-                        manifest.active_generation == descriptor.batch_id
-                            && manifest.cursor == descriptor.activate_cursor
-                            && manifest.remote_binding == descriptor.remote_binding
-                    });
-                    let empty_delta = descriptor.kind == FactBatchKind::Delta
-                        && current.as_ref().map(ActiveFactManifest::version)
-                            == descriptor.expected_active_version
-                        && descriptor
-                            .expected_active_version
-                            .as_ref()
-                            .is_some_and(|expected| {
-                                expected.cursor == descriptor.activate_cursor
-                                    && expected.validated_digests == descriptor.validated_digests
-                            });
-                    if !already_active && !empty_delta {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "active fact version changed before no-op publication",
-                        ));
-                    }
-                    Ok(FactActivationReport {
-                        activated: false,
-                        cleanup_pending: false,
-                    })
+
+        let source = self.sqlite_source_metadata(connection, &descriptor.source_id, None)?;
+        validate_fact_remote_binding(
+            source.kind(),
+            &descriptor.source_id,
+            descriptor.remote_binding.as_ref(),
+        )?;
+        if read_descriptor(
+            self,
+            connection,
+            &descriptor.source_id,
+            descriptor.redaction_profile,
+            &descriptor.batch_id,
+        )? != *descriptor
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "staged fact descriptor changed after prevalidation",
+            ));
+        }
+        let current = self.sqlite_read_fact_manifest(
+            connection,
+            &descriptor.source_id,
+            descriptor.redaction_profile,
+            &descriptor.replica,
+            &descriptor.thread_shard_key,
+            None,
+        )?;
+        match &publication.mode {
+            PrevalidatedFactPublicationMode::NoOp => {
+                let already_active = current.as_ref().is_some_and(|manifest| {
+                    manifest.active_generation == descriptor.batch_id
+                        && manifest.cursor == descriptor.activate_cursor
+                        && manifest.remote_binding == descriptor.remote_binding
+                });
+                let empty_delta = descriptor.kind == FactBatchKind::Delta
+                    && current.as_ref().map(ActiveFactManifest::version)
+                        == descriptor.expected_active_version
+                    && descriptor
+                        .expected_active_version
+                        .as_ref()
+                        .is_some_and(|expected| {
+                            expected.cursor == descriptor.activate_cursor
+                                && expected.validated_digests == descriptor.validated_digests
+                        });
+                if !already_active && !empty_delta {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "active fact version changed before no-op publication",
+                    ));
                 }
-                PrevalidatedFactPublicationMode::Publish { manifest, .. } => {
-                    if current.as_ref().map(ActiveFactManifest::version)
-                        != descriptor.expected_active_version
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "active fact version changed before publication",
-                        ));
-                    }
-                    let key = staged_key(
-                        self,
-                        &database,
+                Ok(FactActivationReport {
+                    activated: false,
+                    cleanup_pending: false,
+                })
+            }
+            PrevalidatedFactPublicationMode::Publish { manifest, .. } => {
+                if current.as_ref().map(ActiveFactManifest::version)
+                    != descriptor.expected_active_version
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "active fact version changed before publication",
+                    ));
+                }
+                let key = staged_key(
+                    &descriptor.source_id,
+                    descriptor.redaction_profile,
+                    &descriptor.batch_id,
+                    STAGED_PUBLICATION_FILE,
+                );
+                let candidate = sqlite_state_bounded::<ActiveFactManifest>(
+                    connection,
+                    &key,
+                    MAX_FACT_MANIFEST_BYTES,
+                    None,
+                )?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "prevalidated fact manifest is missing",
+                    )
+                })?;
+                validate_active_manifest(
+                    &candidate,
+                    &self.profile_id,
+                    &descriptor.source_id,
+                    descriptor.redaction_profile,
+                    &descriptor.replica,
+                    &descriptor.thread_shard_key,
+                )?;
+                if &candidate != manifest.as_ref() {
+                    return Err(invalid_data(
+                        "prevalidated fact manifest changed before publication",
+                    ));
+                }
+                // Generation rows and candidate proof were committed together
+                // before entering the external config fence; GC cannot remove
+                // a nonexpired staged generation inside this transaction.
+                database::set_state(
+                    connection,
+                    &manifest_key(
                         &descriptor.source_id,
                         descriptor.redaction_profile,
-                        &descriptor.batch_id,
-                        STAGED_PUBLICATION_FILE,
-                    )?;
-                    let candidate = sqlite_state_bounded::<ActiveFactManifest>(
-                        connection,
-                        &key,
-                        MAX_FACT_MANIFEST_BYTES,
-                        None,
-                    )?
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "prevalidated fact manifest is missing",
-                        )
-                    })?;
-                    validate_active_manifest(
-                        &candidate,
-                        &self.profile_id,
-                        &descriptor.source_id,
-                        descriptor.redaction_profile,
-                        &descriptor.replica,
                         &descriptor.thread_shard_key,
-                    )?;
-                    if &candidate != manifest.as_ref() {
-                        return Err(invalid_data(
-                            "prevalidated fact manifest changed before publication",
-                        ));
-                    }
-                    // Generation rows and candidate proof were committed together
-                    // before entering the external config fence; GC cannot remove
-                    // a nonexpired staged generation inside this transaction.
-                    database::set_state(
-                        connection,
-                        &manifest_key(
-                            self,
-                            &database,
-                            &descriptor.source_id,
-                            descriptor.redaction_profile,
-                            &descriptor.thread_shard_key,
-                        )?,
-                        &candidate,
-                    )?;
-                    database::delete_state(connection, &key)?;
-                    self.advance_facts_projection_revision(connection)?;
-                    Ok(FactActivationReport {
-                        activated: true,
-                        cleanup_pending: false,
-                    })
-                }
+                    ),
+                    &candidate,
+                )?;
+                database::delete_state(connection, &key)?;
+                self.advance_facts_projection_revision(connection)?;
+                Ok(FactActivationReport {
+                    activated: true,
+                    cleanup_pending: false,
+                })
             }
-        })
+        }
     }
 
-    pub(super) fn sqlite_cleanup_fact_publication(
+    pub(in crate::source_history) fn sqlite_cleanup_fact_publication(
         &self,
+        connection: &rusqlite::Connection,
         publication: &PrevalidatedFactPublication,
     ) -> io::Result<()> {
         let database = self.sqlite_database();
         let descriptor = &publication.descriptor;
-        database.write(|connection| {
-            let current = self.sqlite_read_fact_manifest(
-                &descriptor.source_id,
-                descriptor.redaction_profile,
-                &descriptor.replica,
-                &descriptor.thread_shard_key,
-                None,
-            )?;
-            let ours_active = current
-                .as_ref()
-                .is_some_and(|manifest| manifest.active_generation == descriptor.batch_id);
-            if let PrevalidatedFactPublicationMode::Publish {
-                previous_active_generation: Some(previous),
-                ..
-            } = &publication.mode
-                && ours_active
-                && previous != &descriptor.batch_id
-            {
-                database::delete_namespace(
-                    connection,
-                    &generation_namespace(
-                        self,
-                        &database,
-                        &descriptor.source_id,
-                        descriptor.redaction_profile,
-                        &descriptor.thread_shard_key,
-                        previous,
-                    )?,
-                )?;
-            }
-            if !ours_active {
-                database::delete_namespace(
-                    connection,
-                    &generation_namespace(
-                        self,
-                        &database,
-                        &descriptor.source_id,
-                        descriptor.redaction_profile,
-                        &descriptor.thread_shard_key,
-                        &descriptor.batch_id,
-                    )?,
-                )?;
-            }
-            for file in [STAGED_BATCH_FILE, STAGED_PUBLICATION_FILE, "staged-at.json"] {
-                database::delete_state(
-                    connection,
-                    &staged_key(
-                        self,
-                        &database,
-                        &descriptor.source_id,
-                        descriptor.redaction_profile,
-                        &descriptor.batch_id,
-                        file,
-                    )?,
-                )?;
-            }
-            ensure_sql_fact_cap(
-                self,
-                &database,
+
+        let current = self.sqlite_read_fact_manifest(
+            connection,
+            &descriptor.source_id,
+            descriptor.redaction_profile,
+            &descriptor.replica,
+            &descriptor.thread_shard_key,
+            None,
+        )?;
+        let ours_active = current
+            .as_ref()
+            .is_some_and(|manifest| manifest.active_generation == descriptor.batch_id);
+        if let PrevalidatedFactPublicationMode::Publish {
+            previous_active_generation: Some(previous),
+            ..
+        } = &publication.mode
+            && ours_active
+            && previous != &descriptor.batch_id
+        {
+            database::delete_namespace(
                 connection,
-                &descriptor.source_id,
-                descriptor.redaction_profile,
-            )
-        })
+                &generation_namespace(
+                    &descriptor.source_id,
+                    descriptor.redaction_profile,
+                    &descriptor.thread_shard_key,
+                    previous,
+                ),
+            )?;
+        }
+        if !ours_active {
+            database::delete_namespace(
+                connection,
+                &generation_namespace(
+                    &descriptor.source_id,
+                    descriptor.redaction_profile,
+                    &descriptor.thread_shard_key,
+                    &descriptor.batch_id,
+                ),
+            )?;
+        }
+        for file in [STAGED_BATCH_FILE, STAGED_PUBLICATION_FILE, "staged-at.json"] {
+            database::delete_state(
+                connection,
+                &staged_key(
+                    &descriptor.source_id,
+                    descriptor.redaction_profile,
+                    &descriptor.batch_id,
+                    file,
+                ),
+            )?;
+        }
+        ensure_sql_fact_cap(
+            self,
+            &database,
+            connection,
+            &descriptor.source_id,
+            descriptor.redaction_profile,
+        )
     }
 }
 

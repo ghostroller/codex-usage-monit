@@ -36,7 +36,7 @@ pub(super) struct SessionDeleteTarget {
     pub(super) codex_home: PathBuf,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct DeletedSessionInfo {
     pub(super) deleted_at: Option<UtcTimestamp>,
     pub(super) captured_at: UtcTimestamp,
@@ -192,7 +192,7 @@ impl App {
     ) {
         match records {
             Ok(records) => {
-                self.session_management.deleted = records
+                let deleted = records
                     .into_iter()
                     .filter(|record| record.status == DeletionStatus::Deleted)
                     .map(|record| {
@@ -205,6 +205,10 @@ impl App {
                         )
                     })
                     .collect();
+                if self.session_management.deleted != deleted {
+                    self.invalidate_overview_rows();
+                    self.session_management.deleted = deleted;
+                }
                 self.session_management.load_error = None;
             }
             Err(error) => self.session_management.load_error = Some(error),

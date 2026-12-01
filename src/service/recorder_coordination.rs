@@ -209,6 +209,16 @@ impl RecorderInstanceLockGuard {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub(crate) fn validate_for_history(&self, history_dir: &Path) -> io::Result<()> {
+        let root = recorder_state_root(history_dir)?;
+        validate_opened_recorder_lock(
+            &root,
+            RECORDER_INSTANCE_LOCK_FILE,
+            &self.file,
+            self.identity,
+        )
+    }
 }
 
 impl fmt::Debug for RecorderInstanceLockGuard {

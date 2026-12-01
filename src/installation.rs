@@ -562,11 +562,7 @@ pub(crate) fn install(options: InstallOptions) -> Result<InstallReport> {
     let update = if options.current_binary {
         crate::update::apply(apply)?
     } else {
-        crate::remote_agent_manager::update_local(
-            &options.version,
-            options.bundle.as_deref(),
-            &apply,
-        )?
+        crate::update::update_local(&options.version, options.bundle.as_deref(), &apply)?
     };
     ensure!(
         update.outcome == "complete",

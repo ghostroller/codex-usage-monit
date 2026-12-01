@@ -17,13 +17,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+pub(crate) mod acquire;
+pub(crate) use acquire::update_local;
 
 use crate::private_state_store::{LockFilePolicy, LockMode, PrivateStoreLayout};
-use crate::remote_agent_manager::AgentInfo;
+use crate::release::{
+    BuildIdentity, MAX_BINARY, binary_checksum, checksum, ensure_not_downgrade,
+    executable_checksum, is_hash, valid_version,
+};
 use crate::service::ServiceUpgradeReport;
 
-const MAX_BINARY: u64 = 128 * 1024 * 1024;
 const MAX_METADATA: u64 = 64 * 1024;
 const REGISTRATION: &str = "installation.json";
 const JOURNAL: &str = "update-journal.json";
@@ -216,28 +219,9 @@ fn default_install_dir(root: &Path) -> Result<PathBuf> {
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn valid_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= 80
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-}
-
 fn version_path(root: &Path, version: &str, sha256: &str) -> Result<PathBuf> {
     ensure!(
-        valid_version(version) && valid_hash(sha256),
+        valid_version(version) && is_hash(sha256),
         "update_identity_invalid: invalid version or checksum"
     );
     Ok(root
@@ -248,7 +232,7 @@ fn version_path(root: &Path, version: &str, sha256: &str) -> Result<PathBuf> {
 
 fn validate_version(root: &Path, installed: &InstalledVersion) -> Result<()> {
     ensure!(
-        valid_hash(&installed.build_id),
+        is_hash(&installed.build_id),
         "update_identity_invalid: invalid build ID"
     );
     ensure!(
@@ -266,14 +250,23 @@ fn validate_version(root: &Path, installed: &InstalledVersion) -> Result<()> {
         "update_version_missing: immutable version is missing"
     );
     ensure!(
-        digest(&BINARIES.read_bounded(&installed.executable)?) == installed.sha256,
+        binary_checksum(BINARIES.open_data_file(&installed.executable)?)? == installed.sha256,
         "update_checksum_mismatch: immutable executable changed"
     );
     Ok(())
 }
 
-fn read_external_binary(path: &Path) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)?;
+fn open_external_binary(path: &Path) -> Result<fs::File> {
+    validate_external_binary_metadata(&fs::symlink_metadata(path)?)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    crate::private_state_store::add_nofollow_flags(&mut options);
+    let file = options.open(path)?;
+    validate_external_binary_metadata(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn validate_external_binary_metadata(metadata: &fs::Metadata) -> Result<()> {
     ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
         "update_entry_invalid: executable must be a regular file"
@@ -292,18 +285,13 @@ fn read_external_binary(path: &Path) -> Result<Vec<u8>> {
         metadata.len() > 0 && metadata.len() <= MAX_BINARY,
         "update_entry_invalid: executable exceeds the 128 MiB limit"
     );
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path)?;
+    Ok(())
+}
+
+fn read_external_binary(path: &Path) -> Result<Vec<u8>> {
+    let file = open_external_binary(path)?;
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(MAX_BINARY + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_BINARY + 1).read_to_end(&mut bytes)?;
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= MAX_BINARY,
         "update_entry_invalid: executable size changed"
@@ -322,18 +310,16 @@ fn executable_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install_bytes(root: &Path, info: &AgentInfo, bytes: &[u8]) -> Result<InstalledVersion> {
+fn install_bytes(root: &Path, info: &BuildIdentity, bytes: &[u8]) -> Result<InstalledVersion> {
     ensure!(
-        info.schema_version == 1
-            && info.product == "codex-usage-monit"
-            && valid_hash(&info.build_id),
+        info.schema_version == 1 && info.product == "codex-usage-monit" && is_hash(&info.build_id),
         "update_identity_invalid: unsupported application identity"
     );
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= MAX_BINARY,
         "update_binary_invalid: executable exceeds the 128 MiB limit"
     );
-    let sha256 = digest(bytes);
+    let sha256 = checksum(bytes);
     let executable = version_path(root, &info.version, &sha256)?;
     let parent = executable
         .parent()
@@ -341,9 +327,9 @@ fn install_bytes(root: &Path, info: &AgentInfo, bytes: &[u8]) -> Result<Installe
         .to_path_buf();
     STORE.create_directory_beneath(root, &parent)?;
     let _lock = STORE.open_lock(root, LockMode::Exclusive, LockFilePolicy::Create)?;
-    match BINARIES.read_bounded(&executable) {
+    match BINARIES.open_data_file(&executable) {
         Ok(existing) => ensure!(
-            digest(&existing) == sha256,
+            binary_checksum(existing)? == sha256,
             "update_install_conflict: immutable version differs; existing file preserved"
         ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -371,10 +357,25 @@ fn install_bytes(root: &Path, info: &AgentInfo, bytes: &[u8]) -> Result<Installe
     Ok(installed)
 }
 
+/// Candidate execution is permitted only after the bootstrap validates it.
+pub(crate) fn install_self(expected_sha256: &str) -> Result<String> {
+    ensure!(
+        is_hash(expected_sha256),
+        "agent_checksum_invalid: expected SHA-256 must be lowercase hex"
+    );
+    ensure!(
+        executable_checksum(&std::env::current_exe()?)? == expected_sha256,
+        "agent_checksum_mismatch: candidate executable changed"
+    );
+    Ok(crate::update::install_current()?
+        .to_string_lossy()
+        .into_owned())
+}
+
 /// Install this complete executable without replacing any existing CLI/service.
 pub(crate) fn install_current() -> Result<PathBuf> {
     let root = installation_root()?;
-    let info = AgentInfo::local();
+    let info = BuildIdentity::local();
     let installed = install_bytes(&root, &info, &read_external_binary(&env::current_exe()?)?)?;
     // Reading current_exe's path may race an external in-place replacement. Ask
     // the installed copy for its identity before accepting it as this build.
@@ -389,7 +390,7 @@ pub(crate) fn install_current() -> Result<PathBuf> {
         output.status.success(),
         "update_candidate_invalid: installed executable did not report its identity"
     );
-    let actual: AgentInfo = serde_json::from_slice(&output.stdout)
+    let actual: BuildIdentity = serde_json::from_slice(&output.stdout)
         .context("update_candidate_invalid: invalid executable identity")?;
     ensure!(
         actual.version == info.version
@@ -437,7 +438,7 @@ pub(crate) fn apply(options: ApplyOptions) -> Result<UpdateReport> {
         if let Ok(report) = serde_json::from_slice::<UpdateReport>(&output.stdout) {
             validate_apply_report(
                 &report,
-                &AgentInfo::local(),
+                &BuildIdentity::local(),
                 &installed,
                 options.scope,
                 output.status.code(),
@@ -478,7 +479,7 @@ pub(crate) fn apply(options: ApplyOptions) -> Result<UpdateReport> {
 
 pub(crate) fn validate_apply_report(
     report: &UpdateReport,
-    expected: &AgentInfo,
+    expected: &BuildIdentity,
     executable: &Path,
     scope: UpdateScope,
     exit_code: Option<i32>,
@@ -729,38 +730,6 @@ fn normalized_absolute(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-/// Package versions order releases; source build hashes never imply recency.
-pub(crate) fn ensure_not_downgrade(
-    target_version: &str,
-    target_build: &str,
-    current_version: &str,
-    current_build: Option<&str>,
-    allow_dev_build: bool,
-) -> Result<()> {
-    use std::cmp::Ordering;
-    let ordering = compare_versions(target_version, current_version)?;
-    ensure!(
-        ordering != Ordering::Less,
-        "update_downgrade_blocked: target {target_version} is older than installed {current_version}; update this center before changing the shared node"
-    );
-    ensure!(
-        ordering != Ordering::Equal
-            || current_build.is_none_or(|build| build == target_build)
-            || allow_dev_build,
-        "update_build_conflict: equal package versions have different source builds; only an explicit development bundle may replace a same-version build"
-    );
-    Ok(())
-}
-
-fn compare_versions(left: &str, right: &str) -> Result<std::cmp::Ordering> {
-    let left = semver::Version::parse(left)
-        .context("update_version_invalid: invalid target semantic package version")?;
-    let right = semver::Version::parse(right)
-        .context("update_version_invalid: invalid installed semantic package version")?;
-    // Build metadata is validated, but source identity is checked separately.
-    Ok(left.cmp_precedence(&right))
-}
-
 fn package_manager_path(path: &Path) -> bool {
     let components = path
         .components()
@@ -810,16 +779,19 @@ fn entry_hash(path: &Path) -> Result<Option<String>> {
                 metadata.is_file() && !metadata.file_type().is_symlink(),
                 "update_entry_unmanaged: refusing to replace a symlink, directory or special file; choose a separate install directory"
             );
+            let file = open_external_binary(path)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let metadata = file.metadata()?;
+                // SAFETY: geteuid takes no arguments and returns the caller's effective user ID.
                 ensure!(
                     metadata.uid() == unsafe { libc::geteuid() }
                         && metadata.permissions().mode() & 0o022 == 0,
                     "update_entry_untrusted: CLI executable is not privately owned"
                 );
             }
-            Ok(Some(digest(&read_external_binary(path)?)))
+            Ok(Some(binary_checksum(file)?))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -834,7 +806,7 @@ fn read_installation(root: &Path) -> Result<Option<Installation>> {
         value.schema_version == 1
             && value.executable.is_absolute()
             && value.executable.file_name() == Some(OsStr::new(BINARY_NAME))
-            && valid_hash(&value.launcher_sha256),
+            && is_hash(&value.launcher_sha256),
         "update_registration_invalid: invalid launcher registration"
     );
     ensure!(
@@ -1033,7 +1005,7 @@ fn verify_compatible_launcher(
 ) -> Result<bool> {
     let bytes = read_external_binary(executable)?;
     ensure!(
-        digest(&bytes) == previous_sha256,
+        checksum(&bytes) == previous_sha256,
         "update_entry_conflict: old CLI changed before its launcher compatibility check"
     );
     if !has_windows_pe_header(&bytes) {
@@ -1041,7 +1013,7 @@ fn verify_compatible_launcher(
     }
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("update_probe_failed: {e}"))?;
-    let base = root.join(format!(".launcher-probe-{}", digest(&random)));
+    let base = root.join(format!(".launcher-probe-{}", checksum(&random)));
     let probe_root = base.join("codex-usage-monit");
     STORE.create_directory_beneath(root, &probe_root)?;
     let selected_path = version_path(&probe_root, &target.version, &target.sha256)?;
@@ -1064,7 +1036,7 @@ fn verify_compatible_launcher(
             base.clone(),
         ],
     };
-    let mut target_info = AgentInfo::local();
+    let mut target_info = BuildIdentity::local();
     target_info.version.clone_from(&target.version);
     target_info.build_id.clone_from(&target.build_id);
     target_info.target.clone_from(&target.target);
@@ -1123,7 +1095,7 @@ fn verify_compatible_launcher(
         cleanup.cleanup()?;
         return Ok(false);
     };
-    let Ok(actual) = serde_json::from_slice::<AgentInfo>(&output.stdout) else {
+    let Ok(actual) = serde_json::from_slice::<BuildIdentity>(&output.stdout) else {
         cleanup.cleanup()?;
         return Ok(false);
     };
@@ -1134,7 +1106,7 @@ fn verify_compatible_launcher(
         && actual.version == target.version
         && actual.build_id == target.build_id
         && actual.target == target.target
-        && actual.protocol_version == AgentInfo::local().protocol_version
+        && actual.protocol_version == BuildIdentity::local().protocol_version
         && actual.executable_sha256.as_deref() == Some(&selected.sha256))
 }
 
@@ -1281,12 +1253,12 @@ fn activate_cli(root: &Path, plan: &CliPlan, target: &InstalledVersion) -> Resul
             let backup = backup_dir.join(previous);
             let bytes = read_external_binary(&plan.executable)?;
             ensure!(
-                digest(&bytes) == *previous,
+                checksum(&bytes) == *previous,
                 "update_entry_conflict: old CLI changed before backup"
             );
             if backup.exists() {
                 ensure!(
-                    digest(&BINARIES.read_bounded(&backup)?) == *previous,
+                    binary_checksum(BINARIES.open_data_file(&backup)?)? == *previous,
                     "update_backup_conflict: retained adoption backup differs"
                 );
             } else {
@@ -1295,7 +1267,7 @@ fn activate_cli(root: &Path, plan: &CliPlan, target: &InstalledVersion) -> Resul
         }
         let bytes = BINARIES.read_bounded(&target.executable)?;
         ensure!(
-            digest(&bytes) == plan.launcher_sha256,
+            checksum(&bytes) == plan.launcher_sha256,
             "update_checksum_mismatch: candidate changed before CLI publication"
         );
         publish_entry(&plan.executable, &bytes, plan.previous_sha256.as_deref())?;
@@ -1319,7 +1291,7 @@ fn publish_entry(path: &Path, bytes: &[u8], expected: Option<&str>) -> Result<()
     let directory = path.parent().context("CLI entry has no parent")?;
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("update_staging_failed: {e}"))?;
-    let temporary = directory.join(format!(".codex-usage-monit-{}.tmp", digest(&random)));
+    let temporary = directory.join(format!(".codex-usage-monit-{}.tmp", checksum(&random)));
     let result = (|| -> Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -1453,7 +1425,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 pub(crate) fn inspect() -> Result<UpdateStatus> {
     let root = installation_root()?;
     let executable = current_executable()?;
-    let info = AgentInfo::local();
+    let info = BuildIdentity::local();
     let registration = if root.exists() {
         STORE.validate_state_root(&root)?;
         read_installation(&root)?
@@ -1655,7 +1627,7 @@ fn repair_cli_at(root: &Path) -> Result<PathBuf> {
     validate_install_directory(directory)?;
     let bytes = BINARIES.read_bounded(&registration.selected.executable)?;
     ensure!(
-        digest(&bytes) == registration.selected.sha256,
+        checksum(&bytes) == registration.selected.sha256,
         "update_checksum_mismatch: selected version changed during repair"
     );
     // Commit the new launcher's identity before publication. If publication

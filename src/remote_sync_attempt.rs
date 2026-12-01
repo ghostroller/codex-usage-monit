@@ -5,6 +5,13 @@
 //! release only a provably pre-transport reservation on failure, settle a
 //! successful response, then run the caller's selection fence.
 
+use crate::config::CollectConfig;
+use crate::remote_fact_sync::{RemoteFactSyncLimits, RemoteFactTransport};
+use crate::remote_sync_health::RemoteSyncHealthStore;
+use crate::replica_fact_followup::{
+    PreparedReplicaFactFollowup, ReplicaFactFollowupReport, estimated_fact_network_bytes,
+    execute_prepared_replica_fact_followup, fact_limits_for_response_budget,
+};
 use std::io;
 
 use crate::history_profile_lease::HistoryProfileLeaseGuard;
@@ -219,6 +226,119 @@ pub(crate) fn remote_sync_error_proves_transport_not_started(error: &RemoteSyncE
             | RemoteSyncError::PreTransportConfigurationChanged { .. }
             | RemoteSyncError::PreTransportLocal(_)
     )
+}
+
+/// Runs the admitted follow-up after the caller has checked its host-selection policy.
+/// The local branch claims no network budget. A remote cursor can expire and
+/// require a complete snapshot, so the automatic caller always supplies its bulk policy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_budgeted_facts(
+    prepared: Result<PreparedReplicaFactFollowup, ReplicaFactFollowupReport>,
+    store: &RemotesConfigStore,
+    selected: &RemoteSyncHostSnapshot,
+    runtime: &HistoryRuntime,
+    health: &RemoteSyncHealthStore,
+    config: &CollectConfig,
+    transport: &mut impl RemoteFactTransport,
+    budget: &RemoteBandwidthBudgetStore,
+    started_at: UtcTimestamp,
+    transfer: RemoteBandwidthTransferKind,
+) -> (
+    ReplicaFactFollowupReport,
+    Option<RemoteBandwidthReservation>,
+) {
+    let prepared = match prepared {
+        Ok(plan) => plan,
+        Err(report) => return (report, None),
+    };
+    let mut reservation = None;
+    let mut response_budget = None;
+    if prepared.requires_remote_transport() {
+        let limits = RemoteFactSyncLimits::default();
+        let admitted = match budget.begin_sync_attempt(
+            selected.host().id(),
+            selected.host().expected_source().map(|s| &s.node_id),
+            started_at,
+            transfer,
+            limits.max_response_bytes,
+            limits.max_exchanges_per_run(),
+        ) {
+            Ok(RemoteBandwidthAdmission::Granted(admitted)) => admitted,
+            Ok(RemoteBandwidthAdmission::Paused(_)) => {
+                return (ReplicaFactFollowupReport::resource_attention(), None);
+            }
+            Err(_) => return (ReplicaFactFollowupReport::local_state_attention(), None),
+        };
+        let Ok(bytes) = admitted.granted_response_bytes() else {
+            return (
+                ReplicaFactFollowupReport::local_state_attention(),
+                Some(admitted),
+            );
+        };
+        response_budget = fact_limits_for_response_budget(bytes);
+        reservation = Some(admitted);
+    }
+    let report = execute_prepared_replica_fact_followup(
+        prepared,
+        store,
+        selected,
+        runtime,
+        health,
+        config,
+        transport,
+        started_at,
+        response_budget,
+    );
+    (report, reservation)
+}
+
+pub(crate) fn settle_budgeted_facts(
+    bandwidth_budget: &RemoteBandwidthBudgetStore,
+    reservation: Option<&RemoteBandwidthReservation>,
+    followup: &mut ReplicaFactFollowupReport,
+    completed_at: UtcTimestamp,
+) {
+    if let Some(reservation) = reservation {
+        let completed_at = completed_at.max(reservation.started_at());
+        let settlement = if !followup.network_may_have_started() {
+            Some(
+                bandwidth_budget
+                    .cancel_attempt(reservation, completed_at)
+                    .map(|_| ()),
+            )
+        } else if followup.error_category().is_none() {
+            Some(estimated_fact_network_bytes(followup).and_then(|actual| {
+                bandwidth_budget
+                    .complete_attempt(reservation, completed_at, actual)
+                    .map(|_| ())
+            }))
+        } else {
+            None
+        };
+        if settlement.is_some_and(|result| result.is_err()) {
+            followup.mark_local_state_attention();
+        }
+    }
+}
+
+pub(crate) fn remote_ssh_environment(
+    collect_config: &CollectConfig,
+    inherit_remote_process_tree: bool,
+    cancellation: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> crate::remote_transport::SshCommandEnvironment {
+    let environment = if inherit_remote_process_tree {
+        crate::remote_transport::SshCommandEnvironment::inheriting_parent_process_tree(
+            collect_config.app_server_path.clone(),
+        )
+    } else {
+        crate::remote_transport::SshCommandEnvironment::new(collect_config.app_server_path.clone())
+    }
+    .with_trace_log(collect_config.trace_log.clone());
+    if let Some(cancellation) = cancellation {
+        environment.with_cancellation(std::sync::Arc::clone(cancellation))
+    } else {
+        environment
+    }
 }
 
 #[cfg(test)]

@@ -151,6 +151,16 @@ pub struct RemoteHostEdit {
     pub redact_content: Option<bool>,
 }
 
+/// Lightweight host configuration operations used by both external and interactive clients.
+pub(crate) enum HostConfigChange {
+    Add {
+        ssh_host: String,
+        agent_executable: Option<String>,
+        redact_content: Option<bool>,
+    },
+    Edit(RemoteHostEdit),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemotesConfig {
@@ -904,8 +914,55 @@ impl RemotesConfigStore {
         let path = self.required_path()?;
         let parent = config_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Exclusive)?,
+        )?;
         load_or_create_locked(path)
+    }
+
+    pub(crate) fn change_host(
+        &self,
+        id: String,
+        change: HostConfigChange,
+        expected: Option<u64>,
+    ) -> io::Result<RemotesConfig> {
+        let operation = match &change {
+            HostConfigChange::Add { .. } => "host add",
+            HostConfigChange::Edit(edit) if *edit == RemoteHostEdit::default() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote edit requires --ssh-host, --agent-executable, and/or --redact-content",
+                ));
+            }
+            HostConfigChange::Edit(_) => "host update",
+        };
+        let mut transaction = self.begin_transaction()?;
+        ensure_expected_remote_config_revision(transaction.config(), expected, operation)?;
+        match change {
+            HostConfigChange::Add {
+                ssh_host,
+                agent_executable,
+                redact_content,
+            } => {
+                transaction.apply(RemotesConfigMutation::add_host(id.clone(), ssh_host))?;
+                if agent_executable.is_some() || redact_content.is_some() {
+                    transaction.apply(RemotesConfigMutation::edit_host(
+                        id,
+                        RemoteHostEdit {
+                            agent_executable,
+                            redact_content,
+                            ..RemoteHostEdit::default()
+                        },
+                    ))?;
+                }
+            }
+            HostConfigChange::Edit(edit) => {
+                transaction.apply(RemotesConfigMutation::edit_host(id, edit))?;
+            }
+        }
+        self.commit(transaction)
     }
 
     /// Opens an optimistic transaction over the current config. The sidecar
@@ -929,7 +986,11 @@ impl RemotesConfigStore {
         let path = self.required_path()?;
         let parent = config_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Exclusive)?,
+        )?;
 
         let current = read_config(path)?;
         ensure_expected_revision(transaction.expected_revision, current.config_revision)?;
@@ -1120,6 +1181,26 @@ impl RemotesConfigStore {
             )
         })
     }
+}
+
+pub(crate) fn ensure_expected_remote_config_revision(
+    config: &RemotesConfig,
+    expected_revision: Option<u64>,
+    operation: &str,
+) -> io::Result<()> {
+    let Some(expected_revision) = expected_revision else {
+        return Ok(());
+    };
+    if config.config_revision() != expected_revision {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "remote {operation} was not started because configuration revision changed from {expected_revision} to {}; reopen the remote panel and retry",
+                config.config_revision()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_expected_revision(expected: u64, actual: u64) -> io::Result<()> {
@@ -1960,6 +2041,22 @@ mod tests {
     use tempfile::tempdir;
 
     #[cfg(unix)]
+    #[test]
+    fn empty_host_edit_rejects_before_creating_config() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("remote-settings").join("config.json");
+        let store = RemotesConfigStore::new(path.clone());
+        let error = store
+            .change_host(
+                "dev".into(),
+                HostConfigChange::Edit(RemoteHostEdit::default()),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!path.parent().unwrap().exists());
+    }
+
     #[test]
     fn lock_helpers_release_inherited_descriptors_and_preserve_active_owners() {
         let temporary = tempdir().unwrap();

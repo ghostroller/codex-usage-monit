@@ -139,7 +139,26 @@ impl PrivateStoreLayout {
     }
 
     pub(crate) fn read_bounded(&self, path: &Path) -> io::Result<Vec<u8>> {
-        read_private_bounded(path, self.maximum_file_bytes, self.data_subject)
+        let maximum = self.maximum_file_bytes;
+        let subject = self.data_subject;
+        let (file, size) = open_private_bounded(path, maximum, subject)?;
+        let capacity = usize::try_from(size)
+            .map_err(|_| invalid_data(format!("{subject} is too large for this platform")))?;
+        let mut contents = Vec::new();
+        contents
+            .try_reserve_exact(capacity)
+            .map_err(|_| io::Error::other(format!("could not allocate memory for {subject}")))?;
+        file.take(maximum.saturating_add(1))
+            .read_to_end(&mut contents)?;
+        if contents.len() as u64 > maximum {
+            return Err(invalid_data(format!("{subject} is too large")));
+        }
+        Ok(contents)
+    }
+
+    /// Validate the path and opened handle. Streaming readers must also bound growth.
+    pub(crate) fn open_data_file(&self, path: &Path) -> io::Result<File> {
+        open_private_bounded(path, self.maximum_file_bytes, self.data_subject).map(|(file, _)| file)
     }
 
     pub(crate) fn open_lock(
@@ -378,13 +397,13 @@ pub(crate) fn publish_private_replacement(
     result
 }
 
-fn read_private_bounded(path: &Path, maximum: u64, subject: &str) -> io::Result<Vec<u8>> {
+fn open_private_bounded(path: &Path, maximum: u64, subject: &str) -> io::Result<(File, u64)> {
     let path_metadata = fs::symlink_metadata(path)?;
     validate_private_file_metadata(&path_metadata, subject)?;
     let mut options = OpenOptions::new();
     options.read(true);
     add_nofollow_flags(&mut options);
-    let mut file = options
+    let file = options
         .open(path)
         .map_err(|error| map_nofollow_error(error, subject))?;
     let metadata = file.metadata()?;
@@ -394,19 +413,7 @@ fn read_private_bounded(path: &Path, maximum: u64, subject: &str) -> io::Result<
     if metadata.len() > maximum {
         return Err(invalid_data(format!("{subject} is too large")));
     }
-    let initial_capacity = usize::try_from(metadata.len())
-        .map_err(|_| invalid_data(format!("{subject} is too large for this platform")))?;
-    let mut contents = Vec::new();
-    contents
-        .try_reserve_exact(initial_capacity)
-        .map_err(|_| io::Error::other(format!("could not allocate memory for {subject}")))?;
-    Read::by_ref(&mut file)
-        .take(maximum.saturating_add(1))
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > maximum {
-        return Err(invalid_data(format!("{subject} is too large")));
-    }
-    Ok(contents)
+    Ok((file, metadata.len()))
 }
 
 fn validate_opened_private_file(path: &Path, file: &File, subject: &str) -> io::Result<()> {
@@ -567,7 +574,7 @@ fn ensure_opened_file_matches_path(
     Ok(())
 }
 
-fn add_nofollow_flags(options: &mut OpenOptions) {
+pub(crate) fn add_nofollow_flags(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

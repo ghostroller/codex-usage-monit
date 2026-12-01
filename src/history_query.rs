@@ -71,6 +71,8 @@ pub const SOURCE_SELECTION_EXCLUDED_WARNING: &str = "source_selection_excluded_f
 pub const PROJECT_MAPPING_PARTIAL_WARNING: &str = "project_mapping_partial";
 pub const PROJECT_MAPPING_UNAVAILABLE_WARNING: &str = "project_mapping_unavailable";
 pub const REMOTE_MODEL_CATALOG_MISMATCH_WARNING: &str = "remote_model_catalog_fingerprint_mismatch";
+/// Account quota failed; independently reconciled usage remains usable.
+pub const ACCOUNT_QUOTA_UNAVAILABLE_WARNING: &str = "account_quota_history_unavailable";
 /// Weekly projection failed; independently reconciled buckets and quota remain usable.
 pub const WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING: &str =
     "weekly_history_projection_unavailable";
@@ -330,8 +332,7 @@ fn load_project_mapping_projection(store: &ProjectMappingStore) -> LoadedProject
     }
 }
 
-/// Detached account result, separate from the selected usage result. The compatibility
-/// adapter deliberately keeps quota failures fatal to the existing report projection.
+/// Account-wide quota can fail independently of the selected usage and replica proof.
 pub(crate) struct HistoryQueryResult {
     pub account_quota: io::Result<AccountHistoryData>,
     pub usage: io::Result<UnifiedHistorySnapshot>,
@@ -339,8 +340,24 @@ pub(crate) struct HistoryQueryResult {
 
 impl HistoryQueryResult {
     pub fn into_snapshot(self) -> io::Result<UnifiedHistorySnapshot> {
-        self.account_quota?;
-        self.usage
+        match (self.account_quota, self.usage) {
+            (Ok(_), usage) => usage,
+            (Err(quota), Err(usage)) => {
+                if SourceHistoryReadBudget::is_exhaustion(&quota) {
+                    Err(quota)
+                } else {
+                    Err(usage)
+                }
+            }
+            (Err(error), Ok(mut snapshot)) => {
+                snapshot
+                    .history
+                    .warnings
+                    .push(format!("{ACCOUNT_QUOTA_UNAVAILABLE_WARNING}: {error}"));
+                snapshot.history.warnings.sort();
+                Ok(snapshot)
+            }
+        }
     }
 }
 
@@ -552,23 +569,20 @@ fn query_with_context_attempt(
         .as_ref()
         .expect("quota initialized for this attempt")
         .account;
-    let usage = match account {
-        Ok(account) => load_v2_history_since(
-            &V2HistoryQuery {
-                query_redaction: ownership.redaction_profile(),
-                backfill_epoch: before.ownership.epoch(),
-                store: source_history,
-                project_mapping: &before.mapping,
-                bound_local_source_id,
-                selection,
-                since,
-                metadata: &before.metadata,
-                account,
-            },
-            &mut context.budget,
-        ),
-        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-    };
+    let usage = load_v2_history_since(
+        &V2HistoryQuery {
+            query_redaction: ownership.redaction_profile(),
+            backfill_epoch: before.ownership.epoch(),
+            store: source_history,
+            project_mapping: &before.mapping,
+            bound_local_source_id,
+            selection,
+            since,
+            metadata: &before.metadata,
+            account: account.as_ref().ok(),
+        },
+        &mut context.budget,
+    );
     // Metadata and revision probes cannot change within this attempt's SQL
     // snapshot. Ownership and mappings live outside SQL, so read both again
     // before delivery. The caller releases this snapshot before any retry.
@@ -876,7 +890,7 @@ struct V2HistoryQuery<'a> {
     selection: &'a HistorySourceSelection,
     since: UtcTimestamp,
     metadata: &'a [SourceMetadata],
-    account: &'a AccountHistoryData,
+    account: Option<&'a AccountHistoryData>,
 }
 
 /// Returns `None` when source policy changed during the read.
@@ -1147,16 +1161,18 @@ fn load_v2_history_since_inner(
 
     // Weekly schedules are a separate projection. A resource/allocation failure
     // here must not discard account quota or independently reconcilable buckets.
-    let (weekly_cycle_resets, mut weekly_warning) =
-        match canonical_weekly_resets(&slices, &account.quota_points) {
-            Ok(resets) => (Some(resets), None),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "{WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING}: {error}"
-                )),
-            ),
-        };
+    let (weekly_cycle_resets, mut weekly_warning) = match account
+        .map(|account| canonical_weekly_resets(&slices, &account.quota_points))
+        .transpose()
+    {
+        Ok(resets) => (resets, None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "{WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING}: {error}"
+            )),
+        ),
+    };
     let mut replica_report = LogicalReplicaReport::default();
     if matches!(selection, HistorySourceSelection::AllIncluded) {
         // Preserve the reset-cycle interpretation from the physical inputs.
@@ -1237,8 +1253,8 @@ fn load_v2_history_since_inner(
     );
     let mut history = HistoryData {
         quota_points: account
-            .quota_points
-            .iter()
+            .into_iter()
+            .flat_map(|account| &account.quota_points)
             .filter(|point| point.observed_at >= since)
             .cloned()
             .collect(),
@@ -1479,8 +1495,8 @@ mod tests {
         assert_eq!(recovered.history, expected.history);
     }
 
-    #[test]
-    fn sqlite_weekly_projection_failure_still_deduplicates_replica_buckets() {
+    fn replicated_usage_with_quota()
+    -> (tempfile::TempDir, HistoryOwnershipStore, SourceHistoryStore) {
         let directory = tempfile::tempdir().unwrap();
         let (ownership, store) = stores(
             &directory.path().join("state"),
@@ -1503,6 +1519,12 @@ mod tests {
         store
             .record_account_points(&[quota(at(2, 9, 0), at(8, 0, 0))])
             .unwrap();
+        (directory, ownership, store)
+    }
+
+    #[test]
+    fn sqlite_weekly_projection_failure_still_deduplicates_replica_buckets() {
+        let (_directory, ownership, store) = replicated_usage_with_quota();
         let persisted = persisted_history_records(&store);
         for limit in [0, 1] {
             let history = aggregation::with_weekly_projection_budget(limit, || {
@@ -1525,6 +1547,100 @@ mod tests {
             );
             assert_eq!(persisted_history_records(&store), persisted);
         }
+    }
+
+    #[test]
+    fn unreadable_quota_recovers_without_losing_exact_or_deduplicated_usage() {
+        let (_directory, ownership, store) = replicated_usage_with_quota();
+        let persisted = persisted_history_records(&store);
+        // Corrupt only the account payload. Both physical replicas remain readable.
+        let db = store.sqlite_database();
+        let namespace = persisted
+            .iter()
+            .find(|(_, _, bytes)| {
+                serde_json::from_slice::<crate::history::QuotaPoint>(bytes).is_ok()
+            })
+            .unwrap()
+            .0
+            .clone();
+        db.write(|connection| {
+            let count = connection
+                .execute(
+                    "UPDATE history_records SET payload=?1 WHERE namespace=?2",
+                    rusqlite::params![b"invalid", namespace],
+                )
+                .map_err(crate::source_history::database::sql_error)?;
+            assert_eq!(count, 1);
+            Ok(())
+        })
+        .unwrap();
+        let damaged = persisted_history_records(&store);
+        let mut context = HistoryQueryContext::new(at(2, 0, 0));
+        let local: NodeId = SOURCE_A.parse().unwrap();
+        let exact = HistorySourceSelection::Local(local.clone());
+        for selection in [&HistorySourceSelection::AllIncluded, &exact] {
+            let read = query_with_context(
+                &ownership,
+                &store,
+                LoadedProjectMappingProjection::default,
+                None,
+                Some(&local),
+                selection,
+                &mut context,
+            )
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+            assert!(read.source_selection_status.is_applied());
+            assert!(read.history.quota_points.is_empty());
+            assert!(!read.history.weekly_projection_available());
+            assert!(read.history.weekly_local_points.is_empty());
+            assert_eq!(read.history.half_hour_buckets.len(), 1);
+            assert_eq!(
+                read.history.half_hour_buckets[0].token_usage.total_tokens,
+                10
+            );
+            assert_eq!(read.history.half_hour_buckets[0].project_groups.len(), 1);
+            assert_eq!(
+                read.history
+                    .warnings
+                    .iter()
+                    .filter(|w| w.starts_with(ACCOUNT_QUOTA_UNAVAILABLE_WARNING))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(context.quota_loads, 2);
+        assert_eq!(persisted_history_records(&store), damaged);
+        let original_quota = persisted
+            .iter()
+            .find(|(ns, _, _)| *ns == namespace)
+            .unwrap();
+        db.write(|connection| {
+            connection
+                .execute(
+                    "UPDATE history_records SET payload=?1 WHERE namespace=?2 AND record_key=?3",
+                    rusqlite::params![original_quota.2, namespace, original_quota.1],
+                )
+                .map_err(crate::source_history::database::sql_error)?;
+            Ok(())
+        })
+        .unwrap();
+        let recovered = query_with_context(
+            &ownership,
+            &store,
+            LoadedProjectMappingProjection::default,
+            None,
+            Some(&local),
+            &exact,
+            &mut context,
+        )
+        .unwrap()
+        .into_snapshot()
+        .unwrap()
+        .history;
+        assert_eq!(recovered.quota_points.len(), 1);
+        assert!(recovered.weekly_projection_available());
     }
 
     #[test]
@@ -2305,6 +2421,16 @@ mod tests {
         store
             .record_account_points(&[quota(at(2, 9, 0), at(8, 0, 0))])
             .unwrap();
+        store
+            .record_source_bucket_changes(
+                local.source_id(),
+                RedactionProfile::Redacted,
+                &[
+                    SourceBucketRecord::upsert(1, bucket(at(2, 9, 0), 10, observed('a').as_str()))
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
         activate_v2(&ownership);
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         context.budget = SourceHistoryReadBudget::with_limits(0, 100, 100);
@@ -2318,12 +2444,15 @@ mod tests {
             &mut context,
         )
         .unwrap();
-        assert!(failed.account_quota.is_err());
-        let error = failed.into_snapshot().unwrap_err();
-        assert!(
-            SourceHistoryReadBudget::is_exhaustion(&error),
-            "compatibility must retain the typed quota error"
-        );
+        assert!(SourceHistoryReadBudget::is_exhaustion(
+            failed.account_quota.as_ref().unwrap_err()
+        ));
+        assert!(SourceHistoryReadBudget::is_exhaustion(
+            failed.usage.as_ref().unwrap_err()
+        ));
+        assert!(SourceHistoryReadBudget::is_exhaustion(
+            &failed.into_snapshot().unwrap_err()
+        ));
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         context.budget = SourceHistoryReadBudget::with_limits(u64::MAX, 100, 0);
         let failed = query_with_context(
@@ -2770,7 +2899,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 let (fingerprint, project_fingerprint) =
-                    crate::source_export::canonical_fact_fingerprints_for_test(
+                    crate::session_evidence::canonical_fact_fingerprints_for_test(
                         digest.replica(),
                         digest.range_start(),
                         digest.range_end(),

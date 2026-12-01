@@ -28,11 +28,11 @@ struct SqliteInitializationReceipt {
 
 pub(crate) fn activate_sqlite_history(
     ownership: &HistoryOwnershipStore,
-    lease: &HistoryWriterLease,
+    proof: &crate::history_application::VerifiedHistoryCutover<'_>,
     expected: &HistoryOwnershipManifest,
     store: &SourceHistoryStore,
 ) -> io::Result<HistoryOwnershipManifest> {
-    activate_sqlite_history_with_hook(ownership, lease, expected, store, || Ok(()))
+    activate_sqlite_history_with_hook(ownership, proof.writer(), expected, store, || Ok(()))
 }
 
 fn activate_sqlite_history_with_hook(
@@ -320,7 +320,8 @@ pub(crate) fn initialize_for_test(
         ownership.state_root().to_owned(),
         ownership.profile_id().clone(),
     );
-    let active = activate_sqlite_history(ownership, &lease, &manifest, &store)?;
+    let active =
+        activate_sqlite_history_with_hook(ownership, &lease, &manifest, &store, || Ok(()))?;
     Ok((active, store))
 }
 
@@ -443,8 +444,9 @@ mod tests {
         let expected = begin(&ownership, &lease);
         let database = store.sqlite_database();
 
-        let (result, io) =
-            database.measure_io(|| activate_sqlite_history(&ownership, &lease, &expected, &store));
+        let (result, io) = database.measure_io(|| {
+            activate_sqlite_history_with_hook(&ownership, &lease, &expected, &store, || Ok(()))
+        });
         let active = result.unwrap();
         assert_eq!(active.state(), HistoryOwnershipState::V2Active);
         validate_receipt(&database, &active).unwrap();
@@ -611,7 +613,9 @@ mod tests {
         assert_eq!(pending.state(), HistoryOwnershipState::Migrating);
         assert!(pending.is_sqlite_backend());
         fs::remove_file(&old_quota).unwrap();
-        let active = activate_sqlite_history(&ownership, &lease, &pending, &store).unwrap();
+        let active =
+            activate_sqlite_history_with_hook(&ownership, &lease, &pending, &store, || Ok(()))
+                .unwrap();
         validate_receipt(&store.sqlite_database(), &active).unwrap();
         assert_eq!(
             store
@@ -625,7 +629,7 @@ mod tests {
             &old_quota,
             b"invalid old copy must never be reopened",
         );
-        activate_sqlite_history(&ownership, &lease, &active, &store).unwrap();
+        activate_sqlite_history_with_hook(&ownership, &lease, &active, &store, || Ok(())).unwrap();
         drop(lease);
         let other = HistoryOwnershipStore::new(
             store.state_root().to_owned(),
@@ -684,7 +688,9 @@ mod tests {
             if remove_anchor {
                 fs::remove_file(other.initialization_anchor_path()).unwrap();
             }
-            let error = activate_sqlite_history(&ownership, &lease, &pending, &store).unwrap_err();
+            let error =
+                activate_sqlite_history_with_hook(&ownership, &lease, &pending, &store, || Ok(()))
+                    .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert!(error.to_string().contains("ownership manifest is missing"));
             assert!(!other.manifest_path().exists());

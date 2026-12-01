@@ -1,11 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet};
+use crate::manual_remote_sync::ensure_remote_sync_runtime_v2;
+#[cfg(test)]
+use crate::recorder::{
+    AutomaticRemoteSyncDiagnostic, AutomaticRemoteSyncDiagnosticState, RecorderLocalState,
+    RecorderRemoteSyncWorkerGuard, automatic_remote_sync_diagnostic, combine_recorder_diagnostics,
+    observe_automatic_remote_sync_step, observe_automatic_remote_sync_step_with_health,
+    set_automatic_remote_sync_diagnostic,
+};
+use crate::remote_sync_attempt::remote_ssh_environment;
+use crate::remotes_config::ensure_expected_remote_config_revision;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,13 +26,10 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::attribution::project_five_hour_analysis;
-use crate::automatic_remote_sync::{
-    AutomaticRemoteInitializationPolicy, AutomaticRemoteSyncStopToken, AutomaticRemoteSyncWorker,
-    AutomaticRemoteSyncWorkerStep, FilesystemAutomaticRemoteSyncExecutor,
-    InterruptibleRemoteSyncSleeper,
-};
+use crate::automatic_remote_sync::AutomaticRemoteSyncStopToken;
+#[cfg(test)]
+use crate::automatic_remote_sync::AutomaticRemoteSyncWorkerStep;
 use crate::config::CollectConfig;
-use crate::domain::AccountSnapshot;
 #[cfg(test)]
 use crate::domain::Provenance;
 use crate::event_log::{EventLog, LogLevel};
@@ -31,7 +41,7 @@ use crate::history::default_history_root;
 use crate::history::{HistoryData, HistoryObservation};
 use crate::history_application::{
     ReportHistoryStore, acquire_runtime_profile_lease, backfill_summary_history_selected,
-    prepare_report_history, runtime_requires_sqlite_initialization,
+    prepare_report_history,
 };
 #[cfg(test)]
 use crate::history_application::{memory_history_for_source_selector, report_history_observation};
@@ -45,57 +55,50 @@ use crate::history_runtime::HistoryRuntime;
 use crate::output::{
     OutputFormat, OutputRequest, Section, render_output, request_is_failure, request_is_partial,
 };
-use crate::perf::{HistoryMetrics, PerfLog};
+use crate::perf::PerfLog;
 use crate::project_mapping::ProjectMappingStore;
+#[cfg(test)]
 use crate::remote_bandwidth_budget::{
-    RemoteBandwidthAdmission, RemoteBandwidthBudgetPause, RemoteBandwidthBudgetStore,
-    RemoteBandwidthTransferKind, budget_pause_from_io_error,
+    RemoteBandwidthAdmission, RemoteBandwidthBudgetStore, RemoteBandwidthTransferKind,
 };
-use crate::remote_fact_sync::{RemoteFactSyncLimits, RemoteFactTransport, SshRemoteFactTransport};
+use crate::remote_fact_sync::{RemoteFactTransport, SshRemoteFactTransport};
 use crate::remote_protocol::{ProbeResult, RemoteCapability, RemoteExportResponseBody};
+#[cfg(test)]
+use crate::remote_source_metadata::prepare_remote_source_metadata;
 use crate::remote_source_metadata::{
-    prepare_remote_source_metadata, purge_detached_remote_source,
-    reattach_remote_source_metadata_if_current, remove_remote_host_with_source_policy,
-    set_remote_source_in_aggregates, unpair_remote_host_with_source_policy,
+    purge_detached_remote_source, reattach_remote_source_metadata_if_current,
+    remove_remote_host_with_source_policy, set_remote_source_in_aggregates,
+    unpair_remote_host_with_source_policy,
 };
 use crate::remote_sync::{
-    RemoteSyncCompletion, RemoteSyncError, RemoteSyncHostSnapshot, RemoteSyncLimits,
-    RemoteSyncReport, SshRemoteDeltaTransport, TryRemoteHostSyncLease,
-    try_acquire_remote_host_sync_lease,
+    RemoteSyncCompletion, RemoteSyncHostSnapshot, RemoteSyncReport, SshRemoteDeltaTransport,
 };
 #[cfg(test)]
+use crate::remote_sync::{RemoteSyncError, RemoteSyncLimits};
+#[cfg(test)]
 use crate::remote_sync_attempt::remote_sync_error_proves_transport_not_started;
-use crate::remote_sync_attempt::{
-    PreparedRemoteAggregateLocal, RemoteAggregateAttemptError, RemoteSyncAttemptFinalizeError,
-    finalize_remote_sync_attempt,
-};
-use crate::remote_sync_health::{
-    RemoteSyncAttemptResult, RemoteSyncErrorCategory, RemoteSyncHealthStore,
-};
-use crate::remote_sync_scheduler::{
-    MonotonicRemoteSyncClock, RemoteSyncScheduler, RemoteSyncSchedulerTick,
-};
+#[cfg(test)]
+use crate::remote_sync_health::RemoteSyncAttemptResult;
+use crate::remote_sync_health::RemoteSyncHealthStore;
+#[cfg(test)]
+use crate::remote_sync_scheduler::RemoteSyncSchedulerTick;
 #[cfg(all(test, unix))]
 use crate::remote_transport::probe_remote_with_environment;
 use crate::remote_transport::{
     DEFAULT_REMOTE_AGENT_EXECUTABLE, RemoteProbeOptions, RemoteProbeReport, RemoteTransportError,
-    SshCommandEnvironment, ensure_current_process_remote_containment,
-    probe_remote_with_agent_executable_and_environment, tui_process_tree_inheritance_is_authorized,
+    ensure_current_process_remote_containment, probe_remote_with_agent_executable_and_environment,
+    tui_process_tree_inheritance_is_authorized,
 };
 use crate::remotes_config::{
     RemoteHostEdit, RemoteHostState, RemotesConfig, RemotesConfigMutation, RemotesConfigStore,
 };
 #[cfg(test)]
 use crate::replica_fact_followup::DeferredRemoteFactTransport;
-use crate::replica_fact_followup::{
-    ReplicaFactFollowupReport, estimated_fact_network_bytes,
-    execute_prepared_replica_fact_followup, fact_limits_for_response_budget,
-    prepare_replica_fact_followup,
-};
 use crate::report_output::{
     health_report_is_partial, render_health_report, render_summary_report, render_trends_report,
     summary_report_is_partial, trends_report_is_partial,
 };
+#[cfg(test)]
 use crate::rollout::RolloutCache;
 use crate::service::{
     RecorderInstanceLockGuard, RecorderStatusFile, SERVICE_CUTOVER_PROTOCOL, ServiceOptions,
@@ -108,11 +111,9 @@ use crate::service::{
 };
 #[cfg(test)]
 use crate::snapshot::CollectionResult;
-use crate::snapshot::{
-    collect_limits_snapshot, collect_snapshot, collect_snapshot_cached,
-    collect_snapshot_cached_if_changed,
-};
-use crate::source_history::LocalObservationMode;
+#[cfg(test)]
+use crate::snapshot::collect_snapshot_cached_if_changed;
+use crate::snapshot::{collect_limits_snapshot, collect_snapshot};
 #[cfg(test)]
 use crate::source_history::{RedactionProfile, SourceKind};
 use crate::source_identity::{NodeId, SourceIdentity, SourceIdentityStore};
@@ -121,7 +122,9 @@ use crate::summary_report::{
     SummaryCoverageState, SummaryGrain, SummaryMetric, SummaryRange, SummaryReportQuery,
     build_summary_report, summary_history_backfill_needed,
 };
-use crate::time::{Duration as SignedDuration, UtcTimestamp};
+#[cfg(test)]
+use crate::time::Duration as SignedDuration;
+use crate::time::UtcTimestamp;
 use crate::trace::{TraceFields, TraceLog, TraceOutcome};
 use crate::trends::{TrendsReport, build_trends_report};
 use crate::tui::Theme;
@@ -1575,11 +1578,7 @@ fn run_update(args: UpdateArgs) -> Result<i32> {
     let report = if apply.0 {
         crate::update::apply(options)?
     } else {
-        crate::remote_agent_manager::update_local(
-            &args.version,
-            args.bundle_dir.as_deref(),
-            &options,
-        )?
+        crate::update::update_local(&args.version, args.bundle_dir.as_deref(), &options)?
     };
     match apply.1.format {
         FormatArg::Json => write_stdout(&serde_json::to_string_pretty(&report)?)?,
@@ -1613,15 +1612,12 @@ fn run_remote_agent(config: &CollectConfig, args: RemoteAgentArgs) -> Result<i32
     let store = SourceIdentityStore::discover();
     match args.action {
         RemoteAgentAction::Info { sha256 } => {
-            let info = crate::remote_agent_manager::AgentInfo::local();
+            let info = crate::release::BuildIdentity::local();
             let info = if sha256 { info.with_checksum()? } else { info };
             write_stdout(&format!("{}\n", serde_json::to_string(&info)?))?;
         }
         RemoteAgentAction::Install { sha256 } => {
-            write_stdout(&format!(
-                "{}\n",
-                crate::remote_agent_manager::install_self(&sha256)?
-            ))?;
+            write_stdout(&format!("{}\n", crate::update::install_self(&sha256)?))?;
         }
         RemoteAgentAction::Export => {
             let stdin = io::stdin();
@@ -1678,7 +1674,7 @@ fn run_remote(
                 crate::remote_agent_manager::AgentConnection::new(host.ssh_host(), &environment)?;
             write_stdout(&format!(
                 "Local: {}\n",
-                crate::remote_agent_manager::AgentInfo::local().summary()
+                crate::release::BuildIdentity::local().summary()
             ))?;
             match connection.inspect(host.agent_executable(), false)? {
                 Some(info) => {
@@ -1739,48 +1735,27 @@ fn run_remote(
             Ok(0)
         }
         RemoteAction::Add(args) => {
-            let mut transaction = store.begin_transaction()?;
-            ensure_expected_remote_config_revision(
-                transaction.config(),
+            let config = store.change_host(
+                args.id,
+                crate::remotes_config::HostConfigChange::Add {
+                    ssh_host: args.ssh_host,
+                    agent_executable: args.agent_executable,
+                    redact_content: args.redact_content,
+                },
                 expected_revision,
-                "host add",
             )?;
-            let id = args.id;
-            transaction.apply(RemotesConfigMutation::add_host(id.clone(), args.ssh_host))?;
-            if args.agent_executable.is_some() || args.redact_content.is_some() {
-                transaction.apply(RemotesConfigMutation::edit_host(
-                    id,
-                    RemoteHostEdit {
-                        agent_executable: args.agent_executable,
-                        redact_content: args.redact_content,
-                        ..RemoteHostEdit::default()
-                    },
-                ))?;
-            }
-            let config = store.commit(transaction)?;
             write_stdout(&render_remotes_config(&config, FormatArg::Text)?)?;
             Ok(0)
         }
         RemoteAction::Edit(args) => {
-            if args.ssh_host.is_none()
-                && args.agent_executable.is_none()
-                && args.redact_content.is_none()
-            {
-                bail!(
-                    "remote edit requires --ssh-host, --agent-executable, and/or --redact-content"
-                );
-            }
-            let config = update_remotes_config_expected(
-                &store,
+            let config = store.change_host(
+                args.id,
+                crate::remotes_config::HostConfigChange::Edit(RemoteHostEdit {
+                    ssh_host: args.ssh_host,
+                    agent_executable: args.agent_executable,
+                    redact_content: args.redact_content,
+                }),
                 expected_revision,
-                RemotesConfigMutation::edit_host(
-                    args.id,
-                    RemoteHostEdit {
-                        ssh_host: args.ssh_host,
-                        agent_executable: args.agent_executable,
-                        redact_content: args.redact_content,
-                    },
-                ),
             )?;
             write_stdout(&render_remotes_config(&config, FormatArg::Text)?)?;
             Ok(0)
@@ -2053,448 +2028,25 @@ fn execute_remote_sync_at_state_root_with_transports(
     ignore_budget: bool,
     expected_revision: Option<u64>,
 ) -> Result<RemoteSyncCommandOutcome> {
-    let config = store.load_or_create()?;
-    ensure_expected_remote_config_revision(&config, expected_revision, "host sync")?;
-    let host = config
-        .host(host_id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("remote host {host_id:?} is not configured"))?;
-    let selected =
-        RemoteSyncHostSnapshot::capture_manual(&config, &host).map_err(anyhow::Error::new)?;
-    if host.redact_content() != collect_config.redact_content {
-        let preserve_redaction = if host.redact_content() {
-            "To keep remote previews redacted, run this command and the center's TUI/recorder/reports with --redact-content. Alternatively, explicitly permit remote previews: "
-        } else {
-            "To match the center's redacted profile, disable remote previews: "
-        };
-        bail!(
-            "remote sync for {host_id:?} cannot safely activate a history namespace with redact-content={} while the local collector uses redact-content={}; {preserve_redaction}run `codex-usage-monit remote edit {host_id} --redact-content {}` to make the policies match, then retry; no local history was changed and no SSH connection was opened",
-            host.redact_content(),
-            collect_config.redact_content,
-            collect_config.redact_content,
-        );
-    }
-    let history_root = absolute_path(state_root).join("history-v1");
-    let mut runtime = HistoryRuntime::new(
-        history_root,
-        &collect_config.codex_home,
-        collect_config.redact_content,
-    )
-    .map_err(|error| {
-        anyhow::anyhow!(
-            "remote sync for {host_id:?} could not bind its local history runtime: {error}; no SSH connection was opened"
-        )
-    })?;
-    // Hold the exact profile/redaction selection across the network exchange.
-    // A recorder using the same selection may coexist and all actual writes
-    // remain serialized by the short v2 writer lease. An opposite redaction
-    // selection is rejected before SSH so shared source metadata cannot race.
-    let history_profile_lease = acquire_runtime_profile_lease(&runtime).map_err(|error| {
-        anyhow::anyhow!(
-            "remote sync for {host_id:?} could not select its local history profile: {error}; no SSH connection was opened"
-        )
-    })?;
-    ensure_remote_sync_runtime_v2(host_id, &mut runtime)?;
-    let _host_sync_lease = match try_acquire_remote_host_sync_lease(runtime.state_root(), host_id)
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "remote sync for {host_id:?} could not acquire its host attempt lease: {error}; no SSH connection was opened"
-            )
-        })?
-    {
-        TryRemoteHostSyncLease::Acquired(lease) => lease,
-        TryRemoteHostSyncLease::Busy => {
-            bail!(
-                "remote sync for {host_id:?} is already running in another process; retry after that attempt finishes; no SSH connection was opened"
-            );
-        }
-    };
-    prepare_remote_source_metadata(store, &selected, &runtime).map_err(anyhow::Error::new)?;
-    history_profile_lease.validate().map_err(|error| {
-        anyhow::anyhow!(
-            "remote sync for {host_id:?} lost its history profile authority before SSH: {error}; no SSH connection was opened"
-        )
-    })?;
-
-    let health_store = RemoteSyncHealthStore::new(runtime.state_root().to_path_buf());
-    let bandwidth_budget = RemoteBandwidthBudgetStore::new(runtime.state_root().to_path_buf());
-    let health_ready = prepare_manual_remote_sync_health(&health_store, store);
-    let attempted_at = UtcTimestamp::now();
-    let source = host.expected_source().cloned();
-    let node_id = source.as_ref().map(|source| &source.node_id);
-    let transfer_kind = if ignore_budget {
-        RemoteBandwidthTransferKind::ManualOverride
-    } else {
-        RemoteBandwidthTransferKind::Manual
-    };
-    let mut limits = RemoteSyncLimits::default();
-    let fact_limits = RemoteFactSyncLimits::default();
-    let mut prepared = PreparedRemoteAggregateLocal::new(store, &selected, &runtime)
-        .map_err(anyhow::Error::new)?;
-    if let Err(error) = prepared.preflight(attempted_at) {
-        let health_write = if health_ready {
-            health_store
-                .record_sync_error_for_config(
-                    host.id(),
-                    source.as_ref(),
-                    UtcTimestamp::now(),
-                    &error,
-                    None,
-                    selected.host(),
-                )
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        finish_manual_remote_sync_health(&health_store, store, health_write.map(|_| ()));
-        return Err(anyhow::Error::new(error));
-    }
-    let reservation = match prepared.begin_budget_attempt(
-        &bandwidth_budget,
-        attempted_at,
-        transfer_kind,
-        limits,
-    )? {
-        RemoteBandwidthAdmission::Granted(reservation) => reservation,
-        RemoteBandwidthAdmission::Paused(pause) => {
-            let completed_at = UtcTimestamp::now();
-            let health_write = if health_ready {
-                health_store
-                    .record_pause(
-                        host.id(),
-                        source.as_ref(),
-                        completed_at,
-                        pause.level(),
-                        pause.resume_at(),
-                    )
-                    .map(|_| ())
-            } else {
-                Ok(())
-            };
-            finish_manual_remote_sync_health(&health_store, store, health_write.map(|_| ()));
-            return Err(manual_remote_bandwidth_pause_error(
-                host.id(),
-                &pause,
-                ignore_budget,
-            ));
-        }
-    };
-    limits.max_response_bytes = reservation
-        .granted_response_bytes()?
-        .min(limits.max_response_bytes);
-    let sync_result = prepared
-        .admitted_attempt(transport, &bandwidth_budget, &reservation)
-        .execute(attempted_at, limits, UtcTimestamp::now, || Ok(()));
-    let report = match sync_result {
-        Ok(report) => report,
-        Err(RemoteAggregateAttemptError::Sync(error)) => {
-            let health_write = if health_ready {
-                health_store
-                    .record_sync_error_for_config(
-                        host.id(),
-                        source.as_ref(),
-                        UtcTimestamp::now(),
-                        &error,
-                        None,
-                        selected.host(),
-                    )
-                    .map(|_| ())
-            } else {
-                Ok(())
-            };
-            finish_manual_remote_sync_health(&health_store, store, health_write.map(|_| ()));
-            return Err(anyhow::Error::new(error));
-        }
-        Err(RemoteAggregateAttemptError::Settlement(error)) => {
-            let health_write = if health_ready {
-                health_store
-                    .record_failure(
-                        host.id(),
-                        source.as_ref(),
-                        UtcTimestamp::now(),
-                        RemoteSyncErrorCategory::LocalState,
-                        None,
-                    )
-                    .map(|_| ())
-            } else {
-                Ok(())
-            };
-            finish_manual_remote_sync_health(&health_store, store, health_write.map(|_| ()));
-            return Err(anyhow::anyhow!(
-                "remote sync for {host_id:?} received and committed data but could not persist its bandwidth charge: {error}"
-            ));
-        }
-        Err(RemoteAggregateAttemptError::Fence(error)) => {
-            return Err(anyhow::Error::new(error));
-        }
-    };
-
-    // Replica facts are a best-effort refinement after the aggregate page is
-    // committed and charged. They receive a second admission so they cannot
-    // consume bytes that the rolling host budget did not explicitly grant.
-    let fact_started_at = UtcTimestamp::now();
-    let (mut fact_followup, fact_reservation) =
-        match prepare_replica_fact_followup(&selected, &runtime, &health_store, fact_started_at) {
-            Err(attention) => (attention, None),
-            Ok(prepared) if !prepared.requires_remote_transport() => (
-                execute_prepared_replica_fact_followup(
-                    prepared,
-                    store,
-                    &selected,
-                    &runtime,
-                    &health_store,
-                    collect_config,
-                    fact_transport,
-                    fact_started_at,
-                    None,
-                ),
-                None,
-            ),
-            Ok(prepared) => match bandwidth_budget.begin_sync_attempt(
-                host.id(),
-                node_id,
-                fact_started_at,
-                transfer_kind,
-                fact_limits.max_response_bytes,
-                fact_limits.max_exchanges_per_run(),
-            ) {
-                Err(_) => (ReplicaFactFollowupReport::local_state_attention(), None),
-                Ok(RemoteBandwidthAdmission::Paused(_)) => {
-                    (ReplicaFactFollowupReport::resource_attention(), None)
-                }
-                Ok(RemoteBandwidthAdmission::Granted(fact_reservation)) => {
-                    match fact_reservation.granted_response_bytes() {
-                        Ok(granted) => (
-                            execute_prepared_replica_fact_followup(
-                                prepared,
-                                store,
-                                &selected,
-                                &runtime,
-                                &health_store,
-                                collect_config,
-                                fact_transport,
-                                fact_started_at,
-                                fact_limits_for_response_budget(granted),
-                            ),
-                            Some(fact_reservation),
-                        ),
-                        Err(_) => (
-                            ReplicaFactFollowupReport::local_state_attention(),
-                            Some(fact_reservation),
-                        ),
-                    }
-                }
-            },
-        };
-    let fact_completed_at = UtcTimestamp::now();
-    let fact_process_containment =
-        fact_followup.error_category() == Some(RemoteSyncErrorCategory::ProcessContainment);
-    if fact_process_containment
-        && health_ready
-        && let Some(expected_source) = source.as_ref()
-        && health_store
-            .record_fact_sync_process_containment(
-                host.id(),
-                expected_source,
-                fact_completed_at,
-                selected.host(),
-            )
-            .is_err()
-    {
-        warn_remote_sync_health_persistence_failed();
-    }
-    if let Some(fact_reservation) = fact_reservation
-        && (fact_followup.error_category().is_none() || !fact_followup.network_may_have_started())
-        && estimated_fact_network_bytes(&fact_followup)
-            .and_then(|actual| {
-                bandwidth_budget
-                    .complete_attempt(&fact_reservation, fact_completed_at, actual)
-                    .map(|_| ())
-            })
-            .is_err()
-    {
-        // The aggregate remains committed and charged. Retain a failed fact
-        // reservation conservatively and surface the local ledger problem.
-        fact_followup.mark_local_state_attention();
-    }
-    if !fact_process_containment
-        && health_ready
-        && let Some(expected_source) = source.as_ref()
-    {
-        let _ = health_store.record_fact_sync_outcome(
-            host.id(),
-            expected_source,
-            fact_completed_at,
-            fact_followup.error_category(),
-        );
-    }
-    if let Err(error) =
-        finalize_remote_sync_attempt(&history_profile_lease, store, &selected, &runtime)
-    {
-        let health_write = if health_ready {
-            health_store
-                .record_failure(
-                    host.id(),
-                    source.as_ref(),
-                    UtcTimestamp::now(),
-                    RemoteSyncErrorCategory::LocalState,
-                    None,
-                )
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        finish_manual_remote_sync_health(&health_store, store, health_write.map(|_| ()));
-        return match error {
-            RemoteSyncAttemptFinalizeError::Profile(error) => Err(anyhow::anyhow!(
-                "remote sync for {host_id:?} could not revalidate its history profile after SSH: {error}"
-            )),
-            RemoteSyncAttemptFinalizeError::Metadata(error) => Err(anyhow::Error::new(error)),
-        };
-    }
-    let completed_at = UtcTimestamp::now();
-    let health_write = if health_ready {
-        if fact_process_containment {
-            source.as_ref().map_or_else(
-                || {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "manual fact containment pause requires an exact source pin",
-                    ))
-                },
-                |expected_source| {
-                    health_store.record_success_with_process_containment(
-                        host.id(),
-                        expected_source,
-                        completed_at,
-                        &report,
-                        selected.host(),
-                    )
-                },
-            )
-        } else {
-            health_store.record_success(host.id(), source.as_ref(), completed_at, &report, None)
-        }
-        .map(|_| ())
-    } else {
-        Ok(())
-    };
-    finish_manual_remote_sync_health(&health_store, store, health_write.map(|_| ()));
-    if fact_process_containment {
-        return Err(anyhow::anyhow!(
-            "remote sync for {host_id:?} committed its aggregate page, but a session-fact SSH helper could not be fully reclaimed; automatic synchronization for this host is paused until its host configuration changes or an explicit test/sync succeeds"
-        ));
-    }
-    let mut outcome = format_remote_sync_report(&host, &report);
+    let result = crate::manual_remote_sync::sync(
+        collect_config,
+        store,
+        host_id,
+        absolute_path(state_root),
+        transport,
+        fact_transport,
+        ignore_budget,
+        expected_revision,
+        warn_remote_sync_health_persistence_failed,
+    )?;
+    let mut outcome = format_remote_sync_report(&result.host, &result.aggregate);
     outcome
         .output
-        .push_str(&format!("\nfacts={}", fact_followup.state().label()));
-    if fact_followup.inventory_too_large() {
+        .push_str(&format!("\nfacts={}", result.facts.state().label()));
+    if result.facts.inventory_too_large() {
         outcome.output.push_str(" (bounded inventory unavailable)");
     }
     Ok(outcome)
-}
-
-fn manual_remote_bandwidth_pause_error(
-    host_id: &str,
-    pause: &RemoteBandwidthBudgetPause,
-    ignore_budget: bool,
-) -> anyhow::Error {
-    let resume = pause
-        .resume_at()
-        .map_or_else(|| "unknown".to_owned(), |resume_at| resume_at.to_rfc3339());
-    let override_hint = if ignore_budget {
-        "the explicit override cannot bypass clock or ledger-integrity safety checks"
-    } else {
-        "retry later or explicitly run `remote sync <id> --ignore-budget` once"
-    };
-    anyhow::anyhow!(
-        "remote sync for {host_id:?} paused before SSH by the rolling 24-hour bandwidth budget ({:?}/{:?}, {} used, {} limit, resumes {}); {override_hint}",
-        pause.level(),
-        pause.reason(),
-        pause.usage().rolling_bytes(),
-        pause.limit_bytes(),
-        resume,
-    )
-}
-
-fn prepare_manual_remote_sync_health(
-    health_store: &RemoteSyncHealthStore,
-    config_store: &RemotesConfigStore,
-) -> bool {
-    let reconciled = config_store.load().and_then(|current| {
-        health_store
-            .reconcile_configured_hosts(&current)
-            .map(|_| ())
-    });
-    if reconciled.is_err() {
-        warn_remote_sync_health_persistence_failed();
-        return false;
-    }
-    true
-}
-
-fn finish_manual_remote_sync_health(
-    health_store: &RemoteSyncHealthStore,
-    config_store: &RemotesConfigStore,
-    record_result: io::Result<()>,
-) {
-    let reconcile_result = config_store.load().and_then(|current| {
-        health_store
-            .reconcile_configured_hosts(&current)
-            .map(|_| ())
-    });
-    if record_result.is_err() || reconcile_result.is_err() {
-        warn_remote_sync_health_persistence_failed();
-    }
-}
-
-fn warn_remote_sync_health_persistence_failed() {
-    let mut stderr = io::stderr().lock();
-    let _ = writeln!(
-        stderr,
-        "warning: remote sync health persistence failed; synchronization results are unaffected"
-    );
-}
-
-fn ensure_remote_sync_runtime_v2(host_id: &str, runtime: &mut HistoryRuntime) -> Result<()> {
-    if !runtime_requires_sqlite_initialization(runtime).map_err(|error| {
-        anyhow::anyhow!(
-            "remote sync for {host_id:?} could not inspect local history ownership: {error}; no SSH connection was opened"
-        )
-    })? {
-        runtime.validate_active_sqlite_receipt().map_err(|error| {
-            anyhow::anyhow!("remote sync for {host_id:?} could not verify active history storage: {error}; no SSH connection was opened")
-        })?;
-        return Ok(());
-    }
-
-    // Only initialization requires the singleton recorder slot. Normal v2 manual
-    // sync may coexist with a same-profile recorder because each local commit
-    // is independently fenced by the ownership writer lease.
-    let history_root = runtime.history_root();
-    let _cutover_guard =
-        match try_acquire_recorder_instance_lock(history_root).map_err(|error| {
-            anyhow::anyhow!(
-                "remote sync for {host_id:?} could not verify the local cutover lock: {error}; no SSH connection was opened"
-            )
-        })? {
-            TryRecorderInstanceLock::Acquired(guard) => guard,
-            TryRecorderInstanceLock::Busy => {
-                bail!(
-                    "remote sync for {host_id:?} cannot initialize SQLite history while a recorder owns this state; stop it, then retry; no SSH connection was opened"
-                );
-            }
-        };
-
-    // Pre-v0.4 recorders do not participate in either new lock protocol.
-    reject_incompatible_recorder_before_cutover(host_id, runtime)?;
-    runtime.ensure_v2_active().map_err(|error| {
-        anyhow::anyhow!(
-            "remote sync for {host_id:?} could not initialize local SQLite history: {error}; repair the local history state and retry; no SSH connection was opened"
-        )
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2506,35 +2058,12 @@ fn remote_redaction_profile(host: &crate::remotes_config::RemoteHostConfig) -> R
     }
 }
 
-fn reject_incompatible_recorder_before_cutover(
-    host_id: &str,
-    runtime: &HistoryRuntime,
-) -> Result<()> {
-    let history_root = runtime.history_root();
-    let status_path = default_status_file(history_root);
-    let incompatible = incompatible_recorder_for_cutover(
-        &status_path,
-        runtime.namespace(),
-        UtcTimestamp::now(),
-    )
-    .map_err(|error| {
-        anyhow::anyhow!(
-            "remote sync for {host_id:?} could not verify recorder compatibility from {}: {error}; inspect or repair the recorder status before retrying; no SSH connection was opened",
-            status_path.display()
-        )
-    })?;
-    if let Some(status) = incompatible {
-        let last_activity = status
-            .last_history_heartbeat
-            .unwrap_or(status.last_attempt_at);
-        bail!(
-            "remote sync for {host_id:?} cannot initialize SQLite history while a recent legacy recorder may still be writing namespace {:?} (pid {}, last activity {}); run `codex-usage-monit service uninstall` to stop it, reinstall or update this application, then run `codex-usage-monit service install` to restart it with the current version before retrying; no SSH connection was opened",
-            runtime.namespace(),
-            status.pid,
-            last_activity.to_rfc3339()
-        );
-    }
-    Ok(())
+fn warn_remote_sync_health_persistence_failed() {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "warning: remote sync health persistence failed; synchronization results are unaffected"
+    );
 }
 
 fn format_remote_sync_report(
@@ -2590,23 +2119,6 @@ fn update_remotes_config_expected(
     let current = store.load_or_create()?;
     ensure_expected_remote_config_revision(&current, expected_revision, "host update")?;
     Ok(store.update(current.config_revision(), mutation)?)
-}
-
-fn ensure_expected_remote_config_revision(
-    config: &RemotesConfig,
-    expected_revision: Option<u64>,
-    operation: &str,
-) -> Result<()> {
-    let Some(expected_revision) = expected_revision else {
-        return Ok(());
-    };
-    if config.config_revision() != expected_revision {
-        bail!(
-            "remote {operation} was not started because configuration revision changed from {expected_revision} to {}; reopen the remote panel and retry",
-            config.config_revision()
-        );
-    }
-    Ok(())
 }
 
 fn run_remote_pair(
@@ -3377,7 +2889,7 @@ fn probe_configured_host(
                         message: format!(
                             "agent_version_mismatch: remote {}; local {}. Data protocol/revisions must match; use Settings [B] Update node or remote deploy HOST. If the protocol matches, compare the configured model catalogs. {error}",
                             info.summary(),
-                            crate::remote_agent_manager::AgentInfo::local().summary()
+                            crate::release::BuildIdentity::local().summary()
                         ),
                         retry_after_seconds: None,
                     },
@@ -3442,26 +2954,6 @@ fn remote_agent_command_missing(error: &RemoteTransportError) -> bool {
                 || diagnostic.contains(": not found")
                 || diagnostic.contains("No such file or directory")
                 || diagnostic.contains("no such file or directory")))
-}
-
-fn remote_ssh_environment(
-    collect_config: &CollectConfig,
-    inherit_remote_process_tree: bool,
-    cancellation: Option<&Arc<std::sync::atomic::AtomicBool>>,
-) -> SshCommandEnvironment {
-    let environment = if inherit_remote_process_tree {
-        SshCommandEnvironment::inheriting_parent_process_tree(
-            collect_config.app_server_path.clone(),
-        )
-    } else {
-        SshCommandEnvironment::new(collect_config.app_server_path.clone())
-    }
-    .with_trace_log(collect_config.trace_log.clone());
-    if let Some(cancellation) = cancellation {
-        environment.with_cancellation(Arc::clone(cancellation))
-    } else {
-        environment
-    }
 }
 
 fn render_remotes_config(config: &RemotesConfig, format: FormatArg) -> Result<String> {
@@ -4007,612 +3499,6 @@ fn resolve_windows_service_codex(
     }
 }
 
-#[derive(Default)]
-struct AutomaticRemoteSyncDiagnosticState {
-    global: Option<String>,
-    host_failures: BTreeMap<String, String>,
-    health_persistence_failed: bool,
-}
-
-type AutomaticRemoteSyncDiagnostic = Arc<Mutex<AutomaticRemoteSyncDiagnosticState>>;
-
-struct RecorderRemoteSyncWorkerGuard {
-    stop: AutomaticRemoteSyncStopToken,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-const RECORDER_REMOTE_WORKER_JOIN_GRACE: Duration = Duration::from_millis(500);
-const RECORDER_REMOTE_WORKER_JOIN_POLL: Duration = Duration::from_millis(10);
-
-impl Drop for RecorderRemoteSyncWorkerGuard {
-    fn drop(&mut self) {
-        self.stop.request_stop();
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
-        // A self-join would deadlock. Production owns this guard on the
-        // recorder thread, but keep Drop safe if ownership changes later.
-        if worker.thread().id() != thread::current().id() {
-            let deadline = Instant::now() + RECORDER_REMOTE_WORKER_JOIN_GRACE;
-            while !worker.is_finished() && Instant::now() < deadline {
-                thread::sleep(RECORDER_REMOTE_WORKER_JOIN_POLL);
-            }
-            if worker.is_finished() {
-                let _ = worker.join();
-            }
-            // A poisoned filesystem/config lock must not make recorder Drop
-            // unbounded. Dropping an unfinished JoinHandle detaches it; the
-            // shared stop flag still prevents a second host from starting.
-            // In-flight transports receive the same flag and perform bounded
-            // process-tree/pipe cleanup; any escaped helper is surfaced as a
-            // cleanup diagnostic rather than making this Drop unbounded.
-        }
-    }
-}
-
-fn start_recorder_remote_sync_worker(
-    state_root: PathBuf,
-    collect_config: &CollectConfig,
-    diagnostic: &AutomaticRemoteSyncDiagnostic,
-    remotes_config_file: Option<PathBuf>,
-    project_mapping_store: ProjectMappingStore,
-    stop: AutomaticRemoteSyncStopToken,
-) -> Option<RecorderRemoteSyncWorkerGuard> {
-    if ensure_current_process_remote_containment().is_err() {
-        set_automatic_remote_sync_diagnostic(
-            diagnostic,
-            Some("automatic remote sync unavailable: process containment failed".into()),
-        );
-        return None;
-    }
-    let state_root = match fs::canonicalize(state_root) {
-        Ok(state_root) => state_root,
-        Err(_) => {
-            set_automatic_remote_sync_diagnostic(
-                diagnostic,
-                Some("automatic remote sync unavailable: state-root validation failed".into()),
-            );
-            return None;
-        }
-    };
-    let codex_home = match fs::canonicalize(&collect_config.codex_home) {
-        Ok(codex_home) => codex_home,
-        Err(_) => {
-            set_automatic_remote_sync_diagnostic(
-                diagnostic,
-                Some("automatic remote sync unavailable: Codex home validation failed".into()),
-            );
-            return None;
-        }
-    };
-    let config_store = remotes_config_file
-        .map(RemotesConfigStore::new)
-        .unwrap_or_else(RemotesConfigStore::discover);
-    let health_store = RemoteSyncHealthStore::new(state_root.clone());
-    let mut remote_collect_config = collect_config.clone();
-    remote_collect_config.codex_home = codex_home;
-    let cancellation = stop.cancellation_flag();
-    let environment = remote_ssh_environment(&remote_collect_config, false, Some(&cancellation));
-    let executor = FilesystemAutomaticRemoteSyncExecutor::with_transports_and_project_mapping_store(
-        state_root,
-        remote_collect_config,
-        config_store.clone(),
-        AutomaticRemoteInitializationPolicy::RequireSqliteActive,
-        SshRemoteDeltaTransport::new(environment.clone()),
-        SshRemoteFactTransport::new(environment),
-        project_mapping_store,
-    );
-    let worker_stop = stop.clone();
-    let worker_diagnostic = Arc::clone(diagnostic);
-    let worker_config_store = config_store.clone();
-    let spawn_result = thread::Builder::new()
-        .name("codex-remote-sync".to_string())
-        .spawn(move || {
-            let mut worker = AutomaticRemoteSyncWorker::new(
-                RemoteSyncScheduler::new(MonotonicRemoteSyncClock::default()),
-                executor,
-                config_store,
-                InterruptibleRemoteSyncSleeper,
-                worker_stop,
-            );
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker.run_with_observer(|step| {
-                    observe_automatic_remote_sync_step_with_health(
-                        &worker_diagnostic,
-                        &health_store,
-                        &worker_config_store,
-                        step,
-                    );
-                });
-            }));
-            if outcome.is_err() {
-                set_automatic_remote_sync_diagnostic(
-                    &worker_diagnostic,
-                    Some("automatic remote sync worker stopped unexpectedly".into()),
-                );
-            }
-        });
-    match spawn_result {
-        Ok(worker) => Some(RecorderRemoteSyncWorkerGuard {
-            stop,
-            worker: Some(worker),
-        }),
-        Err(_) => {
-            set_automatic_remote_sync_diagnostic(
-                diagnostic,
-                Some("automatic remote sync unavailable: worker thread could not start".into()),
-            );
-            None
-        }
-    }
-}
-
-fn observe_automatic_remote_sync_step_with_health(
-    diagnostic: &AutomaticRemoteSyncDiagnostic,
-    health_store: &RemoteSyncHealthStore,
-    config_store: &RemotesConfigStore,
-    step: &AutomaticRemoteSyncWorkerStep,
-) {
-    observe_automatic_remote_sync_step(diagnostic, step);
-    let persisted = persist_automatic_remote_sync_health(health_store, config_store, step);
-    match persisted {
-        Ok(Some(config)) => {
-            let refreshed = refresh_automatic_remote_sync_failures_from_health(
-                diagnostic,
-                health_store,
-                &config,
-            );
-            diagnostic
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .health_persistence_failed = refreshed.is_err();
-        }
-        // A non-scheduler event does not touch the durable health state and
-        // therefore must not clear a previous persistence failure.
-        Ok(None) => {}
-        Err(_) => {
-            diagnostic
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .health_persistence_failed = true;
-        }
-    }
-}
-
-fn refresh_automatic_remote_sync_failures_from_health(
-    diagnostic: &AutomaticRemoteSyncDiagnostic,
-    health_store: &RemoteSyncHealthStore,
-    config: &RemotesConfig,
-) -> io::Result<()> {
-    let eligible = config
-        .automatic_hosts()
-        .map(|host| (host.id(), host))
-        .collect::<BTreeMap<_, _>>();
-    let host_failures = health_store
-        .list()?
-        .into_iter()
-        .filter_map(|health| {
-            let configured_host = eligible.get(health.host_id())?;
-            if health.source() != configured_host.expected_source() {
-                return None;
-            }
-            // A fixed-size probe can fail process containment while the
-            // aggregate remains budget-paused. This durable connection pause
-            // needs attention even though bandwidth policy is not a failure.
-            if health.process_containment_paused_for(configured_host) {
-                return Some((
-                    health.host_id().to_owned(),
-                    remote_sync_health_error_category(RemoteSyncErrorCategory::ProcessContainment)
-                        .to_owned(),
-                ));
-            }
-            if health.budget_paused() {
-                return None;
-            }
-            let aggregate_failure = (health.last_result()
-                == Some(RemoteSyncAttemptResult::Failure))
-            .then(|| health.error_category())
-            .flatten()
-            .map(|category| remote_sync_health_error_category(category).to_owned());
-            let fact_attention = health.fact_sync_error_category().map(|category| {
-                format!(
-                    "session facts need attention: {}",
-                    remote_sync_health_error_category(category)
-                )
-            });
-            aggregate_failure
-                .or(fact_attention)
-                .map(|category| (health.host_id().to_owned(), category))
-        })
-        .collect();
-    diagnostic
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .host_failures = host_failures;
-    Ok(())
-}
-
-fn remote_sync_health_error_category(category: RemoteSyncErrorCategory) -> &'static str {
-    match category {
-        RemoteSyncErrorCategory::Configuration => "configuration changed",
-        RemoteSyncErrorCategory::Policy => "policy",
-        RemoteSyncErrorCategory::Busy => "local state busy",
-        RemoteSyncErrorCategory::ResourceLimit => "request validation",
-        RemoteSyncErrorCategory::LocalState => "local state",
-        RemoteSyncErrorCategory::Protocol => "protocol",
-        RemoteSyncErrorCategory::Compatibility => "agent version mismatch (Update node)",
-        RemoteSyncErrorCategory::ProcessContainment => {
-            "SSH process containment failed; automatic sync paused"
-        }
-        RemoteSyncErrorCategory::Transport => "transport",
-        RemoteSyncErrorCategory::Remote => "remote exporter",
-    }
-}
-
-fn persist_automatic_remote_sync_health(
-    health_store: &RemoteSyncHealthStore,
-    config_store: &RemotesConfigStore,
-    step: &AutomaticRemoteSyncWorkerStep,
-) -> io::Result<Option<RemotesConfig>> {
-    let AutomaticRemoteSyncWorkerStep::Scheduled(tick) = step else {
-        return Ok(None);
-    };
-
-    // Reconcile before accepting an asynchronous result. A scheduler event is
-    // only authoritative for the exact full source pin that is still attached
-    // to this host; a removed host or a generation rotation makes the event a
-    // harmless late result.
-    let before = config_store.load()?;
-    health_store.reconcile_configured_hosts(&before)?;
-    let record_result: io::Result<()> = if let RemoteSyncSchedulerTick::Attempted {
-        host_id,
-        config_revision,
-        source,
-        process_containment_uncertain,
-        result,
-        next_eligible_in,
-        ..
-    } = tick
-        && before.config_revision() == *config_revision
-        && before.auto_sync_enabled()
-        && source.as_ref().is_some_and(|attempted_source| {
-            before.host(host_id).is_some_and(|host| {
-                host.sync_enabled() && host.expected_source() == Some(attempted_source)
-            })
-        }) {
-        let attempted_at = UtcTimestamp::now();
-        let next_eligible_at = SignedDuration::from_std(*next_eligible_in)
-            .ok()
-            .and_then(|delay| attempted_at.checked_add_signed(delay));
-        let configured_host = before
-            .host(host_id)
-            .expect("the exact attempted automatic host remains configured");
-        let result_write = match result {
-            Ok(report) if *process_containment_uncertain => health_store
-                .record_success_with_process_containment(
-                    host_id,
-                    source
-                        .as_ref()
-                        .expect("an automatic containment pause has an exact source pin"),
-                    attempted_at,
-                    report,
-                    configured_host,
-                )
-                .map(|_| ()),
-            Ok(report) => health_store
-                .record_success(
-                    host_id,
-                    source.as_ref(),
-                    attempted_at,
-                    report,
-                    next_eligible_at,
-                )
-                .map(|_| ()),
-            Err(RemoteSyncError::Local(error)) if budget_pause_from_io_error(error).is_some() => {
-                let pause = budget_pause_from_io_error(error)
-                    .expect("the guarded automatic sync error contains a budget pause");
-                if *process_containment_uncertain {
-                    health_store
-                        .record_pause_with_process_containment(
-                            host_id,
-                            source
-                                .as_ref()
-                                .expect("an automatic containment pause has an exact source pin"),
-                            attempted_at,
-                            pause.level(),
-                            pause.resume_at(),
-                            configured_host,
-                        )
-                        .map(|_| ())
-                } else {
-                    health_store
-                        .record_pause(
-                            host_id,
-                            source.as_ref(),
-                            attempted_at,
-                            pause.level(),
-                            pause.resume_at(),
-                        )
-                        .map(|_| ())
-                }
-            }
-            Err(error) => health_store
-                .record_sync_error_for_config(
-                    host_id,
-                    source.as_ref(),
-                    attempted_at,
-                    error,
-                    next_eligible_at,
-                    configured_host,
-                )
-                .map(|_| ()),
-        };
-        result_write?;
-        Ok(())
-    } else {
-        Ok(())
-    };
-
-    // Load once more after the write so a config change racing the record wins
-    // deterministically. This remains local-only and can never open SSH.
-    let post_reconcile = config_store.load().and_then(|current| {
-        health_store
-            .reconcile_configured_hosts(&current)
-            .map(|_| current)
-    });
-    record_result?;
-    post_reconcile.map(Some)
-}
-
-fn observe_automatic_remote_sync_step(
-    diagnostic: &AutomaticRemoteSyncDiagnostic,
-    step: &AutomaticRemoteSyncWorkerStep,
-) {
-    let mut diagnostic = diagnostic
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match step {
-        AutomaticRemoteSyncWorkerStep::Stopped => {
-            diagnostic.global = None;
-        }
-        AutomaticRemoteSyncWorkerStep::Scheduled(RemoteSyncSchedulerTick::Disabled { .. })
-        | AutomaticRemoteSyncWorkerStep::Scheduled(RemoteSyncSchedulerTick::NoEligibleHosts {
-            ..
-        }) => {
-            diagnostic.global = None;
-            diagnostic.host_failures.clear();
-            diagnostic.health_persistence_failed = false;
-        }
-        AutomaticRemoteSyncWorkerStep::Scheduled(RemoteSyncSchedulerTick::Waiting { .. }) => {}
-        AutomaticRemoteSyncWorkerStep::Scheduled(RemoteSyncSchedulerTick::Attempted {
-            host_id,
-            process_containment_uncertain: true,
-            ..
-        }) => {
-            diagnostic.global = None;
-            diagnostic.host_failures.insert(
-                host_id.clone(),
-                "SSH process containment failed; automatic sync paused".to_owned(),
-            );
-        }
-        AutomaticRemoteSyncWorkerStep::Scheduled(RemoteSyncSchedulerTick::Attempted {
-            host_id,
-            result: Ok(_),
-            ..
-        }) => {
-            diagnostic.global = None;
-            diagnostic.host_failures.remove(host_id);
-        }
-        AutomaticRemoteSyncWorkerStep::Scheduled(RemoteSyncSchedulerTick::Attempted {
-            host_id,
-            result: Err(RemoteSyncError::Local(error)),
-            ..
-        }) if budget_pause_from_io_error(error).is_some() => {
-            diagnostic.global = None;
-            diagnostic.host_failures.remove(host_id);
-        }
-        AutomaticRemoteSyncWorkerStep::Scheduled(RemoteSyncSchedulerTick::Attempted {
-            host_id,
-            result: Err(error),
-            ..
-        }) => {
-            diagnostic.global = None;
-            diagnostic.host_failures.insert(
-                host_id.clone(),
-                automatic_remote_sync_error_category(error).to_owned(),
-            );
-        }
-        AutomaticRemoteSyncWorkerStep::ConfigError { .. } => {
-            diagnostic.global = Some("automatic remote sync configuration is unavailable".into());
-        }
-        AutomaticRemoteSyncWorkerStep::SchedulerError { error, .. } => {
-            diagnostic.global = Some(format!(
-                "automatic remote sync scheduler failed: {}",
-                automatic_remote_sync_error_category(error)
-            ));
-        }
-    }
-}
-
-fn automatic_remote_sync_error_category(error: &RemoteSyncError) -> &'static str {
-    match error {
-        RemoteSyncError::HostNotPaired { .. }
-        | RemoteSyncError::HostNotEnabledForAutomaticSync { .. } => "host is not eligible",
-        RemoteSyncError::StaleHostSelection { .. }
-        | RemoteSyncError::PreTransportConfigurationChanged { .. }
-        | RemoteSyncError::ConfigurationChanged { .. } => "configuration changed",
-        RemoteSyncError::InvalidLimits(_) | RemoteSyncError::InvalidStartedAt => {
-            "request validation"
-        }
-        RemoteSyncError::ResponseBudgetExceeded
-        | RemoteSyncError::UnboundResponseEnvelope
-        | RemoteSyncError::UnexpectedResponse => "response validation",
-        RemoteSyncError::PreTransportLocal(_) | RemoteSyncError::Local(_) => "local state",
-        RemoteSyncError::Protocol(_) => "protocol",
-        RemoteSyncError::ProcessContainment => {
-            "SSH process containment failed; automatic sync paused"
-        }
-        RemoteSyncError::Transport(error) if error.process_containment_uncertain() => {
-            "SSH process containment failed; automatic sync paused"
-        }
-        RemoteSyncError::Transport(_) => "transport",
-        RemoteSyncError::Remote(_) => "remote exporter",
-    }
-}
-
-fn set_automatic_remote_sync_diagnostic(
-    diagnostic: &AutomaticRemoteSyncDiagnostic,
-    value: Option<String>,
-) {
-    diagnostic
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .global = value;
-}
-
-fn automatic_remote_sync_diagnostic(diagnostic: &AutomaticRemoteSyncDiagnostic) -> Option<String> {
-    let diagnostic = diagnostic
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut messages = Vec::new();
-    if let Some(global) = diagnostic.global.as_ref() {
-        messages.push(global.clone());
-    }
-    messages.extend(diagnostic.host_failures.iter().map(|(host_id, category)| {
-        format!(
-            "automatic remote sync host {} failed: {}",
-            crate::domain::terminal_safe_text(host_id),
-            category
-        )
-    }));
-    if diagnostic.health_persistence_failed {
-        messages.push("automatic remote sync health persistence failed".to_owned());
-    }
-    (!messages.is_empty()).then(|| messages.join("; "))
-}
-
-fn combine_recorder_diagnostics(local: Option<&str>, remote: Option<&str>) -> Option<String> {
-    match (local, remote) {
-        (Some(local), Some(remote)) => Some(format!("{local}; {remote}")),
-        (Some(local), None) => Some(local.to_string()),
-        (None, Some(remote)) => Some(remote.to_string()),
-        (None, None) => None,
-    }
-}
-
-#[derive(Default)]
-struct RecorderLocalState {
-    cached_account: Option<AccountSnapshot>,
-    account_issue: Option<String>,
-    issue: Option<String>,
-    history_pending: bool,
-}
-
-impl RecorderLocalState {
-    /// Retry a failed history write at the next scheduled poll, even when the
-    /// rollout cache has advanced and its unchanged fast path would skip work.
-    /// Rematerialization uses the cached account unless its own refresh is due.
-    fn poll(
-        &mut self,
-        config: &CollectConfig,
-        history_runtime: &HistoryRuntime,
-        rollout_cache: &mut RolloutCache,
-        account_due: bool,
-    ) -> bool {
-        let result = if self.history_pending || account_due || self.cached_account.is_none() {
-            Some(collect_snapshot_cached(
-                config,
-                self.cached_account.clone(),
-                account_due,
-                rollout_cache,
-            ))
-        } else {
-            collect_snapshot_cached_if_changed(config, self.cached_account.clone(), rollout_cache)
-        };
-
-        if let Some(result) = result {
-            self.cached_account = Some(result.account.clone());
-            if account_due {
-                self.account_issue = recorder_account_issue(&result.snapshot);
-            }
-            let collection_issue = result
-                .snapshot
-                .errors
-                .first()
-                .map(|error| format!("collection failed: {error}"))
-                .or_else(|| self.account_issue.clone());
-            let history_started = Instant::now();
-            let history_result = history_runtime.record_local_collection_with_session_digests(
-                &result.history_observation,
-                &result.snapshot.tasks,
-                &result.local_session_digests,
-                LocalObservationMode::Incremental,
-            );
-            let history_elapsed = history_started.elapsed();
-            let mut history_metrics =
-                HistoryMetrics::with_durations(history_elapsed, history_elapsed, None);
-            history_metrics.record_performed = true;
-            history_metrics.quota_points =
-                u64::try_from(result.history_observation.quota_points.len()).unwrap_or(u64::MAX);
-            history_metrics.local_buckets =
-                u64::try_from(result.history_observation.half_hour_buckets.len())
-                    .unwrap_or(u64::MAX);
-            history_metrics.weekly_local_points =
-                u64::try_from(result.history_observation.weekly_local_points.len())
-                    .unwrap_or(u64::MAX);
-            if let Ok(report) = &history_result {
-                history_metrics.shards_written = u64::try_from(
-                    report
-                        .account
-                        .shards_written
-                        .saturating_add(report.buckets.shards_written)
-                        .saturating_add(report.weekly.shards_written)
-                        .saturating_add(report.session_digests.shards_written),
-                )
-                .unwrap_or(u64::MAX);
-                history_metrics.shards_skipped = u64::try_from(
-                    report
-                        .account
-                        .shards_skipped
-                        .saturating_add(report.buckets.shards_skipped)
-                        .saturating_add(report.weekly.shards_skipped)
-                        .saturating_add(report.session_digests.shards_skipped),
-                )
-                .unwrap_or(u64::MAX);
-            } else {
-                history_metrics.warnings = 1;
-            }
-            config.perf_log.record_history(history_metrics);
-            match history_result {
-                Ok(_) => {
-                    self.issue = collection_issue;
-                    self.history_pending = false;
-                }
-                Err(error) => {
-                    self.issue = Some(format!("history persistence failed: {error}"));
-                    self.history_pending = true;
-                }
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    fn update_status(
-        &self,
-        status: &mut RecorderStatusFile,
-        attempt_at: UtcTimestamp,
-        remote_issue: Option<&str>,
-    ) {
-        match combine_recorder_diagnostics(self.issue.as_deref(), remote_issue) {
-            Some(issue) if self.history_pending => status.record_error(attempt_at, issue),
-            Some(issue) => status.record_degraded(attempt_at, issue),
-            None => status.record_success(attempt_at),
-        }
-    }
-}
-
 fn run_recorder(
     config: CollectConfig,
     args: RecordArgs,
@@ -4666,7 +3552,7 @@ fn run_recorder(
             .or_else(default_history_root)
             .ok_or_else(|| anyhow::anyhow!("a history state directory is unavailable"))?,
     );
-    let _recorder_instance_lock = match try_acquire_recorder_instance_lock(&history_dir)
+    let recorder_instance_lock = match try_acquire_recorder_instance_lock(&history_dir)
         .map_err(|error| anyhow::anyhow!("could not acquire the recorder instance lock: {error}"))?
     {
         TryRecorderInstanceLock::Acquired(guard) => guard,
@@ -4687,7 +3573,7 @@ fn run_recorder(
         .map(absolute_path)
         .map(ProjectMappingStore::new)
         .unwrap_or_else(ProjectMappingStore::discover);
-    let mut history_runtime = HistoryRuntime::new_with_project_mapping_store(
+    let history_runtime = HistoryRuntime::new_with_project_mapping_store(
         history_dir,
         &config.codex_home,
         config.redact_content,
@@ -4709,7 +3595,7 @@ fn run_recorder(
         &compatibility_status_files,
         &history_runtime,
     )?;
-    let active = history_runtime.ensure_v2_active().map_err(|error| {
+    let active = crate::history_application::activate_history_with_recorder(&history_runtime, &recorder_instance_lock).map_err(|error| {
         anyhow::anyhow!(
             "could not activate source-aware recorder history: {error}; stop any old recorder service, update/reinstall it with the current application, and retry"
         )
@@ -4717,11 +3603,6 @@ fn run_recorder(
     history_profile_lease.validate().map_err(|error| {
         anyhow::anyhow!("could not revalidate the recorder history profile: {error}")
     })?;
-    let mut rollout_cache = RolloutCache::new();
-    let local_interval = Duration::from_secs(args.local_interval_seconds);
-    let account_interval = Duration::from_secs(args.account_interval_seconds);
-    let mut next_local = Instant::now();
-    let mut next_account = Instant::now();
     let heartbeat_interval_seconds = if config.offline {
         args.local_interval_seconds
     } else {
@@ -4739,79 +3620,19 @@ fn run_recorder(
         .map_err(|error| anyhow::anyhow!("could not bind recorder ownership status: {error}"))?;
     write_recorder_status(&status_file, &recorder_status)
         .map_err(|error| anyhow::anyhow!("could not initialize recorder status: {error}"))?;
-    let remote_sync_diagnostic =
-        Arc::new(Mutex::new(AutomaticRemoteSyncDiagnosticState::default()));
-    let _remote_sync_worker = start_recorder_remote_sync_worker(
-        history_runtime.state_root().to_path_buf(),
-        &config,
-        &remote_sync_diagnostic,
+    crate::recorder::Recorder {
+        config: &config,
+        history_runtime: &history_runtime,
+        history_profile_lease: &history_profile_lease,
+        status_file: &status_file,
+        recorder_status,
+        recorder_stop,
         remotes_config_file,
         project_mapping_store,
-        recorder_stop.clone(),
-    );
-    let mut local_state = RecorderLocalState::default();
-
-    loop {
-        if crate::service::recorder_stop_requested(&status_file, &recorder_status)? {
-            recorder_stop.request_stop();
-        }
-        if recorder_stop.is_stop_requested() {
-            break;
-        }
-        let now = Instant::now();
-        let local_due = now >= next_local;
-        let account_due = !config.offline && now >= next_account;
-        if local_due || account_due {
-            if let Err(error) = history_profile_lease.validate() {
-                let failed_at = UtcTimestamp::now();
-                recorder_status.record_error(
-                    failed_at,
-                    format!("history profile lease validation failed: {error}"),
-                );
-                let _ = write_recorder_status(&status_file, &recorder_status);
-                bail!("recorder history profile lease validation failed: {error}");
-            }
-            let history_attempted =
-                local_state.poll(&config, &history_runtime, &mut rollout_cache, account_due);
-            let attempt_at = UtcTimestamp::now();
-            if history_attempted && let Err(error) = history_profile_lease.validate() {
-                recorder_status.record_error(
-                    UtcTimestamp::now(),
-                    format!("history profile lease changed during persistence: {error}"),
-                );
-                let _ = write_recorder_status(&status_file, &recorder_status);
-                bail!("recorder history profile lease changed during persistence: {error}");
-            }
-            let remote_issue = automatic_remote_sync_diagnostic(&remote_sync_diagnostic);
-            local_state.update_status(&mut recorder_status, attempt_at, remote_issue.as_deref());
-            if let Err(error) = write_recorder_status(&status_file, &recorder_status) {
-                let mut stderr = io::stderr().lock();
-                let _ = writeln!(stderr, "warning: recorder status write failed: {error}");
-            }
-            config.perf_log.maybe_sample();
-
-            if local_due {
-                next_local = advance_deadline(next_local, local_interval, Instant::now());
-            }
-            if account_due || config.offline {
-                next_account = advance_deadline(next_account, account_interval, Instant::now());
-            }
-        }
-
-        let wake_at = if config.offline {
-            next_local
-        } else {
-            next_local.min(next_account)
-        };
-        if recorder_stop.wait_timeout(
-            wake_at
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1)),
-        ) {
-            break;
-        }
+        local_interval: Duration::from_secs(args.local_interval_seconds),
+        account_interval: Duration::from_secs(args.account_interval_seconds),
     }
-
+    .run()?;
     Ok(0)
 }
 
@@ -4955,26 +3776,6 @@ fn reject_incompatible_recorder_before_recorder_cutover(
         }
     }
     Ok(())
-}
-
-fn recorder_account_issue(snapshot: &crate::domain::Snapshot) -> Option<String> {
-    snapshot
-        .sources
-        .iter()
-        .find(|source| source.source == "app_server" && source.status != "ok")
-        .map(|source| {
-            source.message.as_ref().map_or_else(
-                || format!("account collection is {}", source.status),
-                |message| format!("account collection is {}: {message}", source.status),
-            )
-        })
-}
-
-fn advance_deadline(mut deadline: Instant, interval: Duration, now: Instant) -> Instant {
-    while deadline <= now {
-        deadline += interval;
-    }
-    deadline
 }
 
 fn absolute_path(path: PathBuf) -> PathBuf {

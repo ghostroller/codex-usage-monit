@@ -2169,8 +2169,13 @@ fn unchanged_remote_live_state_crosses_stale_boundary_once_including_error_refre
         stale_at + SignedDuration::minutes(1),
     ));
     assert!(app.replace_remote_live_states_at(vec![state], stale_at + SignedDuration::minutes(1),));
-    assert!(!has_remote_live_load_error(&app.snapshot));
-    let unchanged = app.remote_live_states.clone();
+    assert!(
+        !app.snapshot
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("remote live load failed:"))
+    );
+    let unchanged = app.remote_overview.live_states().to_vec();
     assert!(!app.replace_remote_live_states_at(unchanged, stale_at + SignedDuration::minutes(2),));
 }
 
@@ -2207,7 +2212,12 @@ fn remote_live_partial_error_and_source_removal_restore_local_quality() {
         received_at + SignedDuration::minutes(5),
     ));
     assert!(!app.snapshot.partial);
-    assert!(!has_remote_live_load_error(&app.snapshot));
+    assert!(
+        !app.snapshot
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("remote live load failed:"))
+    );
 
     assert!(
         app.replace_remote_live_states_at(Vec::new(), received_at + SignedDuration::minutes(6),)
@@ -2360,6 +2370,175 @@ fn remote_overview_history_fixture(as_of: UtcTimestamp) -> RemoteOverviewHistory
         ..HistoryData::default()
     };
     RemoteOverviewHistory::from_unified(&history, [(node, "dev-server".to_owned())], as_of)
+}
+
+#[test]
+fn combined_overview_delivery_projects_once_and_recovers_errors_independently() {
+    let mut app = interaction_test_app(4, 2);
+    let now = app.snapshot.as_of;
+    let live = vec![remote_live_fixture(now, true)];
+    let history = remote_overview_history_fixture(now);
+    let local = account_refresh_result("ok", None, false);
+    let mut expected = local.snapshot.clone();
+    merge_remote_live_into_snapshot_at(&mut expected, &live, &history, now);
+
+    assert!(app.apply_overview_delivery(
+        Some(local),
+        true,
+        Some(Ok(live.clone())),
+        Some(Ok(history.clone())),
+        now
+    ));
+    assert_eq!(app.overview_projections, 1);
+    assert_eq!(app.snapshot.tasks, expected.tasks);
+    assert_eq!(app.snapshot.turns, expected.turns);
+    assert!(!app.project_overview(
+        None,
+        false,
+        Some(Ok(live.clone())),
+        Some(Ok(history.clone())),
+        now
+    ));
+    assert_eq!(app.overview_projections, 1);
+    assert!(app.project_overview(
+        None,
+        false,
+        Some(Err("A".into())),
+        Some(Err("B".into())),
+        now
+    ));
+    assert!(app.project_overview(None, false, Some(Ok(live)), None, now));
+    assert!(app.snapshot.partial);
+    assert!(
+        app.snapshot
+            .warnings
+            .iter()
+            .any(|w| w == "remote history load failed: B")
+    );
+    assert!(
+        !app.snapshot
+            .warnings
+            .iter()
+            .any(|w| w == "remote live load failed: A")
+    );
+    assert!(app.project_overview(None, false, None, Some(Ok(history)), now));
+    assert_eq!(app.snapshot.partial, expected.partial);
+    assert_eq!(app.snapshot.warnings, expected.warnings);
+}
+
+#[test]
+fn tui_retries_partial_quota_after_repair_with_an_unchanged_projection_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let mut runtime =
+        HistoryRuntime::new(dir.path().join("state/history-v1"), &home, false).unwrap();
+    let lease = acquire_runtime_profile_lease(&runtime).unwrap();
+    runtime.ensure_v2_active().unwrap();
+    let now = UtcTimestamp::from_utc(2026, 8, 30, 9, 30, 0).unwrap();
+    let mut observation = tui_runtime_test_observation(now, 10);
+    observation.quota_points = vec![QuotaPoint {
+        observed_at: now,
+        limit_id: "codex".into(),
+        duration_mins: 10_080,
+        resets_at: now + SignedDuration::days(5),
+        used_percent: 20.0,
+        remaining_percent: 80.0,
+        provenance: Provenance::ServerSnapshot,
+    }];
+    runtime
+        .record_local_observation(
+            &observation,
+            crate::source_history::LocalObservationMode::Incremental,
+        )
+        .unwrap();
+    let db = runtime.source_history().sqlite_database();
+    let (namespace, key, bytes) = db.read(|connection| {
+        connection.query_row("SELECT namespace, record_key, payload FROM history_records WHERE json_extract(CAST(payload AS TEXT), '$.limitId') IS NOT NULL LIMIT 1", [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Vec<u8>>(2)?)))
+        .map_err(crate::source_history::database::sql_error)
+    }).unwrap();
+    let replace_payload = |payload: &[u8]| {
+        db.write(|connection| {
+            connection
+                .execute(
+                    "UPDATE history_records SET payload=?1 WHERE namespace=?2 AND record_key=?3",
+                    rusqlite::params![payload, namespace, key],
+                )
+                .map_err(crate::source_history::database::sql_error)?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    replace_payload(b"invalid");
+    let mut store = TuiHistoryStore::runtime(runtime, Some(lease), vec![]);
+    let selection = HistorySourceSelection::AllIncluded;
+    let since = now - SignedDuration::days(1);
+    let damaged = store.load_since_with_staged_selected(&selection, since);
+    assert!(
+        damaged
+            .history
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(crate::history_query::ACCOUNT_QUOTA_UNAVAILABLE_WARNING))
+    );
+    assert!(!damaged.history.half_hour_buckets.is_empty());
+    assert!(store.projection_cache.is_none());
+    replace_payload(&bytes);
+    let recovered = store
+        .reload_since_if_stale_with_staged_selected(&selection, since)
+        .unwrap();
+    assert!(
+        !recovered
+            .history
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(crate::history_query::ACCOUNT_QUOTA_UNAVAILABLE_WARNING))
+    );
+    assert!(!recovered.history.quota_points.is_empty());
+    assert_eq!(
+        recovered.history.half_hour_buckets,
+        damaged.history.half_hour_buckets
+    );
+    assert!(store.projection_cache.is_some());
+}
+
+#[test]
+fn redraw_reuses_rows_and_trends_until_view_inputs_change() {
+    let mut app = interaction_test_app(5, 2);
+    let now = UtcTimestamp::from_utc(2026, 8, 30, 9, 2, 0).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(84, 24)).unwrap();
+    terminal
+        .draw(|frame| render_at(frame, &mut app, now))
+        .unwrap();
+    let rows = Arc::clone(app.prepared_overview.as_ref().unwrap());
+    let turns = Arc::clone(&app.prepared_turns.as_ref().unwrap().indices);
+    app.focus = Focus::Turns;
+    terminal
+        .draw(|frame| render_at(frame, &mut app, now))
+        .unwrap();
+    assert!(Arc::ptr_eq(&rows, app.prepared_overview.as_ref().unwrap()));
+    assert!(Arc::ptr_eq(
+        &turns,
+        &app.prepared_turns.as_ref().unwrap().indices
+    ));
+    app.task_search = "task 2".into();
+    app.prepare_view(now);
+    assert_eq!(app.prepared_overview.as_ref().unwrap().rows.len(), 1);
+    app.view = View::Trends;
+    app.prepare_view(now);
+    let report = Arc::clone(&app.prepared_trends.as_ref().unwrap().report);
+    terminal
+        .draw(|frame| render_at(frame, &mut app, now + SignedDuration::seconds(5)))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &report,
+        &app.prepared_trends.as_ref().unwrap().report
+    ));
+    app.prepare_view(now + SignedDuration::minutes(16));
+    assert!(!Arc::ptr_eq(
+        &report,
+        &app.prepared_trends.as_ref().unwrap().report
+    ));
 }
 
 #[test]
@@ -6159,7 +6338,10 @@ fn collapsed_tree_root_renders_its_full_subtree_api_cost_range_and_unpriced_mark
 
     let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
     terminal
-        .draw(|frame| render_tasks(frame, frame.area(), &mut app, true))
+        .draw(|frame| {
+            app.prepare_view(UtcTimestamp::now());
+            render_tasks(frame, frame.area(), &mut app, true)
+        })
         .unwrap();
     let rows = (0..12)
         .map(|y| buffer_rect_row_text(terminal.backend().buffer(), Rect::new(0, 0, 120, 12), y))
@@ -13533,18 +13715,20 @@ fn remote_ui_parent_traces_helper_actions_without_forwarding_the_log() {
             host_id: format!("private-host-{index}"),
             config_revision: index as u64 + 1,
         };
-        let command =
-            remote_ui_action_command(Path::new("codex-usage-monit"), &config, &request).unwrap();
-        let args = command
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert!(!args.iter().any(|argument| argument == "--trace-log"));
-        let cancellation = RemoteActionCancellation::default();
+        if request.kind.host_change().is_some() {
+            assert!(remote_ui_action_command(Path::new("unused"), &config, &request).is_err());
+        } else {
+            let command =
+                remote_ui_action_command(Path::new("codex-usage-monit"), &config, &request)
+                    .unwrap();
+            let args = command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert!(!args.iter().any(|argument| argument == "--trace-log"));
+        }
         assert_eq!(
-            trace_remote_ui_action(&request, &trace, &cancellation, || {
-                Ok(RemoteUiActionOutcome::Complete)
-            }),
+            trace_remote_ui_action(&request, &trace, || { Ok(RemoteUiActionOutcome::Complete) }),
             Ok(RemoteUiActionOutcome::Complete)
         );
     }
@@ -13568,8 +13752,6 @@ fn remote_ui_parent_traces_user_cancellation_distinctly() {
     let directory = tempfile::tempdir().unwrap();
     let trace_path = directory.path().join("parent-trace.jsonl");
     let trace = TraceLog::enabled(&trace_path);
-    let cancellation = RemoteActionCancellation::default();
-    cancellation.cancel();
     let request = RemoteUiActionRequest {
         kind: RemoteUiActionKind::Sync,
         host_id: "private-host".to_owned(),
@@ -13577,16 +13759,14 @@ fn remote_ui_parent_traces_user_cancellation_distinctly() {
     };
 
     assert_eq!(
-        trace_remote_ui_action(&request, &trace, &cancellation, || {
-            Err("command terminated".to_owned())
-        }),
-        Err("command terminated".to_owned())
+        trace_remote_ui_action(&request, &trace, || { Err(RemoteUiActionError::Cancelled) }),
+        Err(RemoteUiActionError::Cancelled)
     );
     let cleanup_failure = "remote helper failed: command was cancelled; additional cleanup failure: primary was not reaped";
     assert!(
-        trace_remote_ui_action(&request, &trace, &cancellation, || Err(
+        trace_remote_ui_action(&request, &trace, || Err(RemoteUiActionError::Helper(
             cleanup_failure.to_owned()
-        ))
+        )))
         .is_err()
     );
     trace.finish();
@@ -14364,7 +14544,7 @@ fn settings_remote_editor_consumes_printable_shortcuts_before_global_bindings() 
 }
 
 #[test]
-fn settings_remote_add_and_edit_stage_exact_single_host_cli_arguments() {
+fn settings_remote_add_and_edit_apply_typed_single_host_options() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = interaction_test_app(0, 0);
     let (config_store, _) =
@@ -14401,32 +14581,32 @@ fn settings_remote_add_and_edit_stage_exact_single_host_cli_arguments() {
             redact_content: false,
         } if ssh_host == "new-box" && agent_executable == "/opt/codex-usage-monit"
     ));
-    let mut command = Command::new("codex-usage-monit");
-    append_remote_ui_action_args(&mut command, request);
-    let args = command
-        .get_args()
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
+    let persisted = config_store
+        .change_host(
+            request.host_id.clone(),
+            request.kind.host_change().unwrap(),
+            Some(revision),
+        )
+        .unwrap();
+    let host = persisted.host("new_host").unwrap();
+    assert_eq!(host.ssh_host(), "new-box");
+    assert_eq!(host.agent_executable(), "/opt/codex-usage-monit");
+    assert!(!host.redact_content());
     assert_eq!(
-        args,
-        vec![
-            "remote".to_owned(),
-            "add".to_owned(),
-            "new_host".to_owned(),
-            "--expected-revision".to_owned(),
-            revision.to_string(),
-            "--ssh-host".to_owned(),
-            "new-box".to_owned(),
-            "--agent-executable".to_owned(),
-            "/opt/codex-usage-monit".to_owned(),
-            "--redact-content".to_owned(),
-            "false".to_owned(),
-        ]
+        config_store
+            .change_host(
+                request.host_id.clone(),
+                request.kind.host_change().unwrap(),
+                Some(revision)
+            )
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
     );
-    assert!(!args.iter().any(|argument| argument == "--all"));
 
     app.pending_remote_action = None;
     app.remote_action_running = None;
+    reload_remote_sources_and_settle(&mut app);
     app.begin_selected_remote_edit();
     let editor = app.remote_editor.as_ref().unwrap();
     assert_eq!(editor.mode, RemoteEditorMode::Edit);
@@ -14444,6 +14624,16 @@ fn settings_remote_add_and_edit_stage_exact_single_host_cli_arguments() {
             ..
         } if ssh_host == "dev-box" && agent_executable == DEFAULT_REMOTE_AGENT_EXECUTABLE
     ));
+    let edit = app.pending_remote_action.as_ref().unwrap();
+    let after_edit = config_store
+        .change_host(
+            edit.host_id.clone(),
+            edit.kind.host_change().unwrap(),
+            Some(edit.config_revision),
+        )
+        .unwrap();
+    assert_eq!(after_edit.config_revision(), persisted.config_revision());
+    assert_eq!(after_edit.host("new_host"), Some(host));
 }
 
 #[test]
@@ -14926,13 +15116,10 @@ fn remote_ui_action_error_details_are_not_written_to_trace() {
         config_revision: 1,
     };
     let detail = "command failed (exit 1): private-key-path private-ssh-diagnostic";
-    let result = trace_remote_ui_action(
-        &request,
-        &trace,
-        &RemoteActionCancellation::default(),
-        || Err(detail.to_owned()),
-    );
-    assert_eq!(result.unwrap_err(), detail);
+    let result = trace_remote_ui_action(&request, &trace, || {
+        Err(RemoteUiActionError::Helper(detail.to_owned()))
+    });
+    assert_eq!(result.unwrap_err().detail(), detail);
     trace.finish();
     let contents = std::fs::read_to_string(&trace_path).unwrap();
     assert!(contents.contains("command_failed"));
@@ -15547,7 +15734,7 @@ fn remote_config_busy_reload_keeps_snapshot_and_retries_without_blocking_actions
     assert!(app.remote_config_retry_not_before.is_some());
     assert_eq!(
         validate_remote_ui_action_config(&config_store, &request),
-        Err("remote config busy".to_owned())
+        Err(RemoteUiActionError::ConfigBusy)
     );
 
     drop(holder);
