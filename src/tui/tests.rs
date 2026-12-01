@@ -1873,6 +1873,7 @@ fn interaction_test_app(task_count: usize, turns_per_task: usize) -> App {
                 ..TokenUsage::default()
             },
             turn_count: turns_per_task,
+            estimated_output_speed_with_subagents: None,
             window_token_usage: TokenUsage::default(),
             local_token_share_percent: 0.0,
             estimated_quota_percent: 0.0,
@@ -1894,6 +1895,8 @@ fn interaction_test_app(task_count: usize, turns_per_task: usize) -> App {
                 started_at: Some(now - SignedDuration::seconds(turn_index as i64 + 2)),
                 completed_at: Some(now - SignedDuration::seconds(turn_index as i64)),
                 duration_ms: Some(2_000),
+                estimated_output_speed: None,
+                estimated_output_speed_with_subagents: None,
                 status: TurnStatus::Completed,
                 token_usage: TokenUsage {
                     unclassified_tokens: 0,
@@ -16871,6 +16874,7 @@ fn renders_all_views_at_common_terminal_sizes() {
                     ..TokenUsage::default()
                 },
                 turn_count: 1,
+                estimated_output_speed_with_subagents: None,
                 window_token_usage: TokenUsage {
                     total_tokens: 42,
                     ..TokenUsage::default()
@@ -16890,6 +16894,8 @@ fn renders_all_views_at_common_terminal_sizes() {
                 started_at: Some(now),
                 completed_at: Some(now),
                 duration_ms: Some(1),
+                estimated_output_speed: None,
+                estimated_output_speed_with_subagents: None,
                 status: crate::domain::TurnStatus::Completed,
                 token_usage: TokenUsage {
                     total_tokens: 42,

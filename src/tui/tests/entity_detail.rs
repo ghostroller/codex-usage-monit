@@ -1,6 +1,7 @@
 use super::super::entity_detail::DetailNode;
 use super::testkit::{TuiHarness, gallery_directory};
 use super::*;
+use crate::domain::EstimatedOutputSpeed;
 
 const SIZES: [(u16, u16); 4] = [(120, 40), (80, 24), (60, 24), (32, 14)];
 const MESSAGE_PREVIEW_SECTION: &str = "snapshot.message-preview";
@@ -3300,6 +3301,115 @@ fn entity_detail_turn_shows_exact_token_components_and_api_pricing_coverage() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn entity_detail_shows_estimated_turn_output_speed_when_available() {
+    for (width, height) in [(80, 24), (32, 14)] {
+        let mut harness = detail_harness(width, height, Theme::Dark);
+        let completed_at = harness.app.snapshot.as_of;
+        let turn = &mut harness.app.snapshot.turns[0];
+        turn.started_at = Some(completed_at - SignedDuration::milliseconds(12_345));
+        turn.duration_ms = Some(12_345);
+        turn.token_usage = TokenUsage {
+            output_tokens: 640,
+            total_tokens: 640,
+            ..TokenUsage::default()
+        };
+        turn.estimated_output_speed = EstimatedOutputSpeed::new(512, 6_000, 2);
+        harness.app.local_snapshot.tasks.clear();
+        harness.app.focus_turns();
+        harness.render();
+        open(&mut harness);
+        let content = popup_text(&harness.app);
+        assert!(content.contains("Duration: 12345 ms"));
+        assert!(content.contains("Estimated output speed: ≈ 85.3 tok/s (2 requests)"));
+        scroll_to_body_marker(&mut harness, "85.3 tok/s");
+
+        harness.key(KeyCode::Esc);
+        harness.app.snapshot.turns[0].estimated_output_speed = None;
+        harness.render();
+        open(&mut harness);
+        assert!(popup_text(&harness.app).contains("Estimated output speed: unavailable"));
+    }
+}
+
+#[test]
+fn entity_detail_uses_exact_local_turn_for_combined_output_speed() {
+    const COMBINED_LABEL: &str = "Combined output speed (incl. subagents)";
+    let mut harness = detail_harness(80, 24, Theme::Dark);
+    harness.app.local_snapshot.turns[0].estimated_output_speed_with_subagents =
+        EstimatedOutputSpeed::new(1_500, 8_000, 4);
+    let turn = &mut harness.app.snapshot.turns[0];
+    let local_turn_id = turn.turn_id.clone();
+    turn.estimated_output_speed = EstimatedOutputSpeed::new(800, 8_000, 2);
+    turn.estimated_output_speed_with_subagents = EstimatedOutputSpeed::new(4_000, 8_000, 4);
+    harness.app.focus_turns();
+    harness.render();
+    open(&mut harness);
+    let content = popup_text(&harness.app);
+    assert!(content.contains("Estimated output speed: ≈ 100.0 tok/s (2 requests)"));
+    assert!(content.contains(&format!("{COMBINED_LABEL}: ≈ 187.5 tok/s (4 requests)")));
+    scroll_to_body_marker(&mut harness, "187.5 tok/s");
+
+    harness.key(KeyCode::Esc);
+    harness.app.snapshot.turns[0].turn_id = "replica-turn".to_owned();
+    harness.render();
+    open(&mut harness);
+    assert!(!popup_text(&harness.app).contains(COMBINED_LABEL));
+
+    harness.key(KeyCode::Esc);
+    harness.app.snapshot.turns[0].turn_id = local_turn_id;
+    harness.app.snapshot.tasks[0].source = Some("remote:replica".to_owned());
+    harness.render();
+    open(&mut harness);
+    assert!(!popup_text(&harness.app).contains(COMBINED_LABEL));
+}
+
+#[test]
+fn entity_detail_weights_session_output_speed_using_own_local_turns() {
+    const COMBINED_LABEL: &str = "Combined output speed (incl. subagents)";
+    let mut harness = detail_harness(80, 24, Theme::Dark);
+    let app = &mut harness.app;
+    let owner = app.snapshot.tasks[0].thread_id.clone();
+    app.local_snapshot.tasks[1].parent_thread_id = Some(owner.clone());
+    app.local_snapshot.tasks[1].source = Some("subagent".to_owned());
+    app.snapshot.tasks[1].parent_thread_id = Some(owner);
+    app.snapshot.tasks[1].source = Some("subagent".to_owned());
+    let own_turns = &mut app.local_snapshot.turns[..2];
+    own_turns[0].estimated_output_speed = EstimatedOutputSpeed::new(480, 5_000, 2);
+    own_turns[1].estimated_output_speed = EstimatedOutputSpeed::new(320, 3_000, 1);
+    app.local_snapshot.turns[2].estimated_output_speed = EstimatedOutputSpeed::new(999, 1_000, 1);
+    app.snapshot.turns.clone_from(&app.local_snapshot.turns);
+
+    let mut merged_turn = app.snapshot.turns[0].clone();
+    merged_turn.turn_id = "replica-turn".into();
+    merged_turn.estimated_output_speed = EstimatedOutputSpeed::new(3_000, 1_000, 1);
+    app.snapshot.turns.push(merged_turn);
+    app.snapshot.tasks[0].estimated_output_speed_with_subagents =
+        EstimatedOutputSpeed::new(4_000, 1_000, 4);
+    harness.render();
+    open(&mut harness);
+    assert!(
+        popup_text(&harness.app).contains("Estimated output speed: ≈ 100.0 tok/s (3 requests)")
+    );
+    assert!(!popup_text(&harness.app).contains(COMBINED_LABEL));
+
+    harness.key(KeyCode::Esc);
+    harness.app.local_snapshot.tasks[0].estimated_output_speed_with_subagents =
+        EstimatedOutputSpeed::new(1_799, 8_000, 4);
+    harness.render();
+    open(&mut harness);
+    let content = popup_text(&harness.app);
+    assert!(content.contains("Estimated output speed: ≈ 100.0 tok/s (3 requests)"));
+    assert!(content.contains(&format!("{COMBINED_LABEL}: ≈ 224.9 tok/s (4 requests)")));
+
+    harness.key(KeyCode::Esc);
+    harness.app.snapshot.tasks[0].source = Some("remote:replica".to_owned());
+    harness.render();
+    open(&mut harness);
+    assert!(popup_text(&harness.app).contains("Estimated output speed: unavailable"));
+    assert!(!popup_text(&harness.app).contains(COMBINED_LABEL));
 }
 
 #[test]

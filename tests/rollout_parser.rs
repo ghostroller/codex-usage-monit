@@ -6,7 +6,7 @@ use codex_usage_monit::config::CollectConfig;
 use codex_usage_monit::domain::{
     AgentInteractionKind, Confidence, Provenance, TaskRecord, TaskStatus, TokenUsage, TurnStatus,
 };
-use codex_usage_monit::rollout::scan_rollouts;
+use codex_usage_monit::rollout::{RolloutCache, scan_rollouts};
 use codex_usage_monit::time::{Duration as SignedDuration, UtcTimestamp};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1005,6 +1005,292 @@ fn preserves_exact_per_request_usage_and_cache_write_fields() {
 }
 
 #[test]
+fn estimated_output_speed_weights_native_requests_without_tool_wait_or_usage_mirrors() {
+    let temp = TempDir::new().unwrap();
+    let started_at = UtcTimestamp::now();
+    let record = |elapsed_ms, kind: &str, payload: Value| {
+        json!({
+            "timestamp": timestamp(started_at + SignedDuration::milliseconds(elapsed_ms)),
+            "type": kind,
+            "payload": payload
+        })
+    };
+    let first_usage = usage(100, 0, 400, 100, 500);
+    let second_usage = usage(120, 0, 900, 200, 1_020);
+    let turn_usage = usage(220, 0, 1_300, 300, 1_520);
+    let next_usage = usage(80, 0, 250, 0, 330);
+    write_jsonl(
+        &temp.path().join("sessions/rollout-output-speed.jsonl"),
+        &[
+            record(0, "session_meta", json!({"id": "speed-thread"})),
+            record(
+                0,
+                "event_msg",
+                json!({"type": "task_started", "turn_id": "timed-turn"}),
+            ),
+            record(
+                0,
+                "response_item",
+                json!({"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "Read the file"}
+                ]}),
+            ),
+            record(
+                2_000,
+                "response_item",
+                json!({"type": "function_call", "name": "exec_command", "call_id": "call-read"}),
+            ),
+            record(
+                2_000,
+                "token_usage_record",
+                json!({"thread_id": "speed-thread", "turn_id": "timed-turn",
+                    "response_id": "resp-one", "usage": first_usage, "turn_token_usage": first_usage}),
+            ),
+            record(
+                90_000,
+                "response_item",
+                json!({"type": "function_call_output", "call_id": "call-read", "output": "result"}),
+            ),
+            record(
+                90_000,
+                "event_msg",
+                json!({"type": "token_count", "info": {"total_token_usage": first_usage,
+                    "last_token_usage": first_usage}}),
+            ),
+            record(
+                93_000,
+                "response_item",
+                json!({"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "Finished"}
+                ]}),
+            ),
+            record(
+                93_000,
+                "token_usage_record",
+                json!({"thread_id": "speed-thread", "turn_id": "timed-turn",
+                    "response_id": "resp-two", "usage": second_usage, "turn_token_usage": turn_usage}),
+            ),
+            record(
+                94_000,
+                "event_msg",
+                json!({"type": "token_count", "info": {"total_token_usage": turn_usage,
+                    "last_token_usage": second_usage}}),
+            ),
+            record(
+                95_000,
+                "event_msg",
+                json!({"type": "task_complete", "turn_id": "timed-turn", "duration_ms": 95_000}),
+            ),
+            record(
+                96_000,
+                "event_msg",
+                json!({"type": "task_started", "turn_id": "untimed-turn"}),
+            ),
+            record(
+                97_500,
+                "token_usage_record",
+                json!({"thread_id": "speed-thread", "turn_id": "untimed-turn",
+                    "response_id": "resp-three", "usage": next_usage, "turn_token_usage": next_usage}),
+            ),
+            record(
+                98_000,
+                "event_msg",
+                json!({"type": "task_complete", "turn_id": "untimed-turn", "duration_ms": 2_000}),
+            ),
+        ],
+        false,
+    );
+
+    let dataset = scan_rollouts(
+        &config(temp.path()),
+        started_at + SignedDuration::seconds(100),
+    )
+    .unwrap();
+    assert_eq!(dataset.calls.len(), 3);
+
+    let timed = dataset
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == "timed-turn")
+        .unwrap();
+    assert_eq!(timed.duration_ms, Some(95_000));
+    assert_eq!(timed.token_usage.output_tokens, 1_300);
+    let speed = timed.estimated_output_speed.unwrap();
+    assert_eq!(speed.request_count, 2);
+    assert_eq!(speed.output_tokens, 1_300);
+    assert_eq!(speed.duration_ms, 5_000);
+    assert_eq!(speed.tokens_per_second, 260.0);
+
+    let untimed = dataset
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == "untimed-turn")
+        .unwrap();
+    assert_eq!(untimed.duration_ms, Some(2_000));
+    assert_eq!(untimed.token_usage.output_tokens, 250);
+    assert!(untimed.estimated_output_speed.is_none());
+}
+
+#[test]
+fn inter_agent_delivery_invalidates_an_unproven_request_window_only() {
+    let temp = TempDir::new().unwrap();
+    let started_at = UtcTimestamp::now();
+    let at = |seconds| started_at + SignedDuration::seconds(seconds);
+    let record = |seconds, kind: &str, payload: Value| json!({"timestamp": timestamp(at(seconds)), "type": kind, "payload": payload});
+    let request = |seconds, response: &str, output| {
+        record(
+            seconds,
+            "token_usage_record",
+            json!({"thread_id": "agent-thread",
+            "turn_id": "agent-turn", "response_id": response,
+            "usage": usage(100, 0, output, 10, 100 + output)}),
+        )
+    };
+    let mut records = vec![
+        record(0, "session_meta", json!({"id": "agent-thread"})),
+        record(
+            0,
+            "event_msg",
+            json!({"type": "task_started", "turn_id": "agent-turn"}),
+        ),
+        record(
+            0,
+            "turn_context",
+            json!({"turn_id": "agent-turn", "model": "gpt-5.4"}),
+        ),
+        record(
+            2,
+            "response_item",
+            json!({"type": "function_call", "name": "exec_command",
+            "call_id": "command"}),
+        ),
+        request(2, "first", 400),
+        record(
+            3,
+            "response_item",
+            json!({"type": "function_call_output",
+            "call_id": "command", "output": "Finished"}),
+        ),
+        request(12, "uncertain", 800),
+        record(
+            14,
+            "response_item",
+            json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "Continue"}]}),
+        ),
+        request(16, "recovered", 600),
+        record(
+            17,
+            "event_msg",
+            json!({"type": "task_complete", "turn_id": "agent-turn"}),
+        ),
+    ];
+    let path = temp
+        .path()
+        .join("sessions/rollout-inter-agent-timing.jsonl");
+    write_jsonl(&path, &records, false);
+    let dataset = scan_rollouts(&config(temp.path()), at(17)).unwrap();
+    assert_eq!(
+        dataset.turns[0]
+            .estimated_output_speed
+            .unwrap()
+            .request_count,
+        3
+    );
+
+    records.insert(
+        6,
+        record(
+            10,
+            "inter_agent_communication_metadata",
+            json!({"trigger_turn": false}),
+        ),
+    );
+    write_jsonl(&path, &records, false);
+    let dataset = scan_rollouts(&config(temp.path()), at(17)).unwrap();
+    assert_eq!(dataset.calls.len(), 3);
+    let turn = &dataset.turns[0];
+    assert_eq!(turn.token_usage.output_tokens, 1_800);
+    let speed = turn.estimated_output_speed.unwrap();
+    assert_eq!(speed.output_tokens, 1_000);
+    assert_eq!(speed.duration_ms, 4_000);
+    assert_eq!(speed.request_count, 2);
+    assert_eq!(speed.tokens_per_second, 250.0);
+}
+
+#[test]
+fn estimated_output_speed_excludes_tool_wait_before_a_legacy_counter_is_written() {
+    let temp = TempDir::new().unwrap();
+    let started_at = UtcTimestamp::now();
+    let request_started_at = started_at + SignedDuration::seconds(5);
+    let response_at = request_started_at + SignedDuration::seconds(2);
+    let tool_finished_at = response_at + SignedDuration::seconds(20);
+    let turn_completed_at = response_at + SignedDuration::seconds(30);
+    let request_usage = usage(100, 0, 400, 50, 500);
+    let path = temp
+        .path()
+        .join("sessions/rollout-legacy-output-speed.jsonl");
+    let mut records = [
+        json!({
+            "timestamp": timestamp(started_at),
+            "type": "session_meta",
+            "payload": {"id": "legacy-speed-thread"}
+        }),
+        json!({
+            "timestamp": timestamp(started_at),
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "legacy-turn"}
+        }),
+        json!({
+            "timestamp": timestamp(request_started_at),
+            "type": "turn_context",
+            "payload": {"turn_id": "legacy-turn", "model": "gpt-5.4"}
+        }),
+        json!({
+            "timestamp": timestamp(response_at),
+            "type": "response_item",
+            "payload": {"type": "function_call", "name": "exec_command",
+                "call_id": "legacy-command", "arguments": "{}"}
+        }),
+        json!({
+            "timestamp": timestamp(tool_finished_at),
+            "type": "response_item",
+            "payload": {"type": "function_call_output",
+                "call_id": "legacy-command", "output": "Finished"}
+        }),
+        json!({
+            "timestamp": timestamp(tool_finished_at),
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage": request_usage,
+                "last_token_usage": request_usage}}
+        }),
+        json!({
+            "timestamp": timestamp(turn_completed_at),
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "legacy-turn"}
+        }),
+    ];
+    write_jsonl(&path, &records, false);
+
+    let dataset = scan_rollouts(&config(temp.path()), turn_completed_at).unwrap();
+    let turn = &dataset.turns[0];
+    assert_eq!(turn.duration_ms, Some(37_000));
+    let speed = turn.estimated_output_speed.unwrap();
+    assert_eq!(speed.output_tokens, 400);
+    assert_eq!(speed.duration_ms, 2_000);
+    assert_eq!(speed.request_count, 1);
+    assert_eq!(speed.tokens_per_second, 200.0);
+
+    records[5]["timestamp"] = json!(timestamp(
+        tool_finished_at + SignedDuration::milliseconds(101)
+    ));
+    write_jsonl(&path, &records, false);
+    let dataset = scan_rollouts(&config(temp.path()), turn_completed_at).unwrap();
+    assert_eq!(dataset.turns[0].token_usage.output_tokens, 400);
+    assert!(dataset.turns[0].estimated_output_speed.is_none());
+}
+
+#[test]
 fn does_not_treat_a_mismatched_last_sample_as_one_request() {
     let temp = TempDir::new().unwrap();
     let now = UtcTimestamp::now();
@@ -1913,6 +2199,389 @@ fn joins_exact_spawn_and_interacted_agent_activity_to_parent_turns() {
     redacted.redact_content = true;
     let redacted = scan_rollouts(&redacted, now).unwrap();
     assert_eq!(redacted.agent_interactions, dataset.agent_interactions);
+}
+
+#[test]
+fn collaborative_output_speed_unions_parallel_local_request_windows() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |seconds| now + SignedDuration::seconds(seconds);
+    let record = |seconds, kind: &str, payload: Value| json!({"timestamp": timestamp(at(seconds)), "type": kind, "payload": payload});
+    let event = |seconds, payload| record(seconds, "event_msg", payload);
+    let start = |seconds, turn: &str| {
+        [
+            event(
+                seconds,
+                json!({"type": "task_started", "turn_id": turn,
+                "started_at": timestamp(at(seconds))}),
+            ),
+            record(
+                seconds,
+                "turn_context",
+                json!({"turn_id": turn, "model": "gpt-5.4"}),
+            ),
+        ]
+    };
+    let complete =
+        |seconds, turn: &str| event(seconds, json!({"type": "task_complete", "turn_id": turn}));
+    let spawn = |seconds, turn: &str, call: &str| {
+        record(
+            seconds,
+            "response_item",
+            json!({"type": "function_call", "name": "spawn_agent",
+            "call_id": call, "internal_chat_message_metadata_passthrough": {"turn_id": turn}}),
+        )
+    };
+    let spawned = |seconds, call: &str, child: &str| {
+        event(
+            seconds,
+            json!({"type": "sub_agent_activity", "kind": "started", "event_id": call,
+            "agent_thread_id": child, "occurred_at_ms": at(seconds).timestamp_millis()}),
+        )
+    };
+    let request = |seconds, thread: &str, turn: &str, response: &str, tokens| {
+        record(
+            seconds,
+            "token_usage_record",
+            json!({"thread_id": thread, "turn_id": turn,
+            "response_id": response, "usage": usage(30, 0, tokens, 5, 30 + tokens)}),
+        )
+    };
+
+    let root_turn = "root-turn";
+    let child_turn = "child-turn";
+    let leaf_turn = "leaf-turn";
+    let fork_turn = "fork-turn";
+    let mut root = vec![record(0, "session_meta", json!({"id": "root"}))];
+    root.extend(start(0, root_turn));
+    root.extend([
+        spawn(1, root_turn, "spawn-child"),
+        spawned(2, "spawn-child", "child"),
+        spawned(2, "spawn-child", "child"),
+        request(4, "root", root_turn, "root-first", 400),
+        event(
+            4,
+            json!({"type": "token_count", "info": {
+                "last_token_usage": usage(30, 0, 400, 5, 430),
+                "total_token_usage": usage(30, 0, 400, 5, 430)
+            }}),
+        ),
+        record(
+            10,
+            "response_item",
+            json!({"type": "function_call_output",
+            "call_id": "spawn-child", "output": "Child started"}),
+        ),
+        request(12, "root", root_turn, "root-second", 250),
+        complete(15, root_turn),
+    ]);
+    write_jsonl(
+        &temp.path().join("sessions/rollout-root.jsonl"),
+        &root,
+        false,
+    );
+
+    let mut child = vec![record(
+        2,
+        "session_meta",
+        json!({
+            "id": "child", "timestamp": timestamp(at(2)), "thread_source": "subagent",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": "root", "agent_role": null}}}
+        }),
+    )];
+    child.extend(start(2, child_turn));
+    child.extend([
+        spawn(5, child_turn, "spawn-leaf"),
+        request(6, "child", child_turn, "child-first", 450),
+        spawned(8, "spawn-leaf", "leaf"),
+        complete(9, child_turn),
+    ]);
+    write_jsonl(
+        &temp.path().join("sessions/rollout-child.jsonl"),
+        &child,
+        false,
+    );
+
+    // The locally observed call and activity prove the edge without child metadata.
+    let mut leaf = vec![record(8, "session_meta", json!({"id": "leaf"}))];
+    leaf.extend(start(8, leaf_turn));
+    leaf.extend([
+        request(9, "leaf", leaf_turn, "leaf-first", 250),
+        complete(9, leaf_turn),
+    ]);
+    write_jsonl(
+        &temp.path().join("sessions/rollout-leaf.jsonl"),
+        &leaf,
+        false,
+    );
+
+    let mut fork = vec![record(
+        13,
+        "session_meta",
+        json!({
+            "id": "fork", "timestamp": timestamp(at(13)), "source": "vscode", "forked_from_id": "root"
+        }),
+    )];
+    fork.extend(start(13, fork_turn));
+    fork.extend([
+        request(15, "fork", fork_turn, "fork-first", 700),
+        complete(15, fork_turn),
+    ]);
+    write_jsonl(
+        &temp.path().join("sessions/rollout-fork.jsonl"),
+        &fork,
+        false,
+    );
+
+    let dataset = scan_rollouts(&config(temp.path()), at(16)).unwrap();
+    assert_eq!(dataset.calls.len(), 5);
+    assert_eq!(dataset.agent_interactions.len(), 2);
+    let task = |thread: &str| {
+        dataset
+            .tasks
+            .iter()
+            .find(|task| task.thread_id == thread)
+            .unwrap()
+    };
+    let own = |turn: &str| {
+        dataset
+            .turns
+            .iter()
+            .find(|record| record.turn_id == turn)
+            .unwrap()
+            .estimated_output_speed
+            .unwrap()
+    };
+    for (turn_id, output, duration, count) in [
+        (root_turn, 650, 6_000, 2),
+        (child_turn, 450, 4_000, 1),
+        (leaf_turn, 250, 1_000, 1),
+        (fork_turn, 700, 2_000, 1),
+    ] {
+        let speed = own(turn_id);
+        assert_eq!(
+            (speed.output_tokens, speed.duration_ms, speed.request_count),
+            (output, duration, count)
+        );
+    }
+    let root_speed = task("root").estimated_output_speed_with_subagents.unwrap();
+    assert_eq!(root_speed.output_tokens, 1_350);
+    assert_eq!(root_speed.duration_ms, 9_000);
+    assert_eq!(root_speed.request_count, 4);
+    assert_eq!(root_speed.tokens_per_second, 150.0);
+
+    let child_speed = task("child").estimated_output_speed_with_subagents.unwrap();
+    assert_eq!(child_speed.output_tokens, 700);
+    assert_eq!(child_speed.duration_ms, 5_000);
+    assert_eq!(child_speed.request_count, 2);
+    assert_eq!(child_speed.tokens_per_second, 140.0);
+    assert!(task("leaf").estimated_output_speed_with_subagents.is_none());
+    assert!(task("fork").estimated_output_speed_with_subagents.is_none());
+}
+
+#[test]
+fn collaborative_turn_output_speed_tracks_only_attributed_child_turns() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |seconds| now + SignedDuration::seconds(seconds);
+    let record = |seconds, kind: &str, payload: Value| json!({"timestamp": timestamp(at(seconds)), "type": kind, "payload": payload});
+    let event = |seconds, payload| record(seconds, "event_msg", payload);
+    let start = |seconds, turn: &str, parent_turn: Option<&str>| {
+        let root_turn = parent_turn.unwrap_or(turn);
+        [
+            event(
+                seconds,
+                json!({"type": "task_started", "turn_id": turn, "root_turn_id": root_turn,
+                "started_at": timestamp(at(seconds)), "turn_attribution": {
+                    "turn_id": turn, "parent_turn_id": parent_turn, "root_turn_id": root_turn,
+                    "initiating_agent_path": parent_turn.map(|_| "/root"), "turn_trigger": "composer"
+                }}),
+            ),
+            record(
+                seconds,
+                "turn_context",
+                json!({"turn_id": turn, "model": "gpt-5.4"}),
+            ),
+        ]
+    };
+    let request = |seconds, thread: &str, turn: &str, root_turn: &str, output| {
+        record(
+            seconds,
+            "token_usage_record",
+            json!({"thread_id": thread, "session_id": "scope-root", "turn_id": turn,
+                "root_turn_id": root_turn, "response_id": format!("response-{turn}"),
+                "usage": usage(100, 0, output, 10, 100 + output)}),
+        )
+    };
+    let complete =
+        |seconds, turn: &str| event(seconds, json!({"type": "task_complete", "turn_id": turn}));
+    let interaction = |turn: &str, call: &str, name: &str, kind: &str, called, delivered| {
+        [
+            record(
+                called,
+                "response_item",
+                json!({"type": "function_call", "name": name, "call_id": call,
+                    "internal_chat_message_metadata_passthrough": {"turn_id": turn}}),
+            ),
+            event(
+                delivered,
+                json!({"type": "item_completed", "thread_id": "scope-root", "turn_id": turn,
+                    "started_at_ms": at(called).timestamp_millis(),
+                    "completed_at_ms": at(delivered).timestamp_millis(),
+                    "item": {"type": "SubAgentActivity", "id": call, "kind": kind,
+                        "agent_thread_id": "scope-child", "agent_path": "/root/worker"}}),
+            ),
+        ]
+    };
+
+    let init = "root-initial";
+    let followup = "root-followup";
+    let child_init = "child-initial";
+    let child_followup = "child-followup";
+    let unassigned = "child-unassigned";
+    let contradictory = "child-contradictory";
+    let mut root_records = vec![record(
+        0,
+        "session_meta",
+        json!({"id": "scope-root", "agent_path": "/root"}),
+    )];
+    root_records.extend(start(0, init, None));
+    root_records.extend(interaction(
+        init,
+        "spawn-call",
+        "spawn_agent",
+        "started",
+        1,
+        2,
+    ));
+    root_records.extend([request(4, "scope-root", init, init, 300), complete(5, init)]);
+    root_records.extend(start(15, followup, None));
+    root_records.extend(interaction(
+        followup,
+        "followup-call",
+        "followup_task",
+        "interacted",
+        16,
+        17,
+    ));
+    root_records.extend([
+        request(19, "scope-root", followup, followup, 300),
+        complete(30, followup),
+    ]);
+    write_jsonl(
+        &temp.path().join("sessions/rollout-scope-root.jsonl"),
+        &root_records,
+        false,
+    );
+
+    let mut child_records = vec![record(
+        2,
+        "session_meta",
+        json!({
+            "id": "scope-child", "timestamp": timestamp(at(2)), "agent_path": "/root/worker",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": "scope-root", "agent_role": null}}}
+        }),
+    )];
+    child_records.extend(start(2, child_init, Some(init)));
+    child_records.extend([
+        request(6, "scope-child", child_init, init, 300),
+        complete(6, child_init),
+    ]);
+    child_records.extend(start(17, child_followup, Some(followup)));
+    child_records.extend([
+        request(21, "scope-child", child_followup, followup, 450),
+        complete(21, child_followup),
+    ]);
+    // This child work happens while the second parent turn is still open, but
+    // its own root and absence of a parent record establish no delegation.
+    child_records.extend(start(22, unassigned, None));
+    child_records.extend([
+        request(24, "scope-child", unassigned, unassigned, 900),
+        complete(24, unassigned),
+    ]);
+    let [mut contradictory_start, contradictory_context] = start(25, contradictory, Some(followup));
+    contradictory_start["payload"]["root_turn_id"] = json!(init);
+    contradictory_start["payload"]["turn_attribution"]["root_turn_id"] = json!(init);
+    child_records.extend([
+        contradictory_start,
+        contradictory_context,
+        request(27, "scope-child", contradictory, init, 700),
+        complete(27, contradictory),
+    ]);
+    // A later copy disagrees with the original attribution for this turn.
+    let replay_conflict = "child-conflicting-replay";
+    child_records.extend(start(28, replay_conflict, Some(followup)));
+    let [mut conflicting_start, _] = start(31, replay_conflict, Some(followup));
+    conflicting_start["payload"]["turn_attribution"]["root_turn_id"] = json!(init);
+    child_records.extend([
+        request(30, "scope-child", replay_conflict, followup, 800),
+        complete(30, replay_conflict),
+        conflicting_start,
+    ]);
+    write_jsonl(
+        &temp.path().join("sessions/rollout-scope-child.jsonl"),
+        &child_records,
+        false,
+    );
+
+    let mut config = config(temp.path());
+    config.rollout_cache_dir = Some(temp.path().join("cache"));
+    let dataset = scan_rollouts(&config, at(32)).unwrap();
+    let mut reopened = RolloutCache::new();
+    let cached = reopened.scan(&config, at(32)).unwrap();
+    assert_eq!(reopened.last_refresh().disk_exact_reused_files, 2);
+    assert_eq!(cached.turns, dataset.turns);
+    assert_eq!(dataset.calls.len(), 7);
+    let turn = |id: &str| {
+        dataset
+            .turns
+            .iter()
+            .find(|turn| turn.turn_id == id)
+            .unwrap()
+    };
+    let initial_speed = turn(init).estimated_output_speed_with_subagents.unwrap();
+    assert_eq!(initial_speed.output_tokens, 600);
+    assert_eq!(initial_speed.duration_ms, 6_000);
+    assert_eq!(initial_speed.request_count, 2);
+    assert_eq!(initial_speed.tokens_per_second, 100.0);
+
+    let followup_speed = turn(followup)
+        .estimated_output_speed_with_subagents
+        .unwrap();
+    assert_eq!(followup_speed.output_tokens, 750);
+    assert_eq!(followup_speed.duration_ms, 6_000);
+    assert_eq!(followup_speed.request_count, 2);
+    assert_eq!(followup_speed.tokens_per_second, 125.0);
+    assert_eq!(
+        turn(followup).estimated_output_speed.unwrap().output_tokens,
+        300
+    );
+    assert_eq!(
+        turn(unassigned)
+            .estimated_output_speed
+            .unwrap()
+            .output_tokens,
+        900
+    );
+    assert_eq!(
+        turn(contradictory)
+            .estimated_output_speed
+            .unwrap()
+            .output_tokens,
+        700
+    );
+    assert_eq!(
+        turn(replay_conflict)
+            .estimated_output_speed
+            .unwrap()
+            .output_tokens,
+        800
+    );
+    assert!(
+        turn(unassigned)
+            .estimated_output_speed_with_subagents
+            .is_none()
+    );
 }
 
 #[test]

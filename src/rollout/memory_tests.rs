@@ -357,6 +357,7 @@ fn rollout_memory_chunk_boundary_keeps_global_counter_indices_and_baseline_cow_l
         timestamp: at,
         turn_id: "turn".into(),
         started_at: None,
+        causality: None,
     });
     for _ in 1..255 {
         events.push(ParsedEvent::Activity { timestamp: at });
@@ -368,6 +369,7 @@ fn rollout_memory_chunk_boundary_keeps_global_counter_indices_and_baseline_cow_l
     };
     events.push(ParsedEvent::RequestUsage(Box::new(RequestUsageEvent {
         timestamp: at,
+        has_explicit_timestamp: true,
         turn_id: "turn".into(),
         response_id: "request".into(),
         usage,
@@ -375,6 +377,7 @@ fn rollout_memory_chunk_boundary_keeps_global_counter_indices_and_baseline_cow_l
     })));
     events.push(ParsedEvent::TokenCount(Box::new(TokenCountEvent {
         timestamp: at,
+        has_explicit_timestamp: true,
         line_number: 257,
         total_usage: Some(usage),
         last_usage: Some(usage),
@@ -431,6 +434,7 @@ fn rollout_memory_shared_prefix_comparison_retains_float_value_semantics() {
     let mut events = ParsedEvents::default();
     events.push(ParsedEvent::TokenCount(Box::new(TokenCountEvent {
         timestamp: at,
+        has_explicit_timestamp: true,
         line_number: 1,
         total_usage: None,
         last_usage: None,

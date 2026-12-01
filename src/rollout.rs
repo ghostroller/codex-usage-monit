@@ -31,11 +31,13 @@ mod request_evidence;
 use request_evidence::{deduplicate_native_calls, request_covered_counters};
 mod parsed_events;
 use parsed_events::ParsedEvents;
+mod request_timing;
+use request_timing::{RequestTiming, RequestTimingEvidence, TimingEvidenceKind};
 
 const TURN_MESSAGE_PREVIEW_CHARS: usize = 72;
 const ROLLOUT_CACHE_FORMAT_VERSION: u32 = 3;
 // Bump when the projected event schema or replay semantics change.
-const ROLLOUT_PARSER_REVISION: u32 = 14;
+const ROLLOUT_PARSER_REVISION: u32 = 17;
 // Keep the historical flat namespace as a read-only migration source. The
 // active cache lives below a format/parser generation so an incompatible old
 // entry can neither shadow a current entry nor consume the current budget.
@@ -309,12 +311,21 @@ enum ParsedEvent {
     },
     TurnContext {
         timestamp: UtcTimestamp,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_explicit_timestamp: bool,
         payload: Map<String, Value>,
+    },
+    RequestTiming {
+        timestamp: Option<UtcTimestamp>,
+        turn_id: Option<String>,
+        kind: TimingEvidenceKind,
     },
     TaskStarted {
         timestamp: UtcTimestamp,
         turn_id: String,
         started_at: Option<UtcTimestamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        causality: Option<Box<TurnCausalityEvidence>>,
     },
     TaskComplete {
         timestamp: UtcTimestamp,
@@ -337,6 +348,8 @@ enum ParsedEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RequestUsageEvent {
     timestamp: UtcTimestamp,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_explicit_timestamp: bool,
     turn_id: String,
     response_id: String,
     usage: TokenUsage,
@@ -346,6 +359,8 @@ struct RequestUsageEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct TokenCountEvent {
     timestamp: UtcTimestamp,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_explicit_timestamp: bool,
     line_number: usize,
     total_usage: Option<TokenUsage>,
     #[serde(default)]
@@ -941,6 +956,7 @@ struct ThreadBuilder {
     incomplete_counter_boundary: bool,
     token_usage: TokenUsage,
     turns: HashMap<String, TurnBuilder>,
+    request_timing: Arc<HashMap<String, RequestTimingEvidence>>,
     agent_calls: Vec<AgentCallEvidence>,
     agent_activities: Vec<AgentActivityEvidence>,
 }
@@ -961,6 +977,33 @@ struct AgentActivityEvidence {
     kind: AgentInteractionKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TurnCausality {
+    parent_turn_id: Option<String>,
+    root_turn_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum TurnCausalityEvidence {
+    #[default]
+    Unobserved,
+    Observed(TurnCausality),
+    Conflicting,
+}
+
+impl TurnCausalityEvidence {
+    fn observe(&mut self, causality: &Self) {
+        if *causality == Self::Unobserved {
+            return;
+        }
+        match self {
+            Self::Unobserved => self.clone_from(causality),
+            Self::Observed(_) if *self != *causality => *self = Self::Conflicting,
+            Self::Observed(_) | Self::Conflicting => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct TurnBuilder {
     turn_id: String,
@@ -974,6 +1017,7 @@ struct TurnBuilder {
     duration_ms: Option<u64>,
     status: TurnStatus,
     token_usage: TokenUsage,
+    causality: TurnCausalityEvidence,
 }
 
 /// Scans recent Codex rollout files without reading authentication material.
@@ -4282,7 +4326,8 @@ fn replay_range(parsed: &ParsedFile, as_of: Option<UtcTimestamp>) -> Option<Repl
             event,
             ParsedEvent::ForeignCounterBaseline { .. }
                 | ParsedEvent::ForeignThreadSettingsBaseline { .. }
-        ) {
+        ) || is_undated_request_timing(event)
+        {
             continue;
         }
         match parsed_event_available_at(event) {
@@ -5438,6 +5483,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
         let line_number = parsed.source_lines;
         if status == BoundedLine::TooLong {
             parsed.skipped_lines = parsed.skipped_lines.saturating_add(1);
+            request_timing::push_gap(&mut parsed.events, None);
             push_parsed_warning(
                 &mut parsed,
                 format!(
@@ -5452,6 +5498,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
             Ok(Value::Object(record)) => Value::Object(record),
             Ok(_) => {
                 parsed.skipped_lines = parsed.skipped_lines.saturating_add(1);
+                request_timing::push_gap(&mut parsed.events, None);
                 push_parsed_warning(
                     &mut parsed,
                     format!(
@@ -5463,6 +5510,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
             }
             Err(error) => {
                 parsed.skipped_lines = parsed.skipped_lines.saturating_add(1);
+                request_timing::push_gap(&mut parsed.events, None);
                 push_parsed_warning(
                     &mut parsed,
                     format!(
@@ -5572,6 +5620,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                     // history after their own metadata. It is context, not
                     // activity owned by this file's thread.
                     replaying_foreign_history = true;
+                    request_timing::push_gap(&mut parsed.events, None);
                 }
             }
             continue;
@@ -5639,6 +5688,11 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
         let event_count_before = parsed.events.len();
 
         match record_type {
+            Some("inter_agent_communication" | "inter_agent_communication_metadata") => {
+                // Mail delivery and its trigger flag do not timestamp a model
+                // request. An earlier ready marker cannot span this boundary.
+                request_timing::push_gap(&mut parsed.events, explicit_timestamp);
+            }
             Some("token_usage_record") => {
                 let Some(payload) = object_at(&record, &["payload"]) else {
                     continue;
@@ -5656,6 +5710,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                     usage.has_valid_breakdown().then(|| {
                         ParsedEvent::RequestUsage(Box::new(RequestUsageEvent {
                             timestamp,
+                            has_explicit_timestamp: explicit_timestamp.is_some(),
                             turn_id: turn_id.to_owned(),
                             response_id: response_id.to_owned(),
                             usage,
@@ -5670,6 +5725,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                     parsed.events.push(request);
                 } else {
                     parsed.skipped_lines += 1;
+                    request_timing::push_gap(&mut parsed.events, explicit_timestamp);
                     push_parsed_warning(
                         &mut parsed,
                         format!(
@@ -5683,6 +5739,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                 if let Some(payload) = object_at(&record, &["payload"]) {
                     parsed.events.push(ParsedEvent::TurnContext {
                         timestamp,
+                        has_explicit_timestamp: explicit_timestamp.is_some(),
                         payload: projected_payload(
                             payload,
                             &[
@@ -5744,12 +5801,24 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                             kind,
                         });
                     } else {
-                        cache_event_message(&mut parsed.events, payload, timestamp, line_number);
+                        cache_event_message(
+                            &mut parsed.events,
+                            payload,
+                            timestamp,
+                            explicit_timestamp,
+                            line_number,
+                            thread_id,
+                        );
                     }
                 }
             }
             Some("response_item") => {
                 if let Some(payload) = object_at(&record, &["payload"]) {
+                    if let Some(event) =
+                        request_timing::response_item(payload, explicit_timestamp, thread_id)
+                    {
+                        parsed.events.push(event);
+                    }
                     if let Some((call_id, parent_turn_id, kind)) = response_item_agent_call(payload)
                     {
                         parsed.events.push(ParsedEvent::AgentCall {
@@ -5773,7 +5842,13 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
             }
             _ => {}
         }
-        if parsed.events.len() == event_count_before {
+        let timing_only_without_timestamp = parsed.events.len() == event_count_before + 1
+            && parsed
+                .events
+                .iter()
+                .next_back()
+                .is_some_and(is_undated_request_timing);
+        if parsed.events.len() == event_count_before || timing_only_without_timestamp {
             parsed.events.push(ParsedEvent::Activity { timestamp });
         }
     }
@@ -5847,7 +5922,9 @@ fn cache_event_message(
     events: &mut ParsedEvents,
     payload: &Map<String, Value>,
     timestamp: UtcTimestamp,
+    explicit_timestamp: Option<UtcTimestamp>,
     line_number: usize,
+    owner_thread_id: &str,
 ) {
     let turn_id = || string_field_in(payload, &["turn_id", "turnId"]).map(str::to_owned);
     match string_field_in(payload, &["type"]) {
@@ -5857,6 +5934,7 @@ fn cache_event_message(
             };
             events.push(ParsedEvent::TaskStarted {
                 timestamp,
+                causality: parse_turn_causality(payload, owner_thread_id, &turn_id).map(Box::new),
                 turn_id,
                 started_at: payload
                     .get("started_at")
@@ -5894,6 +5972,14 @@ fn cache_event_message(
                 failed: reason.contains("fail") || reason.contains("error"),
             });
         }
+        Some("stream_error" | "error" | "context_compacted") => {
+            request_timing::push_gap(events, explicit_timestamp);
+        }
+        Some("item_completed") => {
+            if let Some(event) = request_timing::completed_item(payload, explicit_timestamp) {
+                events.push(event);
+            }
+        }
         Some("token_count") => {
             let total_usage = total_token_usage(payload);
             let last_usage = last_token_usage(payload);
@@ -5906,6 +5992,7 @@ fn cache_event_message(
             if total_usage.is_some() || last_usage.is_some() || rate_limits.is_some() {
                 events.push(ParsedEvent::TokenCount(Box::new(TokenCountEvent {
                     timestamp,
+                    has_explicit_timestamp: explicit_timestamp.is_some(),
                     line_number,
                     total_usage,
                     last_usage,
@@ -5915,6 +6002,46 @@ fn cache_event_message(
         }
         _ => {}
     }
+}
+
+fn parse_turn_causality(
+    payload: &Map<String, Value>,
+    owner_thread_id: &str,
+    turn_id: &str,
+) -> Option<TurnCausalityEvidence> {
+    if nonempty_string_field_in(payload, &["thread_id", "threadId"])
+        .is_some_and(|id| id != owner_thread_id)
+    {
+        return None;
+    }
+    let attribution = payload
+        .get("turn_attribution")
+        .or_else(|| payload.get("turnAttribution"))
+        .filter(|value| !value.is_null())?;
+    let Some(attribution) = attribution.as_object() else {
+        return Some(TurnCausalityEvidence::Conflicting);
+    };
+    if nonempty_string_field_in(attribution, &["turn_id", "turnId"]) != Some(turn_id) {
+        return Some(TurnCausalityEvidence::Conflicting);
+    }
+    let parent = nonempty_string_field_in(attribution, &["parent_turn_id", "parentTurnId"]);
+    let root = nonempty_string_field_in(attribution, &["root_turn_id", "rootTurnId"]);
+    let envelope_root = nonempty_string_field_in(payload, &["root_turn_id", "rootTurnId"]);
+    if parent == Some(turn_id)
+        || root
+            .zip(envelope_root)
+            .is_some_and(|(inner, outer)| inner != outer)
+    {
+        return Some(TurnCausalityEvidence::Conflicting);
+    }
+    let root = root.or(envelope_root);
+    if parent.is_some() && root == Some(turn_id) {
+        return Some(TurnCausalityEvidence::Conflicting);
+    }
+    Some(TurnCausalityEvidence::Observed(TurnCausality {
+        parent_turn_id: parent.map(str::to_owned),
+        root_turn_id: root.map(str::to_owned),
+    }))
 }
 
 fn response_item_agent_call(
@@ -6197,7 +6324,11 @@ fn replay_rollout_file(
             parsed_event_available_at(event).is_none_or(|available_at| available_at <= as_of)
         })
     };
-    if !parsed.events.iter().any(event_is_visible) {
+    if !parsed
+        .events
+        .iter()
+        .any(|event| !is_undated_request_timing(event) && event_is_visible(event))
+    {
         return;
     }
     let archived_file = path.starts_with(config.codex_home.join("archived_sessions"));
@@ -6221,8 +6352,10 @@ fn replay_rollout_file(
     }
 
     let covered_counters = request_covered_counters(&parsed.events, as_of);
+    let mut timing = RequestTiming::default();
     for (event_index, event) in parsed.events.iter().enumerate() {
         if !event_is_visible(event) {
+            timing.set_turn(None);
             if matches!(event, ParsedEvent::ForeignCounterBaseline { .. })
                 || matches!(event, ParsedEvent::TokenCount(counter) if counter.total_usage.is_some())
             {
@@ -6244,6 +6377,7 @@ fn replay_rollout_file(
             ParsedEvent::RequestUsage(request) => {
                 let RequestUsageEvent {
                     timestamp,
+                    has_explicit_timestamp,
                     turn_id,
                     response_id,
                     usage,
@@ -6252,18 +6386,24 @@ fn replay_rollout_file(
                 let turn = ensure_turn(thread, turn_id);
                 let model = turn.model.clone();
                 let service_tier = turn.service_tier.clone();
-                let mut identity = Sha256::new();
-                identity.update(thread_id.as_bytes());
-                identity.update([0]);
-                identity.update(response_id.as_bytes());
+                let usage_event_id = native_usage_event_id(thread_id, response_id);
+                if let Some(window) = timing.native(
+                    turn_id,
+                    response_id,
+                    *usage,
+                    has_explicit_timestamp.then_some(*timestamp),
+                ) {
+                    request_timing::insert_evidence(
+                        &mut thread.request_timing,
+                        usage_event_id.clone(),
+                        RequestTimingEvidence::Window(window),
+                    );
+                }
                 dataset.calls.push(UsageCall {
                     timestamp: *timestamp,
                     thread_id: thread_id.to_owned(),
                     turn_id: Some(turn_id.clone()),
-                    usage_event_id: Some(format!(
-                        "{NATIVE_USAGE_EVENT_ID_PREFIX}{:x}",
-                        identity.finalize()
-                    )),
+                    usage_event_id: Some(usage_event_id),
                     usage_event_identity_exact: true,
                     model,
                     service_tier,
@@ -6272,9 +6412,11 @@ fn replay_rollout_file(
                 });
             }
             ParsedEvent::SessionMeta { timestamp, payload } => {
+                timing.set_turn(None);
                 apply_session_meta(thread, payload, *timestamp);
             }
             ParsedEvent::ForeignCounterBaseline { total_usage, .. } => {
+                timing.set_turn(None);
                 thread.previous_cumulative = Some(*total_usage);
                 thread.incomplete_counter_boundary = false;
             }
@@ -6323,52 +6465,91 @@ fn replay_rollout_file(
                 apply_thread_settings(thread, service_tier.clone());
             }
             ParsedEvent::Activity { .. } => {}
-            ParsedEvent::TurnContext { timestamp, payload } => {
+            ParsedEvent::RequestTiming {
+                timestamp,
+                turn_id,
+                kind,
+            } => timing.observe(turn_id.as_deref(), *kind, *timestamp),
+            ParsedEvent::TurnContext {
+                timestamp,
+                has_explicit_timestamp,
+                payload,
+            } => {
+                timing.context(
+                    nonempty_string_field_in(payload, &["turn_id", "turnId"]),
+                    has_explicit_timestamp.then_some(*timestamp),
+                );
                 apply_turn_context(thread, payload, *timestamp);
             }
             ParsedEvent::TaskStarted {
                 timestamp,
                 turn_id,
                 started_at,
-            } => activate_turn(thread, turn_id, started_at.unwrap_or(*timestamp)),
+                causality,
+            } => {
+                timing.start_turn(turn_id);
+                activate_turn(thread, turn_id, started_at.unwrap_or(*timestamp));
+                if let Some(causality) = causality {
+                    ensure_turn(thread, turn_id).causality.observe(causality);
+                }
+            }
             ParsedEvent::TaskComplete {
                 timestamp,
                 turn_id,
                 completed_at,
                 duration_ms,
-            } => finish_turn(
-                thread,
-                turn_id,
-                completed_at.unwrap_or(*timestamp),
-                *duration_ms,
-                TurnStatus::Completed,
-            ),
+            } => {
+                timing.finish_turn(turn_id);
+                finish_turn(
+                    thread,
+                    turn_id,
+                    completed_at.unwrap_or(*timestamp),
+                    *duration_ms,
+                    TurnStatus::Completed,
+                );
+            }
             ParsedEvent::TurnAborted {
                 timestamp,
                 turn_id,
                 completed_at,
                 duration_ms,
                 failed,
-            } => finish_turn(
-                thread,
-                turn_id,
-                completed_at.unwrap_or(*timestamp),
-                *duration_ms,
-                if *failed {
-                    TurnStatus::Failed
-                } else {
-                    TurnStatus::Interrupted
-                },
-            ),
+            } => {
+                timing.finish_turn(turn_id);
+                finish_turn(
+                    thread,
+                    turn_id,
+                    completed_at.unwrap_or(*timestamp),
+                    *duration_ms,
+                    if *failed {
+                        TurnStatus::Failed
+                    } else {
+                        TurnStatus::Interrupted
+                    },
+                );
+            }
             ParsedEvent::TokenCount(counter) => {
                 let TokenCountEvent {
                     timestamp,
+                    has_explicit_timestamp,
                     line_number,
                     total_usage,
                     last_usage,
                     rate_limits,
                 } = counter.as_ref();
                 let covered = covered_counters.contains(&event_index);
+                let observed_at = has_explicit_timestamp.then_some(*timestamp);
+                if let Some(response_id) =
+                    timing.conflicting_mirror(observed_at, *total_usage, *last_usage)
+                {
+                    request_timing::insert_evidence(
+                        &mut thread.request_timing,
+                        native_usage_event_id(thread_id, response_id),
+                        RequestTimingEvidence::Conflict,
+                    );
+                }
+                let calls_before = dataset.calls.len();
+                let previous_cumulative = thread.previous_cumulative;
                 apply_token_count(
                     thread,
                     TokenCounterSample {
@@ -6385,6 +6566,22 @@ fn replay_rollout_file(
                     thread.previous_cumulative = Some(*total);
                     thread.incomplete_counter_boundary = false;
                 }
+                if let Some(call) = dataset.calls.get(calls_before) {
+                    let window = timing.legacy(observed_at, call.turn_id.as_deref());
+                    if let Some((window, id)) = window.zip(call.usage_event_id.as_ref())
+                        && call.request_usage_exact
+                    {
+                        request_timing::insert_evidence(
+                            &mut thread.request_timing,
+                            id.clone(),
+                            RequestTimingEvidence::Window(window),
+                        );
+                    }
+                } else if !covered && total_usage.is_some() && *total_usage != previous_cumulative {
+                    // A partial/reset sample may be another completed request.
+                    // Its missing denominator cannot be borrowed by the next one.
+                    timing.observe(None, TimingEvidenceKind::Gap, observed_at);
+                }
             }
         }
     }
@@ -6393,6 +6590,17 @@ fn replay_rollout_file(
     {
         set_max_timestamp(&mut thread.updated_at, updated_at);
     }
+}
+
+// Undated timing barriers must be replayed in file order without creating activity.
+fn is_undated_request_timing(event: &ParsedEvent) -> bool {
+    matches!(
+        event,
+        ParsedEvent::RequestTiming {
+            timestamp: None,
+            ..
+        }
+    )
 }
 
 fn parsed_event_available_at(event: &ParsedEvent) -> Option<UtcTimestamp> {
@@ -6405,6 +6613,7 @@ fn parsed_event_available_at(event: &ParsedEvent) -> Option<UtcTimestamp> {
         | ParsedEvent::Activity { timestamp }
         | ParsedEvent::TurnContext { timestamp, .. } => Some(*timestamp),
         ParsedEvent::RequestUsage(request) => Some(request.timestamp),
+        ParsedEvent::RequestTiming { timestamp, .. } => *timestamp,
         ParsedEvent::TokenCount(counter) => Some(counter.timestamp),
         ParsedEvent::AgentCall { requested_at, .. } => *requested_at,
         ParsedEvent::AgentActivity {
@@ -6776,6 +6985,14 @@ fn fallback_usage_event_id(
     identity
 }
 
+fn native_usage_event_id(thread_id: &str, response_id: &str) -> String {
+    let mut identity = Sha256::new();
+    identity.update(thread_id.as_bytes());
+    identity.update([0]);
+    identity.update(response_id.as_bytes());
+    format!("{NATIVE_USAGE_EVENT_ID_PREFIX}{:x}", identity.finalize())
+}
+
 fn hash_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
@@ -7049,6 +7266,22 @@ fn finish_dataset(
         }
     }
 
+    append_exact_agent_interactions(&visible_threads, dataset);
+    // An interaction with a dated future half is unavailable in this snapshot.
+    dataset.agent_interactions.retain(|interaction| {
+        interaction
+            .requested_at
+            .is_none_or(|timestamp| timestamp <= now)
+            && interaction
+                .occurred_at
+                .is_none_or(|timestamp| timestamp <= now)
+    });
+    let mut output_speeds = request_timing::aggregate(
+        &dataset.calls,
+        &visible_threads,
+        &dataset.agent_interactions,
+    );
+
     for thread in visible_threads.values() {
         let active_is_fresh = !thread.active_turn_ids.is_empty()
             && timestamp_is_fresh(thread.updated_at, now, config.active_grace);
@@ -7079,6 +7312,7 @@ fn finish_dataset(
             } else {
                 turn.status
             };
+            let turn_key = (thread.thread_id.clone(), turn.turn_id.clone());
             dataset.turns.push(TurnRecord {
                 thread_id: thread.thread_id.clone(),
                 turn_id: turn.turn_id.clone(),
@@ -7091,6 +7325,10 @@ fn finish_dataset(
                 duration_ms,
                 status: turn_status,
                 token_usage: turn.token_usage,
+                estimated_output_speed: output_speeds.by_turn.remove(&turn_key),
+                estimated_output_speed_with_subagents: output_speeds
+                    .turns_with_subagents
+                    .remove(&turn_key),
                 window_token_usage: TokenUsage::default(),
                 local_token_share_percent: 0.0,
                 estimated_quota_percent: 0.0,
@@ -7127,6 +7365,9 @@ fn finish_dataset(
             status_confidence,
             token_usage: thread.token_usage,
             turn_count,
+            estimated_output_speed_with_subagents: output_speeds
+                .with_subagents
+                .remove(&thread.thread_id),
             window_token_usage: TokenUsage::default(),
             local_token_share_percent: 0.0,
             estimated_quota_percent: 0.0,
@@ -7134,20 +7375,6 @@ fn finish_dataset(
             api_equivalent_cost: Default::default(),
         });
     }
-
-    append_exact_agent_interactions(&visible_threads, dataset);
-    // Untimestamped interaction halves retain their historical compatibility:
-    // without a timestamp there is no evidence that they are in the future.
-    // Any known future half, however, makes the joined record unavailable at
-    // this as-of boundary.
-    dataset.agent_interactions.retain(|interaction| {
-        interaction
-            .requested_at
-            .is_none_or(|timestamp| timestamp <= now)
-            && interaction
-                .occurred_at
-                .is_none_or(|timestamp| timestamp <= now)
-    });
 
     dataset.tasks.sort_by(|left, right| {
         right

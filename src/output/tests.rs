@@ -1,9 +1,10 @@
 use super::*;
 use crate::domain::{
     ApiCostAmount, ApiEquivalentCost, ApiModelCost, ApiPricingMetadata, AttributionSummary,
-    CollectionStats, LimitBucket, ModelUsage, PicoUsd, Provenance, RateLimitResetCredit,
-    RateLimitResetCreditsSnapshot, SourceStatus, TaskRecord, TaskStatus, ThreadWindowUsage,
-    TurnRecord, TurnStatus, TurnWindowUsage, WindowAnalysis, WindowDescriptor, WindowUsage,
+    CollectionStats, EstimatedOutputSpeed, LimitBucket, ModelUsage, PicoUsd, Provenance,
+    RateLimitResetCredit, RateLimitResetCreditsSnapshot, SourceStatus, TaskRecord, TaskStatus,
+    ThreadWindowUsage, TurnRecord, TurnStatus, TurnWindowUsage, WindowAnalysis, WindowDescriptor,
+    WindowUsage,
 };
 
 #[test]
@@ -248,6 +249,7 @@ fn partial_status_is_scoped_to_requested_sections() {
             status_confidence: Confidence::High,
             token_usage: TokenUsage::default(),
             turn_count: 1,
+            estimated_output_speed_with_subagents: None,
             window_token_usage: TokenUsage::default(),
             local_token_share_percent: 0.0,
             estimated_quota_percent: 0.0,
@@ -264,6 +266,8 @@ fn partial_status_is_scoped_to_requested_sections() {
             started_at: None,
             completed_at: None,
             duration_ms: None,
+            estimated_output_speed: None,
+            estimated_output_speed_with_subagents: None,
             status: TurnStatus::InProgress,
             token_usage: TokenUsage::default(),
             window_token_usage: TokenUsage::default(),
@@ -391,6 +395,12 @@ fn partial_status_is_scoped_to_requested_sections() {
     assert_eq!(turns_json["turns"][0]["messagePreview"], "message preview");
     assert_eq!(turns_json["turns"][0]["status"], "in_progress");
     assert_eq!(turns_json["turns"][0]["serviceTier"], "priority");
+    assert!(turns_json["turns"][0].get("estimatedOutputSpeed").is_none());
+    assert!(
+        turns_json["turns"][0]
+            .get("estimatedOutputSpeedWithSubagents")
+            .is_none()
+    );
     let limits_json: Value =
         serde_json::from_str(&render_output(&snapshot, &limits).unwrap()).unwrap();
     assert_eq!(limits_json["partial"], true);
@@ -554,6 +564,77 @@ fn partial_status_is_scoped_to_requested_sections() {
     .unwrap();
     assert!(turns_text.contains("credit-rate-weighted quota proxy"));
     assert!(turns_text.contains("external activity possible true"));
+    let mut timed_snapshot = snapshot.clone();
+    timed_snapshot.turns[0].status = TurnStatus::Completed;
+    timed_snapshot.turns[0].estimated_output_speed = EstimatedOutputSpeed::new(900, 12_000, 3);
+    timed_snapshot.turns[0].estimated_output_speed_with_subagents =
+        EstimatedOutputSpeed::new(2_200, 16_000, 5);
+    let speed_request = OutputRequest {
+        format: OutputFormat::Json,
+        compact: false,
+        api_long_context: false,
+        sections: BTreeSet::from([Section::Turns]),
+        thread_filter: Some("task-thread".to_string()),
+    };
+    let speed_json: Value =
+        serde_json::from_str(&render_output(&timed_snapshot, &speed_request).unwrap()).unwrap();
+    assert_eq!(
+        speed_json["turns"][0]["estimatedOutputSpeed"],
+        serde_json::json!({
+            "outputTokens": 900,
+            "durationMs": 12000,
+            "requestCount": 3,
+            "tokensPerSecond": 75.0,
+        })
+    );
+    assert_eq!(
+        speed_json["turns"][0]["estimatedOutputSpeedWithSubagents"],
+        serde_json::json!({
+            "outputTokens": 2200,
+            "durationMs": 16000,
+            "requestCount": 5,
+            "tokensPerSecond": 137.5,
+        })
+    );
+    let speed_text = render_output(
+        &timed_snapshot,
+        &OutputRequest {
+            format: OutputFormat::Text,
+            ..speed_request
+        },
+    )
+    .unwrap();
+    assert!(speed_text.contains("EST.TOK/S"));
+    assert!(speed_text.contains("≈75.0"));
+
+    let combined_speed_request = OutputRequest {
+        format: OutputFormat::Json,
+        compact: false,
+        api_long_context: false,
+        sections: BTreeSet::from([Section::Tasks]),
+        thread_filter: None,
+    };
+    let untimed: Value =
+        serde_json::from_str(&render_output(&snapshot, &combined_speed_request).unwrap()).unwrap();
+    assert!(
+        untimed["tasks"][0]
+            .get("estimatedOutputSpeedWithSubagents")
+            .is_none()
+    );
+    timed_snapshot.tasks[0].estimated_output_speed_with_subagents =
+        EstimatedOutputSpeed::new(1_500, 8_000, 4);
+    let timed: Value =
+        serde_json::from_str(&render_output(&timed_snapshot, &combined_speed_request).unwrap())
+            .unwrap();
+    assert_eq!(
+        timed["tasks"][0]["estimatedOutputSpeedWithSubagents"],
+        serde_json::json!({
+            "outputTokens": 1500,
+            "durationMs": 8000,
+            "requestCount": 4,
+            "tokensPerSecond": 187.5,
+        })
+    );
 
     let models_text = render_output(
         &snapshot,
@@ -964,6 +1045,8 @@ fn partial_status_is_scoped_to_requested_sections() {
         started_at: None,
         completed_at: None,
         duration_ms: None,
+        estimated_output_speed: None,
+        estimated_output_speed_with_subagents: None,
         status: Default::default(),
         token_usage: TokenUsage::default(),
         window_token_usage: TokenUsage::default(),

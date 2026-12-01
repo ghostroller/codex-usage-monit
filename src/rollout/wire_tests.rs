@@ -105,6 +105,33 @@ fn old_event_fixture(contents: &str) -> Value {
     serde_json::from_str(contents).unwrap()
 }
 
+fn persistent_entry_fixture(
+    file: &RolloutFile,
+    key: &CacheKey,
+    source_bytes: &[u8],
+    parser_revision: u32,
+    events: Vec<Value>,
+) -> Vec<u8> {
+    let entry = serde_json::json!({
+        "formatVersion": 3,
+        "parserRevision": parser_revision,
+        "key": {
+            "codex_home": key.codex_home,
+            "redact_content": key.redact_content
+        },
+        "sourcePath": file.path,
+        "sourceValidation": {
+            "kind": "fullPrefixSha256",
+            "sha256": Sha256::digest(source_bytes).to_vec()
+        },
+        "cached": {
+            "fingerprint": serde_json::to_value(&file.fingerprint).unwrap(),
+            "parsed": legacy_parsed_file(events)
+        }
+    });
+    serde_json::to_vec(&entry).unwrap()
+}
+
 // Preserve the old inline layouts independently of the boxed payload types.
 // The variants are never instantiated: these are architecture-aware controls
 // for the amount of storage previously reserved by each cached event slot.
@@ -308,7 +335,7 @@ fn rollout_memory_parsed_and_cached_files_keep_flat_event_arrays() {
 }
 
 #[test]
-fn rollout_memory_pre_boxing_generation_is_an_actual_disk_cache_hit() {
+fn rollout_memory_current_generation_reads_legacy_event_wire() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("rollout.jsonl");
     let source_bytes = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"wire-thread\"}}\n";
@@ -323,26 +350,15 @@ fn rollout_memory_pre_boxing_generation_is_an_actual_disk_cache_hit() {
         old_event_fixture(LEGACY_REQUEST_USAGE),
         old_event_fixture(LEGACY_TOKEN_COUNT),
     ];
-    // Only the platform-dependent fingerprint is generated. The generation,
-    // envelope spellings, parsed object and event objects are old wire input.
-    let old_entry = serde_json::json!({
-        "formatVersion": 3,
-        "parserRevision": 14,
-        "key": {
-            "codex_home": key.codex_home,
-            "redact_content": false
-        },
-        "sourcePath": source,
-        "sourceValidation": {
-            "kind": "fullPrefixSha256",
-            "sha256": Sha256::digest(source_bytes).to_vec()
-        },
-        "cached": {
-            "fingerprint": serde_json::to_value(&discovered.fingerprint).unwrap(),
-            "parsed": legacy_parsed_file(events.clone())
-        }
-    });
-    let contents = serde_json::to_vec(&old_entry).unwrap();
+    // Keep the envelope spellings, parsed object and event objects independent
+    // of the current Rust encoders, using the active parser revision for the hit.
+    let contents = persistent_entry_fixture(
+        &discovered,
+        &key,
+        source_bytes,
+        ROLLOUT_PARSER_REVISION,
+        events.clone(),
+    );
     let entry_path = persistent_entry_path(&cache_root, &key, &source);
     write_private_atomically(&entry_path, &contents).unwrap();
 
@@ -363,7 +379,7 @@ fn rollout_memory_pre_boxing_generation_is_an_actual_disk_cache_hit() {
         needs_migration,
     } = loaded
     else {
-        panic!("format 3/parser 14 entry must remain a real exact disk hit");
+        panic!("active format 3 entry with the legacy event shape must be an exact disk hit");
     };
     assert!(!bounded_guards);
     assert!(!needs_migration);
@@ -380,6 +396,80 @@ fn rollout_memory_pre_boxing_generation_is_an_actual_disk_cache_hit() {
     assert_eq!(large_guard_bytes, 0);
     assert_eq!(tail_guard_bytes, 0);
     assert_eq!(fs::read(entry_path).unwrap(), contents);
+}
+
+#[test]
+fn rollout_memory_previous_parser_entries_are_reparsed_for_timing_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let source = sessions.join("rollout-wire-timing.jsonl");
+    let source_bytes = br#"{"timestamp":"2026-10-04T12:00:00Z","type":"session_meta","payload":{"id":"wire-thread"}}
+{"timestamp":"2026-10-04T12:00:01Z","type":"turn_context","payload":{"turn_id":"wire-turn","model":"gpt-5.4"}}
+{"timestamp":"2026-10-04T12:00:03Z","type":"token_usage_record","payload":{"thread_id":"wire-thread","turn_id":"wire-turn","response_id":"wire-response","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":400,"reasoning_output_tokens":0,"total_tokens":500}}}
+{"timestamp":"2026-10-04T12:00:04Z","type":"response_item","payload":{"type":"function_call_output"}}
+{"timestamp":"2026-10-04T12:00:05Z","type":"inter_agent_communication_metadata","payload":{"trigger_turn":false}}
+{"timestamp":"2026-10-04T12:00:07Z","type":"token_usage_record","payload":{"thread_id":"wire-thread","turn_id":"wire-turn","response_id":"wire-unanchored","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":400,"reasoning_output_tokens":0,"total_tokens":500}}}
+"#;
+    fs::write(&source, source_bytes).unwrap();
+    let discovered = inspect_rollout_file(&source).unwrap();
+    let cache_root = temp.path().join("cache");
+    let config = CollectConfig {
+        codex_home: temp.path().to_owned(),
+        rollout_cache_dir: Some(cache_root.clone()),
+        ..CollectConfig::default()
+    };
+    let key = CacheKey {
+        codex_home: config.codex_home.clone(),
+        redact_content: false,
+    };
+    let current_entry = persistent_entry_path(&cache_root, &key, &source);
+    let previous_entries = [14, 15, 16].map(|revision| {
+        let path = cache_root
+            .join(ROLLOUT_CACHE_DIRECTORY)
+            .join(format!("format-3-parser-{revision}"))
+            .join(cache_namespace(&key))
+            .join(current_entry.file_name().unwrap());
+        let contents = persistent_entry_fixture(
+            &discovered,
+            &key,
+            source_bytes,
+            revision,
+            vec![old_event_fixture(
+                r#"{"TurnContext":{"timestamp":"2026-10-04T12:00:01Z","payload":{"turn_id":"wire-turn","model":"gpt-5.4"}}}"#,
+            ), old_event_fixture(r#"{"Activity":{"timestamp":"2026-10-04T12:00:05Z"}}"#)],
+        );
+        write_private_atomically(&path, &contents).unwrap();
+        (path, contents)
+    });
+    assert!(!current_entry.exists());
+
+    let now = UtcTimestamp::from_utc(2026, 10, 4, 12, 0, 7).unwrap();
+    let mut cache = RolloutCache::new();
+    let dataset = cache.scan(&config, now).unwrap();
+    assert_eq!(cache.last_refresh().disk_misses, 1);
+    assert_eq!(cache.last_refresh().disk_corrupt_files, 0);
+    assert_eq!(cache.last_refresh().reparsed_files, 1);
+    assert_eq!(cache.last_refresh().disk_written_files, 1);
+    assert_eq!(dataset.calls.len(), 2);
+    assert_eq!(dataset.turns[0].token_usage.output_tokens, 800);
+    let speed = dataset.turns[0].estimated_output_speed.unwrap();
+    assert_eq!(speed.output_tokens, 400);
+    assert_eq!(speed.duration_ms, 2_000);
+    assert_eq!(speed.request_count, 1);
+    assert!(current_entry.exists());
+    for (path, contents) in previous_entries {
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+
+    let mut reopened = RolloutCache::new();
+    let reopened_dataset = reopened.scan(&config, now).unwrap();
+    assert_eq!(reopened.last_refresh().disk_exact_reused_files, 1);
+    assert_eq!(reopened.last_refresh().reparsed_files, 0);
+    assert_eq!(
+        reopened_dataset.turns[0].estimated_output_speed,
+        Some(speed)
+    );
 }
 
 #[test]

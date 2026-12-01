@@ -164,6 +164,14 @@ Summary 的用户轮次归属采用更严格的事件外键：父 rollout 中 `s
 
 优先使用 owner thread 一致且 breakdown 有效的 `token_usage_record`，按 thread + response id 去重，包括重复 rollout 文件；同一请求身份出现冲突时排除该请求并报告 partial。只有原生请求的 turn 累计值证明完整前缀覆盖，或明确匹配紧随其后的 last usage 时，才跳过对应的旧 `token_count` 镜像。未覆盖的旧格式仍使用累计计数的安全单调增量。子代理没有可信父计数基线时，只计入明确报告且有效的 last request，不把继承的未知累计差额归给子代理。
 
+对话详情中的 `Estimated output speed` 用可确认的单次请求用量和估算时间窗计算。起点来自该轮的请求上下文、用户输入或工具结果，终点优先用逐请求用量记录。旧版 `token_count` 如果紧随工具结果在 100 毫秒内写入，使用工具结果之前记录的最后一个模型输出时间。只纳入输出至少 200 token、耗时至少 1 秒且速率不超过 10,000 tok/s 的样本。输出 token 用量可能包含推理 token。
+
+对话和本机会话各自按 `Σ 样本输出 token ÷ Σ 样本耗时` 展示带 `≈` 的速率和样本请求数。请求耗时包含首 token 等待，无法从普通日志中分辨的重连时间也可能留在估算区间内。子代理消息如果打断了仍在估算的请求，后续需要新的请求上下文、用户输入或工具结果才能建起计时窗口。缺少可用样本时显示不可用。 [CC Switch 的历史请求计时](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/services/session_usage_codex.rs#L303-L325)
+
+会话详情还会在有子代理样本时显示 `Combined output speed (incl. subagents)`。它使用已关联的本机子代理及其后代的独立请求样本，分子汇总本会话和子代理的样本输出，分母使用这些请求时间窗的并集。并行重叠区间只计算一次，日志中可以分辨的请求间空档不会进入分母。合计速率衡量整个协作的吞吐量，并行时可以高于单个代理的速率。
+
+对话详情的合计速率使用子代理 `task_started.turn_attribution.parent_turn_id` 在本机父子会话关系中建立回合关联。缺少明确关联或关联冲突时，该子回合只保留自身速率。后续指派可以把同一子代理的新回合归到另一条父回合。已归属的子回合继续执行到父回合结束之后时，仍按完整请求时间窗汇总对应 token。 [Codex 回合事件](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/protocol.rs#L2357-L2372)
+
 只有 total 而没有 input/output 的用量保存为 `unclassifiedTokens`。它与已知 breakdown 混合后仍满足 input + output + unclassified = total，不再使整批会话摘要校验失败；单个会话/日期的坏摘要也不会丢弃其他有效摘要。此类扫描保持 incomplete，不能据此删除暂未生成的历史证据。EST 对 unknown 部分保留既有 uncached-input 降级与 partial 标记，API 等价费用不猜测 unknown 的价格。
 
 ## 当前窗口归因的硬边界

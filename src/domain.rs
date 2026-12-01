@@ -495,6 +495,9 @@ pub struct TaskRecord {
     pub status_confidence: Confidence,
     pub token_usage: TokenUsage,
     pub turn_count: usize,
+    /// Output rate for sampled requests in this local session and its linked subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_output_speed_with_subagents: Option<EstimatedOutputSpeed>,
     pub window_token_usage: TokenUsage,
     pub local_token_share_percent: f64,
     pub estimated_quota_percent: f64,
@@ -519,6 +522,12 @@ pub struct TurnRecord {
     pub started_at: Option<UtcTimestamp>,
     pub completed_at: Option<UtcTimestamp>,
     pub duration_ms: Option<u64>,
+    /// Weighted output rate across requests with usable rollout timing in this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_output_speed: Option<EstimatedOutputSpeed>,
+    /// Output rate for this local turn and exactly linked subagent work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_output_speed_with_subagents: Option<EstimatedOutputSpeed>,
     pub status: TurnStatus,
     pub token_usage: TokenUsage,
     pub window_token_usage: TokenUsage,
@@ -533,6 +542,34 @@ pub struct TurnRecord {
 impl TurnRecord {
     pub fn is_fast(&self) -> bool {
         is_fast_service_tier(self.service_tier.as_deref())
+    }
+}
+
+/// Output speed derived from the estimated elapsed time of eligible requests.
+///
+/// Request spans include first-token wait. Combined speed uses the
+/// union of those spans so that concurrent requests share elapsed time.
+/// The token total covers the same requests and may include reasoning tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimatedOutputSpeed {
+    pub output_tokens: u64,
+    pub duration_ms: u64,
+    pub request_count: u64,
+    pub tokens_per_second: f64,
+}
+
+impl EstimatedOutputSpeed {
+    pub(crate) fn new(output_tokens: u64, duration_ms: u64, request_count: u64) -> Option<Self> {
+        if output_tokens == 0 || duration_ms == 0 || request_count == 0 {
+            return None;
+        }
+        Some(Self {
+            output_tokens,
+            duration_ms,
+            request_count,
+            tokens_per_second: output_tokens as f64 * 1_000.0 / duration_ms as f64,
+        })
     }
 }
 

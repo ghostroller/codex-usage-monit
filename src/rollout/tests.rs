@@ -1315,6 +1315,11 @@ fn clock_rollback_hides_cached_future_rollout_evidence_until_catchup() {
             "type": "event_msg",
             "payload": {"type": "task_complete", "turn_id": "clock-turn"}
         }),
+        serde_json::json!({
+            "timestamp": (base + SignedDuration::seconds(4)).to_rfc3339(),
+            "type": "session_meta",
+            "payload": {"id": "foreign-thread"}
+        }),
     ];
     let content = records
         .iter()
@@ -1334,7 +1339,7 @@ fn clock_rollback_hides_cached_future_rollout_evidence_until_catchup() {
             }
         })
         .to_string()
-            + "\n",
+            + "\nnull\n",
     )
     .unwrap();
     let config = CollectConfig {

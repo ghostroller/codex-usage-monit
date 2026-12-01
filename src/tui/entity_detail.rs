@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::EstimatedOutputSpeed;
 use crate::summary_report::SummaryCoverageState;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -807,12 +808,21 @@ impl App {
 }
 
 fn is_local_entity(app: &App, thread_id: &str, source: Option<&str>, cwd: Option<&Path>) -> bool {
+    local_task_for_entity(app, thread_id, source, cwd).is_some()
+}
+
+fn local_task_for_entity<'a>(
+    app: &'a App,
+    thread_id: &str,
+    source: Option<&str>,
+    cwd: Option<&Path>,
+) -> Option<&'a TaskRecord> {
     if thread_id.starts_with("remote:")
         || source.is_some_and(|source| source.starts_with("remote:"))
     {
-        return false;
+        return None;
     }
-    app.local_snapshot.tasks.iter().any(|task| {
+    app.local_snapshot.tasks.iter().find(|task| {
         task.thread_id == thread_id
             && task.source.as_deref() == source
             && task.cwd.as_deref() == cwd
@@ -1081,6 +1091,32 @@ fn duration(value: Option<u64>) -> String {
     )
 }
 
+fn format_estimated_output_speed(speed: Option<EstimatedOutputSpeed>) -> String {
+    speed.map_or_else(
+        || "unavailable".to_string(),
+        |speed| {
+            let requests = if speed.request_count == 1 {
+                "request"
+            } else {
+                "requests"
+            };
+            format!(
+                "≈ {:.1} tok/s ({} {requests})",
+                speed.tokens_per_second, speed.request_count
+            )
+        },
+    )
+}
+
+fn combined_output_speed(lines: &mut DetailLines, speed: Option<EstimatedOutputSpeed>) {
+    if let Some(speed) = speed {
+        lines.field(
+            "Combined output speed (incl. subagents)",
+            format_estimated_output_speed(Some(speed)),
+        );
+    }
+}
+
 fn elapsed(start: Option<UtcTimestamp>, end: UtcTimestamp) -> Option<u64> {
     start.and_then(|start| {
         end.signed_duration_since(start)
@@ -1325,6 +1361,22 @@ fn task_detail(app: &App, task: &TaskRecord) -> EntityDetailPopup {
         .filter(|turn| turn.thread_id == task.thread_id)
         .collect::<Vec<_>>();
     turn_statistics(&mut lines, app, &own_turns);
+    let local_task = local_task_for_entity(
+        app,
+        &task.thread_id,
+        task.source.as_deref(),
+        task.cwd.as_deref(),
+    );
+    lines.field(
+        "Estimated output speed",
+        format_estimated_output_speed(
+            local_task.and_then(|task| local_task_output_speed(app, &task.thread_id)),
+        ),
+    );
+    combined_output_speed(
+        &mut lines,
+        local_task.and_then(|task| task.estimated_output_speed_with_subagents),
+    );
     let children = descendants(app, task);
     let mut delegated = TokenUsage::default();
     for child in &children {
@@ -1424,6 +1476,24 @@ fn task_detail(app: &App, task: &TaskRecord) -> EntityDetailPopup {
     lines.note("Own/delegated/total values use the complete trusted subtree, independent of tree expansion and search filters.");
     lines.note("Session span includes idle gaps. Completed turn durations may overlap; their sum is not wall-clock work time.");
     lines.finish("Session details")
+}
+
+fn local_task_output_speed(app: &App, thread_id: &str) -> Option<EstimatedOutputSpeed> {
+    // The merged Overview may add turns from replicas to the displayed thread.
+    let (output_tokens, duration_ms, request_count) = app
+        .local_snapshot
+        .turns
+        .iter()
+        .filter(|turn| turn.thread_id == thread_id)
+        .filter_map(|turn| turn.estimated_output_speed)
+        .try_fold((0_u64, 0_u64, 0_u64), |(output, duration, count), speed| {
+            Some((
+                output.checked_add(speed.output_tokens)?,
+                duration.checked_add(speed.duration_ms)?,
+                count.checked_add(speed.request_count)?,
+            ))
+        })?;
+    EstimatedOutputSpeed::new(output_tokens, duration_ms, request_count)
 }
 
 fn deleted_task_detail(app: &App, task: &TaskRecord) -> EntityDetailPopup {
@@ -1570,6 +1640,25 @@ fn turn_statistics(lines: &mut DetailLines, app: &App, turns: &[&TurnRecord]) {
 }
 
 fn turn_detail(app: &App, turn: &TurnRecord) -> EntityDetailPopup {
+    let task = app
+        .snapshot
+        .tasks
+        .iter()
+        .find(|task| task.thread_id == turn.thread_id);
+    let local_turn = task
+        .filter(|task| {
+            is_local_entity(
+                app,
+                &task.thread_id,
+                task.source.as_deref(),
+                task.cwd.as_deref(),
+            )
+        })
+        .and_then(|_| {
+            app.local_snapshot.turns.iter().find(|local_turn| {
+                local_turn.thread_id == turn.thread_id && local_turn.turn_id == turn.turn_id
+            })
+        });
     let mut lines = DetailLines::new(app);
     lines.section("Overview");
     lines.field("Captured at", timestamp(Some(app.snapshot.as_of)));
@@ -1586,6 +1675,14 @@ fn turn_detail(app: &App, turn: &TurnRecord) -> EntityDetailPopup {
     lines.field("Started", timestamp(turn.started_at));
     lines.field("Completed", timestamp(turn.completed_at));
     lines.field("Duration", duration(turn.duration_ms));
+    lines.field(
+        "Estimated output speed",
+        format_estimated_output_speed(turn.estimated_output_speed),
+    );
+    combined_output_speed(
+        &mut lines,
+        local_turn.and_then(|turn| turn.estimated_output_speed_with_subagents),
+    );
     if turn.status == TurnStatus::InProgress {
         lines.field(
             "Elapsed at capture",
@@ -1603,12 +1700,7 @@ fn turn_detail(app: &App, turn: &TurnRecord) -> EntityDetailPopup {
         "unavailable (no exact turn linkage in snapshot)",
     );
     lines.section("Related");
-    if let Some(task) = app
-        .snapshot
-        .tasks
-        .iter()
-        .find(|task| task.thread_id == turn.thread_id)
-    {
+    if let Some(task) = task {
         lines.field("Session title", &task.title);
         lines.field(
             workspace_label(task.source.as_deref()),

@@ -399,8 +399,8 @@ fn render_text(snapshot: &Snapshot, request: &OutputRequest) -> String {
         }
         let _ = writeln!(
             output,
-            "  {:<11} {:<16} {:<7} {:>12} {:>8} {:>8} {:>14}  THREAD   MESSAGE",
-            "STATUS", "MODEL", "EFFORT", "TOKENS", "TOKEN%", "EST.Q%", "API.EQ5H"
+            "  {:<11} {:<16} {:<7} {:>12} {:>8} {:>8} {:>14} {:>10}  THREAD   MESSAGE",
+            "STATUS", "MODEL", "EFFORT", "TOKENS", "TOKEN%", "EST.Q%", "API.EQ5H", "EST.TOK/S"
         );
         let five_hour = analysis_for_duration(snapshot, 300);
         for turn in snapshot.turns.iter().filter(|turn| {
@@ -418,9 +418,13 @@ fn render_text(snapshot: &Snapshot, request: &OutputRequest) -> String {
                     })
                     .map(|usage| usage.usage.api_equivalent_cost)
             });
+            let estimated_speed = turn.estimated_output_speed.map_or_else(
+                || "-".to_string(),
+                |speed| format!("≈{:.1}", speed.tokens_per_second),
+            );
             let _ = writeln!(
                 output,
-                "  {:<11} {:<16} {:<7} {:>12} {:>7.2}% {:>8} {:>14}  {}  {}",
+                "  {:<11} {:<16} {:<7} {:>12} {:>7.2}% {:>8} {:>14} {:>10}  {}  {}",
                 turn.status.label(),
                 terminal_safe_text(turn.model.as_deref().unwrap_or("unknown")),
                 terminal_safe_text(turn.reasoning_effort.as_deref().unwrap_or("unknown")),
@@ -428,6 +432,7 @@ fn render_text(snapshot: &Snapshot, request: &OutputRequest) -> String {
                 turn.local_token_share_percent,
                 estimated_percent(turn.estimated_quota_percent, turn.quota_confidence),
                 format_optional_api_cost(api_cost),
+                estimated_speed,
                 terminal_safe_text(short_id(&turn.thread_id)),
                 terminal_safe_text(turn.message_preview.as_deref().unwrap_or("-"))
             );

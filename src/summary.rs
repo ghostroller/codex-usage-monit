@@ -1611,6 +1611,7 @@ mod tests {
             status_confidence: Confidence::High,
             token_usage: TokenUsage::default(),
             turn_count: 1,
+            estimated_output_speed_with_subagents: None,
             window_token_usage: TokenUsage::default(),
             local_token_share_percent: 0.0,
             estimated_quota_percent: 0.0,

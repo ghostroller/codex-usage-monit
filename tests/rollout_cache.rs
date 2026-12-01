@@ -429,6 +429,88 @@ fn persistent_cache_is_reused_by_a_new_instance_and_recomputes_freshness() {
 }
 
 #[test]
+fn persistent_rollout_cache_completes_an_estimated_output_speed_after_append() {
+    let temp = TempDir::new().unwrap();
+    let cache_root = temp.path().join("cache");
+    let path = temp.path().join("sessions/rollout-persistent-speed.jsonl");
+    let started_at = UtcTimestamp::now();
+    let response_at = started_at + SignedDuration::seconds(3);
+    let completed_at = response_at + SignedDuration::seconds(1);
+    write_jsonl(
+        &path,
+        &[
+            json!({
+                "timestamp": timestamp(started_at),
+                "type": "session_meta",
+                "payload": {"id": "persistent-speed-thread", "timestamp": timestamp(started_at)}
+            }),
+            json!({
+                "timestamp": timestamp(started_at),
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "persistent-speed-turn"}
+            }),
+            json!({
+                "timestamp": timestamp(started_at),
+                "type": "turn_context",
+                "payload": {"turn_id": "persistent-speed-turn", "model": "gpt-5.4"}
+            }),
+            json!({
+                "timestamp": timestamp(response_at),
+                "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "Finished"}
+                ]}
+            }),
+        ],
+    );
+
+    let scan_config = persistent_config(temp.path(), &cache_root);
+    let active = RolloutCache::new().scan(&scan_config, response_at).unwrap();
+    assert_eq!(active.turns[0].status, TurnStatus::InProgress);
+    assert!(active.turns[0].estimated_output_speed.is_none());
+    assert_eq!(cache_entries(&cache_root).len(), 1);
+
+    append_jsonl(
+        &path,
+        &[
+            json!({
+                "timestamp": timestamp(response_at),
+                "type": "token_usage_record",
+                "payload": {
+                    "thread_id": "persistent-speed-thread",
+                    "turn_id": "persistent-speed-turn",
+                    "response_id": "resp-persistent-speed",
+                    "usage": {"input_tokens": 50, "output_tokens": 600, "total_tokens": 650}
+                }
+            }),
+            json!({
+                "timestamp": timestamp(completed_at),
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "persistent-speed-turn"}
+            }),
+        ],
+    );
+
+    let mut appended_cache = RolloutCache::new();
+    let appended = appended_cache.scan(&scan_config, completed_at).unwrap();
+    assert_eq!(appended_cache.last_refresh().disk_tail_reused_files, 1);
+    assert_eq!(appended_cache.last_refresh().full_parsed_files, 0);
+    assert_eq!(appended.turns[0].status, TurnStatus::Completed);
+    let speed = appended.turns[0].estimated_output_speed.unwrap();
+    assert_eq!(speed.output_tokens, 600);
+    assert_eq!(speed.duration_ms, 3_000);
+    assert_eq!(speed.request_count, 1);
+    assert_eq!(speed.tokens_per_second, 200.0);
+
+    let mut reopened = RolloutCache::new();
+    let cached = reopened.scan(&scan_config, completed_at).unwrap();
+    assert_eq!(reopened.last_refresh().disk_exact_reused_files, 1);
+    let fresh = scan_rollouts(&config(temp.path()), completed_at).unwrap();
+    assert_dataset_eq(&cached, &appended);
+    assert_dataset_eq(&cached, &fresh);
+}
+
+#[test]
 fn large_persistent_cache_exact_hit_reads_no_source_content() {
     let temp = TempDir::new().unwrap();
     let cache_root = temp.path().join("cache");

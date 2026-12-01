@@ -219,6 +219,10 @@ codex-usage-monit service status --format json --compact
 
 The valid `snapshot --section` values are `limits`, `tasks`, `turns`, `models`, `attribution`, `windows`, and `health`. The snapshot `health` section covers collection health only; use the dedicated `health` command for the unified snapshot/history/recorder/service report. The TUI's top-level tabs are **Overview**, **Trends**, **Summary**, **Other**, and **Settings**.
 
+`turns` and the TUI Overview's session and turn details show estimated output speed from local rollout request timings. Requests whose start becomes ambiguous during inter-agent communication are skipped. Session and turn details also show combined output speed when linked local subagents have usable timings. The turn rate uses the child turns explicitly attributed to that turn, and the combined rates count overlapping request time once.
+
+JSON exposes the own per-turn rate in `turns[].estimatedOutputSpeed` and the combined rates in `turns[].estimatedOutputSpeedWithSubagents` and `tasks[].estimatedOutputSpeedWithSubagents`. These include `tokensPerSecond`, `requestCount`, `outputTokens`, and `durationMs` for the included requests. The timed spans include first-token wait.
+
 ### Remote machine usage sync (v0.4)
 
 v0.4 can use a central machine to pull normalized aggregate history, bounded session facts, and a compact Overview snapshot from another machine over the system OpenSSH client. The remote runs the same executable as a short-lived exporter; it does not need a listening port, database, or resident remote service, and raw rollout JSONL is not copied to the center. Current account quota gauges and reset credits still come only from the central machine. Recorded quota remaining history also synchronizes, and Settings → Remote sources → **O Same account quota** explicitly opts a source into the merged account history. Keep this off for other accounts; the default is off.

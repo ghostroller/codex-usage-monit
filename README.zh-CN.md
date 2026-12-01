@@ -219,6 +219,10 @@ codex-usage-monit service status --format json --compact
 
 有效的 `snapshot --section` 值包括 `limits`、`tasks`、`turns`、`models`、`attribution`、`windows` 和 `health`。snapshot 的 `health` section 只包含采集健康状态；如需统一的 snapshot/历史/recorder/服务报告，请使用独立的 `health` 命令。TUI 的顶层 tab 是 **Overview**、**Trends**、**Summary**、**Other** 和 **Settings**。
 
+本地 rollout 有可用的请求计时证据时，`turns` 和 TUI Overview 的会话及对话详情会显示估算输出速度。如果子代理通信让请求起点变得不确定，该样本会跳过。关联的本机子代理有可用计时样本时，会话和对话详情还会显示合计输出速度。对话合计只纳入明确归属到该轮的子代理对话，并行请求的重叠时间只计算一次。
+
+JSON 通过 `turns[].estimatedOutputSpeed` 提供对话自身速率，通过 `turns[].estimatedOutputSpeedWithSubagents` 和 `tasks[].estimatedOutputSpeedWithSubagents` 提供对话及会话的合计速率。这些字段包含参与计算的 `tokensPerSecond`、`requestCount`、`outputTokens` 和 `durationMs`。计时区间包含首 token 等待。
+
 ### 远程机器用量同步（v0.4）
 
 v0.4 可由中心机器通过系统 OpenSSH 客户端，从另一台机器拉取归一化的聚合历史、有边界限制的 session facts 和紧凑的 Overview 快照。远端只需安装相同程序，并在同步时运行短生命周期 exporter；不需要监听端口、数据库或远端常驻服务，也不会把原始 rollout JSONL 复制到中心。账户额度 gauge 和重置机会仍只由中心机器采集一次。
