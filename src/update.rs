@@ -1807,7 +1807,7 @@ fn prune_at(
                         })
                 }) {
                     item.action = "kept".into();
-                    item.reason = "Referenced by the running updater, selected CLI, registered recorder or pending update.".into();
+                    item.reason = "Referenced by the running updater, selected CLI, installer, recorder or a pending operation.".into();
                 } else if !options.versions.is_empty() && !explicit {
                     item.action = "kept".into();
                     item.reason = "Not explicitly selected.".into();

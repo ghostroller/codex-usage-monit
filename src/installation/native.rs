@@ -1,7 +1,7 @@
 //! Registry access is scoped to HKCU. No environment/profile expansion occurs
 //! when reading PATH, and no machine registry handle is ever opened.
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use anyhow::{Context, Result, ensure};
@@ -145,14 +145,57 @@ fn uninstall_key_at(subkey: &str, create: bool) -> Result<Option<(RegKey, bool)>
 }
 
 fn check_uninstall_owner(key: &RegKey, root: &Path) -> Result<()> {
-    let location = read_named_value(key, "InstallLocation")?
-        .context("install_uninstall_key_conflict: existing uninstall key has no ownership")?;
-    let actual = String::from_utf16(&location.units()?)?;
     ensure!(
-        actual == root.to_string_lossy(),
+        uninstall_location_matches(key, root)?,
         "install_uninstall_key_conflict: another installation owns the uninstall entry"
     );
     Ok(())
+}
+
+fn uninstall_location_matches(key: &RegKey, root: &Path) -> Result<bool> {
+    let Some(location) = read_named_value(key, "InstallLocation")? else {
+        return Ok(false);
+    };
+    Ok(location
+        .units()
+        .is_ok_and(|units| units.into_iter().eq(root.to_string_lossy().encode_utf16())))
+}
+
+pub(super) fn uninstall_references(root: &Path) -> Result<Vec<PathBuf>> {
+    uninstall_references_at(UNINSTALL_KEY, root)
+}
+
+fn uninstall_references_at(subkey: &str, root: &Path) -> Result<Vec<PathBuf>> {
+    let Some((key, _)) = uninstall_key_at(subkey, false)? else {
+        return Ok(Vec::new());
+    };
+    if !uninstall_location_matches(&key, root)? {
+        return Ok(Vec::new());
+    }
+    // The receipt and these two registry values are separate durable writes.
+    // A stopped installer can leave each pointing to a different version.
+    let versions = root.join("versions");
+    let shell_versions = super::path_for_shell(&versions.to_string_lossy());
+    let mut references = Vec::new();
+    for name in ["UninstallString", "QuietUninstallString"] {
+        let Some(value) = read_named_value(&key, name)? else {
+            continue;
+        };
+        let command = String::from_utf16(&value.units()?)?;
+        let Some((executable, _)) = command.strip_prefix('"').and_then(|s| s.split_once('"'))
+        else {
+            continue;
+        };
+        let executable = Path::new(executable);
+        if let Some(directory) = executable.parent()
+            && directory.parent() == Some(Path::new(&shell_versions))
+            && let Some(version) = directory.file_name()
+            && executable.file_name() == Some("codex-usage-monit.exe".as_ref())
+        {
+            references.push(versions.join(version).join("codex-usage-monit.exe"));
+        }
+    }
+    Ok(references)
 }
 
 fn owned_uninstall_key_at(subkey: &str, root: &Path) -> Result<RegKey> {
@@ -323,6 +366,73 @@ mod tests {
             );
             let _ = HKCU.delete_subkey_all(&self.0);
         }
+    }
+
+    #[test]
+    fn native_prune_retains_both_settings_targets_after_interrupted_registration() {
+        let isolated = IsolatedKey::new();
+        let root = Path::new(r"\\?\C:\Users\Test User\AppData\Local\codex-usage-monit");
+        assert!(
+            uninstall_references_at(&isolated.0, root)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(uninstall_key_at(&isolated.0, false).unwrap().is_none());
+        let (key, _) = uninstall_key_at(&isolated.0, true).unwrap().unwrap();
+        let normal = root
+            .join("versions")
+            .join("new")
+            .join("codex-usage-monit.exe");
+        let quiet = root
+            .join("versions")
+            .join("old")
+            .join("codex-usage-monit.exe");
+        key.set_value(
+            "UninstallString",
+            &format!(
+                "\"{}\" uninstall",
+                super::super::path_for_shell(&normal.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        key.set_value(
+            "QuietUninstallString",
+            &format!(
+                "\"{}\" uninstall --format json",
+                super::super::path_for_shell(&quiet.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        assert!(
+            uninstall_references_at(&isolated.0, root)
+                .unwrap()
+                .is_empty()
+        );
+        key.set_value("InstallLocation", &r"C:\unrelated-installation")
+            .unwrap();
+        assert!(
+            uninstall_references_at(&isolated.0, root)
+                .unwrap()
+                .is_empty()
+        );
+        key.set_value("InstallLocation", &root.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(
+            uninstall_references_at(&isolated.0, root).unwrap(),
+            [normal, quiet.clone()]
+        );
+        key.delete_value("UninstallString").unwrap();
+        assert_eq!(uninstall_references_at(&isolated.0, root).unwrap(), [quiet]);
+        key.set_value(
+            "QuietUninstallString",
+            &r#""C:\other\codex-usage-monit.exe" uninstall"#,
+        )
+        .unwrap();
+        assert!(
+            uninstall_references_at(&isolated.0, root)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

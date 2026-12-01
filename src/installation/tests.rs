@@ -321,6 +321,37 @@ fn recorder_recovery_write_failure_keeps_pending_in_returned_receipt() {
 }
 
 #[test]
+#[cfg(windows)]
+fn prune_reads_settings_only_for_an_active_standalone_receipt() {
+    let (_temp, mut receipt) = fixture();
+    let uninstaller = receipt.root.join("versions/original/codex-usage-monit.exe");
+    let pending = receipt.root.join("versions/pending/codex-usage-monit.exe");
+    let registered = receipt.root.join("versions/selected/codex-usage-monit.exe");
+    receipt.uninstall_executable = Some(uninstaller.clone());
+    receipt.pending_recorder_executable = Some(pending.clone());
+    for state in ["installed", "uninstall_pending"] {
+        receipt.state = state.to_owned();
+        let protected = references_for_receipt(Some(receipt.clone()), |root| {
+            assert_eq!(root, receipt.root);
+            Ok(vec![registered.clone()])
+        })
+        .unwrap();
+        assert_eq!(
+            protected,
+            [registered.clone(), uninstaller.clone(), pending.clone()]
+        );
+    }
+    let unexpected =
+        |_: &Path| -> Result<Vec<PathBuf>> { panic!("unrelated Settings registration") };
+    assert!(references_for_receipt(None, unexpected).unwrap().is_empty());
+    receipt.state = "uninstalled".into();
+    references_for_receipt(Some(receipt.clone()), unexpected).unwrap();
+    receipt.state = "installed".into();
+    receipt.owner = "package-manager".into();
+    references_for_receipt(Some(receipt), unexpected).unwrap();
+}
+
+#[test]
 fn recorder_repair_rebinds_settings_before_writing_registration_ids() {
     let (_temp, mut receipt) = fixture();
     let original = receipt.root.join("versions/original/codex-usage-monit.exe");

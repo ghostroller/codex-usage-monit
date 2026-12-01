@@ -431,14 +431,28 @@ pub(crate) fn ownership_preflight_at(root: &Path) -> Result<()> {
 #[cfg(windows)]
 pub(crate) fn referenced_executables() -> Result<Vec<PathBuf>> {
     let root = crate::update::installation_root()?;
-    Ok(read_receipt(&root, &user_sid()?)?
-        .map(|r| {
-            r.uninstall_executable
-                .into_iter()
-                .chain(r.pending_recorder_executable)
-                .collect()
-        })
-        .unwrap_or_default())
+    references_for_receipt(
+        read_receipt(&root, &user_sid()?)?,
+        native::uninstall_references,
+    )
+}
+
+#[cfg(windows)]
+fn references_for_receipt(
+    receipt: Option<InstallReceipt>,
+    settings: impl FnOnce(&Path) -> Result<Vec<PathBuf>>,
+) -> Result<Vec<PathBuf>> {
+    let Some(receipt) = receipt else {
+        return Ok(Vec::new());
+    };
+    let mut references = if receipt.owner == OWNER && receipt.state != "uninstalled" {
+        settings(&receipt.root)?
+    } else {
+        Vec::new()
+    };
+    references.extend(receipt.uninstall_executable);
+    references.extend(receipt.pending_recorder_executable);
+    Ok(references)
 }
 
 fn recover_path(receipt: &mut InstallReceipt, backend: &mut impl UserPath) -> Result<()> {
