@@ -975,7 +975,10 @@ fn registered_options_for_mutation_with(
         .as_ref()
         .filter(|journal| journal.phase != "complete");
     let Some(registration) = read(pending)? else {
-        return Ok(None);
+        // The manager can be empty after a failed replacement. Repair can
+        // still recreate the journal's target, so uninstall must check its
+        // ownership and clean it up just like a live registration.
+        return Ok(pending.map(|journal| journal.target.clone()));
     };
     if let Some(journal) = pending {
         validate_resume_registration(journal, Some(&registration))?;
@@ -1822,6 +1825,47 @@ mod tests {
         assert_eq!(
             registered_options_for_mutation_with(&root, read).unwrap(),
             Some(journal.target)
+        );
+    }
+
+    #[test]
+    fn installer_uninstall_checks_absent_tasks_for_a_resumable_upgrade() {
+        let (temp, mut journal) = fixture();
+        let root = temp.path().join("coordination");
+        create_private_directory(&root).unwrap();
+        let owned_id = "installer-registration";
+        for (phase, target_id, should_remove, confirmed) in [
+            ("failed", Some(owned_id), true, true),
+            ("replacing", Some("another-registration"), false, false),
+            ("failed", None, false, false),
+            ("complete", Some(owned_id), false, true),
+        ] {
+            journal.phase = phase.into();
+            journal.target.installer_registration_id = target_id.map(str::to_owned);
+            save_journal(&root, &journal).unwrap();
+            let options = registered_options_for_mutation_with(&root, |_| Ok(None)).unwrap();
+            let mut removed = false;
+            let result = super::super::uninstall_matching_registration(
+                options.as_ref(),
+                owned_id,
+                |options| {
+                    assert_eq!(options, &journal.target);
+                    removed = true;
+                    clear_journal(&root)
+                },
+            )
+            .unwrap();
+            assert_eq!(result, confirmed);
+            assert_eq!(removed, should_remove);
+            assert_eq!(read_journal(&root).unwrap().is_none(), should_remove);
+        }
+        clear_journal(&root).unwrap();
+        let options = registered_options_for_mutation_with(&root, |_| Ok(None)).unwrap();
+        assert!(
+            super::super::uninstall_matching_registration(options.as_ref(), owned_id, |_| panic!(
+                "no registration or pending upgrade"
+            ))
+            .unwrap()
         );
     }
 

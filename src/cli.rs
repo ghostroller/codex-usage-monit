@@ -1460,7 +1460,9 @@ fn run_install(
         }
         command.args(["service", "install", "--format", "json"]);
         let registration = crate::installation::with_recorder_registration(&executable, |id| {
-            command.arg("--installer-registration-id").arg(id);
+            if let Some(id) = id {
+                command.arg("--installer-registration-id").arg(id);
+            }
             let result = crate::bounded_process::output(
                 &mut command,
                 Duration::from_secs(180),
@@ -1492,6 +1494,9 @@ fn run_install(
                 eprintln!("{}", crate::domain::terminal_safe_text(&error));
             }
             return Ok(2);
+        }
+        if !registration.ownership_supported {
+            report.diagnostic = Some("The selected version registered the recorder without an ownership ID. To remove it, run service uninstall before uninstalling the application.".into());
         }
     }
     write_installation_report(&report, args.format, 0)

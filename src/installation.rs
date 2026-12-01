@@ -88,12 +88,15 @@ pub(crate) struct InstallReport {
     pub receipt: InstallReceipt,
     pub path: PathReport,
     pub update: Option<UpdateReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 pub(crate) struct RecorderRegistrationResult<T> {
     pub operation: Result<T>,
     pub receipt: InstallReceipt,
     pub recovery_error: Option<String>,
+    pub ownership_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -626,6 +629,7 @@ pub(crate) fn install(options: InstallOptions) -> Result<InstallReport> {
         receipt,
         path,
         update: Some(update),
+        diagnostic: None,
     })
 }
 
@@ -660,6 +664,7 @@ pub(crate) fn repair() -> Result<InstallReport> {
         receipt,
         path,
         update: None,
+        diagnostic: None,
     })
 }
 
@@ -738,7 +743,7 @@ fn unregister_owned_task(
 
 pub(crate) fn with_recorder_registration<T>(
     expected: &Path,
-    callback: impl FnOnce(&str) -> Result<T>,
+    callback: impl FnOnce(Option<&str>) -> Result<T>,
 ) -> Result<RecorderRegistrationResult<T>> {
     require_windows()?;
     let root = crate::update::installation_root()?;
@@ -755,20 +760,42 @@ pub(crate) fn with_recorder_registration<T>(
             && expected.file_name() == Some(std::ffi::OsStr::new("codex-usage-monit.exe")),
         "install_recorder_invalid: expected an immutable installed executable"
     );
-    let mut random = [0_u8; 16];
-    getrandom::fill(&mut random)
-        .map_err(|error| anyhow::anyhow!("install_recorder_identity_failed: {error}"))?;
-    let id = format!("{:032x}", u128::from_le_bytes(random));
+    let output = crate::bounded_process::output(
+        std::process::Command::new(&expected).args(["remote-agent", "info"]),
+        std::time::Duration::from_secs(15),
+        32 * 1024,
+    )?;
+    ensure!(
+        output.status.success(),
+        "install_recorder_invalid: selected executable could not report its capabilities"
+    );
+    let info: crate::remote_agent_manager::AgentInfo = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        info.schema_version == 1 && info.product == "codex-usage-monit",
+        "install_recorder_invalid: unexpected selected executable identity"
+    );
+    let id = if info.installer_registration_id_supported {
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|error| anyhow::anyhow!("install_recorder_identity_failed: {error}"))?;
+        Some(format!("{:032x}", u128::from_le_bytes(random)))
+    } else {
+        None
+    };
     crate::update::with_installation_lock(|| {
-        receipt.pending_recorder_executable = Some(expected);
-        receipt.pending_recorder_registration_id = Some(id.clone());
-        write_receipt(&receipt)
+        prepare_recorder_receipt(
+            &mut receipt,
+            &expected,
+            &info.version,
+            id.as_deref(),
+            native::register_uninstall,
+        )
     })?;
-    let operation = callback(&id);
+    let operation = callback(id.as_deref());
     let recovery_error = recover_recorder(&mut receipt)
         .and_then(|()| {
             ensure!(
-                operation.is_err() || receipt.recorder_registration_id.as_deref() == Some(&id),
+                operation.is_err() || id.is_none() || receipt.recorder_registration_id == id,
                 "install_recorder_changed: the recorder registration was replaced before installer ownership could be confirmed"
             );
             Ok(())
@@ -779,7 +806,34 @@ pub(crate) fn with_recorder_registration<T>(
         operation,
         receipt,
         recovery_error,
+        ownership_supported: info.installer_registration_id_supported,
     })
+}
+
+fn prepare_recorder_receipt(
+    receipt: &mut InstallReceipt,
+    executable: &Path,
+    version: &str,
+    id: Option<&str>,
+    register_uninstall: impl FnOnce(&InstallReceipt) -> Result<()>,
+) -> Result<()> {
+    // Settings can still point to the original install after a CLI update.
+    // Bind it to a reader that understands the selected recorder's receipt.
+    receipt.uninstall_executable = Some(executable.to_owned());
+    receipt.display_version = version.to_owned();
+    if let Some(id) = id {
+        register_uninstall(receipt)?;
+        receipt.pending_recorder_executable = Some(executable.to_owned());
+        receipt.pending_recorder_registration_id = Some(id.to_owned());
+        write_receipt(receipt)
+    } else {
+        // Old binaries understand only a shared task name. Relinquish any
+        // earlier claim before registration, including across interruption.
+        receipt.task_identity = None;
+        receipt.recorder_registration_id = None;
+        write_receipt(receipt)?;
+        register_uninstall(receipt)
+    }
 }
 
 fn recover_recorder(receipt: &mut InstallReceipt) -> Result<()> {

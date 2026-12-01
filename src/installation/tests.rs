@@ -321,6 +321,57 @@ fn recorder_recovery_write_failure_keeps_pending_in_returned_receipt() {
 }
 
 #[test]
+fn recorder_repair_rebinds_settings_before_writing_registration_ids() {
+    let (_temp, mut receipt) = fixture();
+    let original = receipt.root.join("versions/original/codex-usage-monit.exe");
+    let selected = receipt.root.join("versions/selected/codex-usage-monit.exe");
+    receipt.uninstall_executable = Some(original.clone());
+    write_receipt(&receipt).unwrap();
+    prepare_recorder_receipt(&mut receipt, &selected, "1.2.3", Some("new"), |updated| {
+        assert_eq!(updated.uninstall_executable.as_ref(), Some(&selected));
+        assert_eq!(updated.display_version, "1.2.3");
+        let old = read_receipt(&updated.root, &updated.user_sid)?.unwrap();
+        assert_eq!(old.uninstall_executable, Some(original));
+        assert!(old.pending_recorder_registration_id.is_none());
+        Ok(())
+    })
+    .unwrap();
+    let persisted = read_receipt(&receipt.root, &receipt.user_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted.pending_recorder_registration_id.as_deref(),
+        Some("new")
+    );
+    assert_eq!(
+        persisted.pending_recorder_executable.as_ref(),
+        Some(&selected)
+    );
+    assert_eq!(persisted.uninstall_executable.as_ref(), Some(&selected));
+}
+
+#[test]
+fn legacy_selected_recorder_relinquishes_the_shared_name_before_registration() {
+    let (_temp, mut receipt) = fixture();
+    let selected = receipt.root.join("versions/legacy/codex-usage-monit.exe");
+    receipt.task_identity = Some("shared-task".into());
+    receipt.recorder_registration_id = Some("previous-registration".into());
+    write_receipt(&receipt).unwrap();
+    prepare_recorder_receipt(&mut receipt, &selected, "1.0.0", None, |updated| {
+        let persisted = read_receipt(&updated.root, &updated.user_sid)?.unwrap();
+        assert_eq!(persisted.uninstall_executable.as_ref(), Some(&selected));
+        assert!(persisted.task_identity.is_none());
+        assert!(persisted.pending_recorder_executable.is_none());
+        let legacy = serde_json::to_value(&persisted)?;
+        assert!(legacy.get("recorderRegistrationId").is_none());
+        assert!(legacy.get("pendingRecorderRegistrationId").is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert!(unregister_owned_task(&mut receipt, |_, _| panic!("no ownership claim")).unwrap());
+}
+
+#[test]
 fn legacy_receipt_and_pending_legacy_registration_do_not_authorize_uninstall() {
     let (_temp, mut receipt) = fixture();
     receipt.task_identity = Some("legacy-task".into());

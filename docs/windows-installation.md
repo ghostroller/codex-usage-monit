@@ -142,6 +142,8 @@ replace it using `service install`, the new task has its own lifecycle.
 Application uninstall preserves that task. It also preserves a task when an
 older installation receipt has only the per-user task name. To remove a
 preserved recorder, run `service uninstall` before removing the user command.
+If the selected version predates registration IDs, install or repair starts its
+recorder and reports that it requires the same explicit removal.
 
 Failed updates recover forward. Do not point the recorder back to an old version
 after a newer writer may have migrated its data. See [application updates](remote-updates.md)
