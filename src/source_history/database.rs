@@ -1501,7 +1501,7 @@ mod tests {
         assert_eq!(
             stats,
             DatabaseIoStats {
-                reused_scopes: 1,
+                reused_scopes: 2, // The nested read and the nested write share their outer connections.
                 calls: 3,
                 connection_opens: 2,
                 write_connection_opens: 1,

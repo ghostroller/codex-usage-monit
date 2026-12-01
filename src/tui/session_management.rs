@@ -63,6 +63,8 @@ pub(super) enum DeleteCompletion {
 
 #[derive(Default)]
 pub(super) struct SessionManagementState {
+    #[cfg(test)]
+    pub(super) task_deletion_checks: std::cell::Cell<usize>,
     pub(super) config: Option<CollectConfig>,
     pub(super) deleted: HashMap<String, DeletedSessionInfo>,
     pub(super) expanded: bool,
@@ -178,6 +180,10 @@ impl App {
     }
 
     pub(super) fn is_deleted_task(&self, task: &TaskRecord) -> bool {
+        #[cfg(test)]
+        self.session_management
+            .task_deletion_checks
+            .set(self.session_management.task_deletion_checks.get() + 1);
         self.deleted_thread_identity(task).is_some()
     }
 

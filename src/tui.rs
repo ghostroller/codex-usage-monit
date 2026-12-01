@@ -2972,7 +2972,13 @@ impl App {
             let query_now = UtcTimestamp::now().max(self.snapshot.as_of);
             self.summary_backfill_pending = summary_history_backfill_needed(&history, query_now);
         }
-        self.prepared_trends = None;
+        if self
+            .prepared_trends
+            .as_ref()
+            .is_some_and(|view| !view.matches_history(&history))
+        {
+            self.prepared_trends = None;
+        }
         self.history = history;
         if !summary_inputs_unchanged {
             self.summary_cache = None;
@@ -3404,24 +3410,26 @@ impl App {
     }
 
     fn filtered_task_rows(&self) -> Vec<TaskListRow> {
-        self.filtered_task_rows_with_expanded(Some(&self.expanded_task_threads))
+        self.filtered_task_rows_with_total(Some(&self.expanded_task_threads))
+            .0
     }
 
-    fn filtered_task_rows_with_expanded(
+    fn filtered_task_rows_with_total(
         &self,
         expanded_task_threads: Option<&HashSet<String>>,
-    ) -> Vec<TaskListRow> {
+    ) -> (Vec<TaskListRow>, usize) {
         let query = self.task_search.to_lowercase();
-        let filtered = self
-            .snapshot
-            .tasks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, task)| {
-                (!self.is_deleted_task(task) && self.task_matches_filter_query(task, &query))
-                    .then_some(index)
-            })
-            .collect::<Vec<_>>();
+        let mut ordinary_task_count = 0;
+        let mut filtered = Vec::new();
+        for (index, task) in self.snapshot.tasks.iter().enumerate() {
+            if self.is_deleted_task(task) {
+                continue;
+            }
+            ordinary_task_count += 1;
+            if self.task_matches_filter_query(task, &query) {
+                filtered.push(index);
+            }
+        }
         if self.task_list_mode == TaskListMode::Flat {
             let mut rows = filtered
                 .into_iter()
@@ -3436,7 +3444,7 @@ impl App {
                 })
                 .collect();
             self.insert_deleted_task_rows(&mut rows);
-            return rows;
+            return (rows, ordinary_task_count);
         }
 
         let visible_by_thread = filtered
@@ -3506,7 +3514,7 @@ impl App {
             );
         }
         self.insert_deleted_task_rows(&mut rows);
-        rows
+        (rows, ordinary_task_count)
     }
 
     fn filtered_task_indices(&self) -> Vec<usize> {
@@ -5271,7 +5279,8 @@ impl App {
         if self.task_list_mode != TaskListMode::Tree {
             return Vec::new();
         }
-        self.filtered_task_rows_with_expanded(None)
+        self.filtered_task_rows_with_total(None)
+            .0
             .into_iter()
             .filter(|row| row.has_children)
             .filter_map(|row| {
@@ -18356,7 +18365,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
     };
     let filtered = &prepared.rows;
     let selected_position = prepared.positions.get(&app.selected_task).copied();
-    let (block, controls) = task_panel_block(area, app, window_only, prepared.session_count);
+    let (block, controls) = task_panel_block(area, app, window_only, &prepared);
     app.task_controls_hitbox = Some(controls);
     let table_inner = block.inner(area);
     let visible_capacity = usize::from(table_inner.height.saturating_sub(1));
@@ -18699,7 +18708,7 @@ fn task_panel_block(
     area: Rect,
     app: &App,
     window_only: bool,
-    filtered_count: usize,
+    prepared: &PreparedOverview,
 ) -> (Block<'static>, TaskControlsHitbox) {
     let palette = app.theme.palette();
     let inner_right = area.right().saturating_sub(1);
@@ -18842,10 +18851,7 @@ fn task_panel_block(
         spans.push(Span::raw(" "));
         title_x = title_x.saturating_add(1);
     }
-    let expand_all = app
-        .prepared_overview
-        .as_ref()
-        .is_some_and(|view| view.all_collapsed);
+    let expand_all = prepared.all_collapsed;
     let collapse_width = if compact {
         3
     } else {
@@ -18853,10 +18859,7 @@ fn task_panel_block(
     };
     let collapse_all = title_hitbox(area, title_x, collapse_width);
     let collapse_style = Style::default().fg(palette.muted);
-    let collapse_available = app
-        .prepared_overview
-        .as_ref()
-        .is_some_and(|view| view.collapsible);
+    let collapse_available = prepared.collapsible;
     let collapse_shortcut_style = if tree_selected && collapse_available && app.shortcuts_active() {
         Style::default()
             .fg(palette.accent)
@@ -19045,12 +19048,9 @@ fn task_panel_block(
                     return " Deleted · retained usage ".to_string();
                 }
                 format!(
-                    " {filtered_count}/{} · {} {} ",
-                    app.snapshot
-                        .tasks
-                        .iter()
-                        .filter(|candidate| !app.is_deleted_task(candidate))
-                        .count(),
+                    " {}/{} · {} {} ",
+                    prepared.session_count,
+                    prepared.ordinary_task_count,
                     task.status.label(),
                     status_evidence(task.status_provenance, task.status_confidence)
                 )

@@ -10,6 +10,13 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct SharedHistorySeries<T>(Arc<Vec<T>>);
 
+impl<T> SharedHistorySeries<T> {
+    /// Equal identities denote the same immutable input until the next copy-on-write mutation.
+    pub(crate) fn shares_records_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl<T> Clone for SharedHistorySeries<T> {
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))

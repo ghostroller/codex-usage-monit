@@ -269,7 +269,10 @@ fn unreadable_account_history_keeps_cli_usage_and_reports_partial() {
     };
     let summary_args = ["summary", "--range", "7d", "--metric", "tokens"];
     let baseline = run(&summary_args);
-    assert_eq!(baseline["projects"][0]["label"], "cli-report-project");
+    assert_eq!(
+        baseline["projects"][0]["label"],
+        "cli-report-project @ local"
+    );
     // From this point the requested usage can only come from persisted history.
     std::fs::rename(
         codex_home.join("sessions/rollout-cli-reports.jsonl"),
@@ -298,7 +301,10 @@ fn unreadable_account_history_keeps_cli_usage_and_reports_partial() {
     let summary = run(&summary_args);
     assert_eq!(summary["schemaVersion"], 1);
     assert_eq!(summary["value"], baseline["value"]);
-    assert_eq!(summary["projects"][0]["label"], "cli-report-project");
+    assert_eq!(
+        summary["projects"][0]["label"],
+        baseline["projects"][0]["label"]
+    );
     let quota_warning = |warnings: &Value| {
         warnings.as_array().unwrap().iter().any(|warning| {
             warning

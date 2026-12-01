@@ -6,6 +6,9 @@ use super::{
     App, TaskListMode, TaskListRow, TaskRowKind, TaskSourceFilter, Theme, View,
     ensure_summary_cache, prepare_trend_data_at,
 };
+use crate::history::{
+    HistoryData, LocalHalfHourBucket, QuotaPoint, SharedHistorySeries, WeeklyLocalPoint,
+};
 use crate::time::{Duration, UtcTimestamp};
 use crate::trends::{TrendsReport, trend_day_bounds};
 
@@ -16,6 +19,7 @@ pub(super) struct PreparedOverview {
     pub(super) rows: Vec<TaskListRow>,
     pub(super) positions: HashMap<usize, usize>,
     pub(super) session_count: usize,
+    pub(super) ordinary_task_count: usize,
     pub(super) collapsible: bool,
     pub(super) all_collapsed: bool,
 }
@@ -28,7 +32,8 @@ impl PreparedOverview {
     }
 
     fn new(app: &App) -> Self {
-        let rows = app.filtered_task_rows();
+        let (rows, ordinary_task_count) =
+            app.filtered_task_rows_with_total(Some(&app.expanded_task_threads));
         let positions = rows
             .iter()
             .enumerate()
@@ -50,6 +55,7 @@ impl PreparedOverview {
             rows,
             positions,
             session_count,
+            ordinary_task_count,
             collapsible: !collapsible.is_empty(),
             all_collapsed,
         }
@@ -88,16 +94,29 @@ impl PreparedTurns {
 }
 
 pub(super) struct PreparedTrends {
-    multiplier: bool,
+    quota: SharedHistorySeries<QuotaPoint>,
+    buckets: SharedHistorySeries<LocalHalfHourBucket>,
+    weekly: SharedHistorySeries<WeeklyLocalPoint>,
     next_observation: Option<UtcTimestamp>,
     pub(super) report: Arc<TrendsReport>,
 }
 
 impl PreparedTrends {
+    pub(super) fn matches_history(&self, history: &HistoryData) -> bool {
+        self.quota.shares_records_with(&history.quota_points)
+            && self.buckets.shares_records_with(&history.half_hour_buckets)
+            && self
+                .weekly
+                .shares_records_with(&history.weekly_local_points)
+            && self.report.history_warnings == history.warnings
+            && self.report.history_read_only == history.read_only
+    }
+
     fn matches(&self, app: &App, now: UtcTimestamp) -> bool {
         self.report.as_of <= now
             && self.report.day_offset == app.trend_day_offset
-            && self.multiplier == app.api_long_context_multiplier
+            && self.report.api_long_context_multiplier == app.api_long_context_multiplier
+            && self.matches_history(&app.history)
             && self.next_observation.is_none_or(|boundary| now < boundary)
             && self.report.half_hour_bounds == trend_day_bounds(now, app.trend_day_offset)
     }
@@ -129,7 +148,9 @@ impl PreparedTrends {
             .filter(|at| *at > now)
             .min();
         Self {
-            multiplier: app.api_long_context_multiplier,
+            quota: app.history.quota_points.clone(),
+            buckets: app.history.half_hour_buckets.clone(),
+            weekly: app.history.weekly_local_points.clone(),
             next_observation,
             report: Arc::new(prepare_trend_data_at(app, now)),
         }

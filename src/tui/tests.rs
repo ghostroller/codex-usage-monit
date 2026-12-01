@@ -2503,6 +2503,26 @@ fn tui_retries_partial_quota_after_repair_with_an_unchanged_projection_revision(
 }
 
 #[test]
+fn overview_redraw_does_not_reclassify_offscreen_tasks_for_the_status_count() {
+    let task_count = 128;
+    let mut app = interaction_test_app(task_count, 1);
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    let checks = &app.session_management.task_deletion_checks;
+    assert!(checks.get() >= task_count);
+    assert_eq!(
+        app.prepared_overview.as_ref().unwrap().ordinary_task_count,
+        task_count
+    );
+    let before_redraw = checks.get();
+    app.focus = Focus::Turns;
+    terminal.draw(|frame| render(frame, &mut app)).unwrap();
+    // The selected session may be checked while drawing controls. A footer
+    // scan would also check every offscreen row on this unchanged delivery.
+    assert!(app.session_management.task_deletion_checks.get() - before_redraw < task_count);
+}
+
+#[test]
 fn redraw_reuses_rows_and_trends_until_view_inputs_change() {
     let mut app = interaction_test_app(5, 2);
     let now = UtcTimestamp::from_utc(2026, 8, 30, 9, 2, 0).unwrap();
@@ -2789,7 +2809,7 @@ fn logical_remote_live_overlay_keeps_host_label_tree_and_single_parent() {
     app.snapshot = snapshot;
     app.trusted_remote_parent_edges = trusted_edges;
     app.task_list_mode = TaskListMode::Tree;
-    let rows = app.filtered_task_rows_with_expanded(None);
+    let (rows, _) = app.filtered_task_rows_with_total(None);
     let child_index = app
         .snapshot
         .tasks
@@ -8113,6 +8133,7 @@ fn filter_clear_controls_reserve_query_space_across_layout_boundaries() {
     app.turn_search = "model".to_string();
     app.turn_search_before_edit.clone_from(&app.turn_search);
 
+    app.prepare_view(UtcTimestamp::now());
     for scope in WindowScope::ALL {
         app.window_scope = scope;
         for width in 60..=140 {
@@ -8120,7 +8141,7 @@ fn filter_clear_controls_reserve_query_space_across_layout_boundaries() {
                 Rect::new(0, 0, width, 10),
                 &app,
                 true,
-                app.filtered_task_indices().len(),
+                app.prepared_overview.as_ref().unwrap(),
             );
             assert_eq!(controls.clear_search.width, 5, "task width={width}");
             let query_start = controls.search.x.saturating_add("Filter:".len() as u16);

@@ -4604,28 +4604,34 @@ mod tests {
         let global = acquire_service_recorder_activation_gate_with(&coordination, || Ok(()))
             .unwrap()
             .unwrap();
-        let _history_singleton = match try_acquire_recorder_instance_lock(&history).unwrap() {
+        let history_singleton = match try_acquire_recorder_instance_lock(&history).unwrap() {
             TryRecorderInstanceLock::Acquired(guard) => guard,
             TryRecorderInstanceLock::Busy => panic!("fresh history singleton must be available"),
         };
 
-        // HistoryRuntime deliberately takes the same current-user shared gate
-        // for the one-way V1 -> V2 transition. Keeping the service-start gate
-        // alive here would therefore look busy to this process's inode
-        // registry even though both requests are shared.
-        assert_eq!(
-            runtime.ensure_v2_active().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+        // The recorder keeps its history singleton for its entire lifetime.
+        // Activation borrows it and takes the shared service gate independently.
+        let activate = || {
+            crate::history_application::activate_history_with_recorder(&runtime, &history_singleton)
+        };
+        let blocked = activate().unwrap_err();
+        assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            blocked
+                .to_string()
+                .contains("service registration is changing")
         );
+        assert!(matches!(
+            runtime.ownership().load_manifest().unwrap(),
+            OwnershipManifestStatus::Initialized(manifest)
+                if manifest.state() == HistoryOwnershipState::V1Active
+        ));
         drop(global);
         assert!(matches!(
             crate::service::try_acquire_service_cutover_exclusive_at(&coordination).unwrap(),
             TryRecorderInstanceLock::Acquired(_)
         ));
-        assert_eq!(
-            runtime.ensure_v2_active().unwrap().state(),
-            HistoryOwnershipState::V2Active
-        );
+        assert_eq!(activate().unwrap().state(), HistoryOwnershipState::V2Active);
     }
 
     #[test]
