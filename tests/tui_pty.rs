@@ -297,10 +297,11 @@ fn remote_setup_errors_are_visible_in_the_real_windows_tui() {
         label_is_bold(screen, "Overview") && screen.contents().contains("Settings")
     });
     session.send(b"4");
-    session.wait_for("new remote control", |screen| {
-        screen
-            .rows(0, START_SIZE.cols)
-            .any(|row| row.contains("[N]New"))
+    session.wait_for("enabled new remote control", |screen| {
+        // The empty config starts with automatic sync disabled. Its loaded value
+        // distinguishes a clickable control from the placeholder in the first frame.
+        let contents = screen.contents();
+        contents.contains("Automatic sync: Off") && contents.contains("[N]New")
     });
     let (row, column) = session
         .parser
