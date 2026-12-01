@@ -769,9 +769,10 @@ pub(crate) fn with_recorder_registration<T>(
         output.status.success(),
         "install_recorder_invalid: selected executable could not report its capabilities"
     );
-    let info: crate::remote_agent_manager::AgentInfo = serde_json::from_slice(&output.stdout)?;
+    let info: crate::remote_agent_manager::AgentInfoResponse =
+        serde_json::from_slice(&output.stdout)?;
     ensure!(
-        info.schema_version == 1 && info.product == "codex-usage-monit",
+        info.identity.schema_version == 1 && info.identity.product == "codex-usage-monit",
         "install_recorder_invalid: unexpected selected executable identity"
     );
     let id = if info.installer_registration_id_supported {
@@ -786,7 +787,7 @@ pub(crate) fn with_recorder_registration<T>(
         prepare_recorder_receipt(
             &mut receipt,
             &expected,
-            &info.version,
+            &info.identity.version,
             id.as_deref(),
             native::register_uninstall,
         )

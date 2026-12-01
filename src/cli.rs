@@ -1608,7 +1608,10 @@ fn run_remote_agent(config: &CollectConfig, args: RemoteAgentArgs) -> Result<i32
     match args.action {
         RemoteAgentAction::Info { sha256 } => {
             let info = crate::remote_agent_manager::AgentInfo::local();
-            let info = if sha256 { info.with_checksum()? } else { info };
+            let info = crate::remote_agent_manager::AgentInfoResponse {
+                identity: if sha256 { info.with_checksum()? } else { info },
+                installer_registration_id_supported: cfg!(windows),
+            };
             write_stdout(&format!("{}\n", serde_json::to_string(&info)?))?;
         }
         RemoteAgentAction::Install { sha256 } => {

@@ -49,10 +49,19 @@ pub(crate) struct AgentInfo {
     pub build_id: String,
     pub target: String,
     pub protocol_version: u32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub installer_registration_id_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable_sha256: Option<String>,
+}
+
+/// Capabilities reported by the running binary are independent of the fields
+/// that identify its published release manifest.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentInfoResponse {
+    #[serde(flatten)]
+    pub identity: AgentInfo,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installer_registration_id_supported: bool,
 }
 
 impl AgentInfo {
@@ -64,7 +73,6 @@ impl AgentInfo {
             build_id: env!("MONIT_BUILD_ID").into(),
             target: env!("MONIT_BUILD_TARGET").into(),
             protocol_version: REMOTE_PROTOCOL_VERSION,
-            installer_registration_id_supported: cfg!(windows),
             executable_sha256: None,
         }
     }
@@ -617,7 +625,6 @@ fn read_local_bundle(bundle: &Path, target: &str) -> Result<(AgentInfo, Vec<u8>)
         build_id: manifest.build_id,
         target: target.to_owned(),
         protocol_version: manifest.protocol_version,
-        installer_registration_id_supported: false,
         executable_sha256: None,
     };
     let binary = crate::release::read_bundle_binary(bundle, &expected)?;
@@ -1496,16 +1503,19 @@ mod tests {
         let encoded = serde_json::to_vec(&local).unwrap();
         let mut remote: AgentInfo = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(serde_json::to_vec(&remote).unwrap(), encoded);
-        let mut legacy = serde_json::to_value(&local).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("installerRegistrationIdSupported");
+        let legacy: AgentInfoResponse = serde_json::from_slice(&encoded).unwrap();
+        assert!(!legacy.installer_registration_id_supported);
+        let response = AgentInfoResponse {
+            identity: local.clone(),
+            installer_registration_id_supported: true,
+        };
+        let modern = serde_json::to_vec(&response).unwrap();
         assert!(
-            !serde_json::from_value::<AgentInfo>(legacy)
+            serde_json::from_slice::<AgentInfoResponse>(&modern)
                 .unwrap()
                 .installer_registration_id_supported
         );
+        assert_eq!(serde_json::from_slice::<AgentInfo>(&modern).unwrap(), local);
         remote.protocol_version -= 1;
         let error = remote.check_protocol().unwrap_err().to_string();
         assert!(error.contains("agent_version_mismatch"));

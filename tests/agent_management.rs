@@ -49,6 +49,12 @@ fn bootstrap_info_is_independent_of_state_catalog_and_usage_protocol() {
     .unwrap();
     assert_eq!(info["schemaVersion"], 1);
     assert_eq!(
+        info.get("installerRegistrationIdSupported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        cfg!(windows)
+    );
+    assert_eq!(
         info["protocolVersion"],
         codex_usage_monit::remote_protocol::REMOTE_PROTOCOL_VERSION
     );
