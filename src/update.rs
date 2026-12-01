@@ -348,10 +348,12 @@ fn install_bytes(root: &Path, info: &AgentInfo, bytes: &[u8]) -> Result<Installe
         ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             BINARIES.write_atomically(&executable, bytes)?;
-            executable_permissions(&executable)?;
         }
         Err(error) => return Err(error.into()),
     }
+    // A previous installation may have published the matching 0600 file
+    // and stopped before granting execute permission.
+    executable_permissions(&executable)?;
     let installed = InstalledVersion {
         version: info.version.clone(),
         build_id: info.build_id.clone(),

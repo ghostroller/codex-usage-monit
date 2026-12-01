@@ -51,6 +51,34 @@ fn immutable_install_rejects_tampering_and_retains_other_versions() {
     validate_version(&root, &second).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn immutable_install_retry_restores_execute_permission_after_publication() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, root, installed) = fixture();
+    fs::set_permissions(&installed.executable, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(
+        installed
+            .executable
+            .parent()
+            .unwrap()
+            .join(VERSION_METADATA),
+    )
+    .unwrap();
+    let retried = install_bytes(&root, &AgentInfo::local(), b"trusted candidate fixture").unwrap();
+    assert_eq!(retried, installed);
+    assert_eq!(
+        fs::metadata(&retried.executable)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    validate_version(&root, &retried).unwrap();
+}
+
 #[test]
 fn standalone_adoption_requires_explicit_choice_before_recorder_mutation() {
     let (temp, root, target) = fixture();

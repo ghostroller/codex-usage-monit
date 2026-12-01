@@ -57,6 +57,10 @@ pub(crate) struct InstallReceipt {
     #[serde(default)]
     path_empty_value_before: Option<RegistryValue>,
     pub task_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recorder_registration_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_recorder_registration_id: Option<String>,
     #[serde(default)]
     pub pending_recorder_executable: Option<PathBuf>,
     /// Also a GC reference while the user uninstall entry exists.
@@ -597,6 +601,8 @@ pub(crate) fn install(options: InstallOptions) -> Result<InstallReport> {
         path_entry: None,
         path_empty_value_before: None,
         task_identity: None,
+        recorder_registration_id: None,
+        pending_recorder_registration_id: None,
         pending_recorder_executable: None,
         uninstall_executable: None,
         display_version: String::new(),
@@ -657,9 +663,7 @@ pub(crate) fn repair() -> Result<InstallReport> {
     })
 }
 
-/// The CLI supplies the existing trusted service-uninstall path. It is called
-/// only for a task that this install explicitly recorded as its own.
-pub(crate) fn uninstall(unregister: impl FnOnce(&str) -> Result<()>) -> Result<UninstallReport> {
+pub(crate) fn uninstall() -> Result<UninstallReport> {
     require_windows()?;
     let root = crate::update::installation_root()?;
     if !root.exists() {
@@ -687,7 +691,8 @@ pub(crate) fn uninstall(unregister: impl FnOnce(&str) -> Result<()>) -> Result<U
         write_receipt(&receipt)
     })?;
     let path = change_path(&mut receipt, &mut backend, false)?;
-    unregister_owned_task(&mut receipt, unregister)?;
+    let recorder_removed =
+        unregister_owned_task(&mut receipt, crate::service::uninstall_installer_recorder)?;
     let removed = crate::update::unregister_cli(&receipt.executable)?;
     if removed {
         native::unregister_uninstall(&receipt)?;
@@ -695,28 +700,45 @@ pub(crate) fn uninstall(unregister: impl FnOnce(&str) -> Result<()>) -> Result<U
         receipt.uninstall_executable = None;
         write_receipt(&receipt)?;
     }
+    let mut diagnostics = Vec::new();
+    if !recorder_removed {
+        diagnostics.push("Recorder ownership could not be confirmed for this installation. Any current recorder was preserved; use service status to inspect it.");
+    }
+    if !removed {
+        diagnostics.push("The command is still in use. Close existing sessions and rerun uninstall from the immutable version executable. Versions, configuration and history are retained.");
+    }
     Ok(UninstallReport {
-        schema_version: 1, outcome: if removed { "complete" } else { "pending" }.into(),
-        executable: Some(receipt.executable), path: Some(path), data_preserved: true,
-        diagnostic: (!removed).then(|| "The command is still in use. PATH and owned background registration were removed; close existing sessions and rerun uninstall from the selected executable shown by doctor. Versions, configuration and history are retained.".into()),
+        schema_version: 1,
+        outcome: if removed { "complete" } else { "pending" }.into(),
+        executable: Some(receipt.executable),
+        path: Some(path),
+        data_preserved: true,
+        diagnostic: (!diagnostics.is_empty()).then(|| diagnostics.join(" ")),
     })
 }
 
 fn unregister_owned_task(
     receipt: &mut InstallReceipt,
-    unregister: impl FnOnce(&str) -> Result<()>,
-) -> Result<()> {
+    unregister: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<bool> {
     if let Some(identity) = &receipt.task_identity {
-        unregister(identity)?;
+        // An older receipt records only the per-user name, shared by every
+        // registration on this account. It cannot prove instance ownership.
+        let removed = match &receipt.recorder_registration_id {
+            Some(id) => unregister(identity, id)?,
+            None => false,
+        };
         receipt.task_identity = None;
+        receipt.recorder_registration_id = None;
         write_receipt(receipt)?;
+        return Ok(removed);
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn with_recorder_registration<T>(
     expected: &Path,
-    callback: impl FnOnce() -> Result<T>,
+    callback: impl FnOnce(&str) -> Result<T>,
 ) -> Result<RecorderRegistrationResult<T>> {
     require_windows()?;
     let root = crate::update::installation_root()?;
@@ -733,12 +755,26 @@ pub(crate) fn with_recorder_registration<T>(
             && expected.file_name() == Some(std::ffi::OsStr::new("codex-usage-monit.exe")),
         "install_recorder_invalid: expected an immutable installed executable"
     );
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| anyhow::anyhow!("install_recorder_identity_failed: {error}"))?;
+    let id = format!("{:032x}", u128::from_le_bytes(random));
     crate::update::with_installation_lock(|| {
         receipt.pending_recorder_executable = Some(expected);
+        receipt.pending_recorder_registration_id = Some(id.clone());
         write_receipt(&receipt)
     })?;
-    let operation = callback();
-    let recovery_error = recover_recorder(&mut receipt).err().map(|e| e.to_string());
+    let operation = callback(&id);
+    let recovery_error = recover_recorder(&mut receipt)
+        .and_then(|()| {
+            ensure!(
+                operation.is_err() || receipt.recorder_registration_id.as_deref() == Some(&id),
+                "install_recorder_changed: the recorder registration was replaced before installer ownership could be confirmed"
+            );
+            Ok(())
+        })
+        .err()
+        .map(|e| e.to_string());
     Ok(RecorderRegistrationResult {
         operation,
         receipt,
@@ -752,17 +788,22 @@ fn recover_recorder(receipt: &mut InstallReceipt) -> Result<()> {
 
 fn recover_recorder_using(
     receipt: &mut InstallReceipt,
-    inspect: impl FnOnce(&Path) -> Result<Option<String>>,
+    inspect: impl FnOnce(&Path, &str) -> Result<Option<String>>,
 ) -> Result<()> {
     let Some(expected) = receipt.pending_recorder_executable.as_deref() else {
         return Ok(());
     };
-    // The service layer distinguishes genuine absence from an untrusted or
-    // changed definition. Only absence or full identity proof clears pending.
-    let identity = inspect(expected)?;
     let mut recovered = receipt.clone();
-    recovered.task_identity = identity;
+    if let Some(id) = receipt.pending_recorder_registration_id.as_deref()
+        && let Some(identity) = inspect(expected, id)?
+    {
+        recovered.task_identity = Some(identity);
+        recovered.recorder_registration_id = Some(id.to_owned());
+    }
+    // A failed replacement can leave the previous owned task installed.
+    // Any retained older claim is independently rechecked at removal.
     recovered.pending_recorder_executable = None;
+    recovered.pending_recorder_registration_id = None;
     write_receipt(&recovered)?;
     *receipt = recovered;
     Ok(())

@@ -136,10 +136,12 @@ in-use launcher prevents its removal, close old sessions and run `uninstall` aga
 from the immutable executable reported by `doctor`. A changed task definition or
 unknown installation owner stops automatic removal instead of guessing ownership.
 
-The installer owns a recorder only when it was registered with `-Recorder on-logon`
-or `install --recorder on-logon` (including `install repair`). A recorder created
-separately with `service install` has its own lifecycle: run `service uninstall`
-before uninstalling the user command if you also want to remove that task.
+The installer owns the recorder registration created by `-Recorder on-logon` or
+`install --recorder on-logon` (including `install repair`). If you later
+replace it using `service install`, the new task has its own lifecycle.
+Application uninstall preserves that task. It also preserves a task when an
+older installation receipt has only the per-user task name. To remove a
+preserved recorder, run `service uninstall` before removing the user command.
 
 Failed updates recover forward. Do not point the recorder back to an old version
 after a newer writer may have migrated its data. See [application updates](remote-updates.md)

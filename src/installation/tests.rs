@@ -176,6 +176,8 @@ fn fixture() -> (tempfile::TempDir, InstallReceipt) {
         path_entry: None,
         path_empty_value_before: None,
         task_identity: None,
+        recorder_registration_id: None,
+        pending_recorder_registration_id: None,
         pending_recorder_executable: None,
         uninstall_executable: None,
         display_version: String::new(),
@@ -253,17 +255,19 @@ fn receipt_is_separate_and_foreign_identity_or_owner_is_rejected() {
 fn uninstall_passes_exact_task_identity_and_keeps_it_when_unregister_fails() {
     let (_temp, mut receipt) = fixture();
     receipt.task_identity = Some("\\codex-usage-monit-fixture-user".into());
+    receipt.recorder_registration_id = Some("original-registration".into());
     write_receipt(&receipt).unwrap();
-    let error = unregister_owned_task(&mut receipt, |expected| {
+    let error = unregister_owned_task(&mut receipt, |expected, id| {
         assert_eq!(expected, "\\codex-usage-monit-fixture-user");
+        assert_eq!(id, "original-registration");
         bail!("task changed outside the installer")
     })
     .unwrap_err();
     assert!(error.to_string().contains("task changed"));
     assert!(receipt.task_identity.is_some());
-    unregister_owned_task(&mut receipt, |_| Ok(())).unwrap();
+    assert!(unregister_owned_task(&mut receipt, |_, _| Ok(true)).unwrap());
     assert!(receipt.task_identity.is_none());
-    unregister_owned_task(&mut receipt, |_| {
+    unregister_owned_task(&mut receipt, |_, _| {
         panic!("no owned task must not unregister anything")
     })
     .unwrap();
@@ -274,23 +278,29 @@ fn recorder_recovery_claims_only_proven_identity_and_blocks_changed_definition()
     let (_temp, mut receipt) = fixture();
     let expected = receipt.root.join("versions/build/codex-usage-monit.exe");
     receipt.pending_recorder_executable = Some(expected.clone());
+    receipt.pending_recorder_registration_id = Some("new".into());
     write_receipt(&receipt).unwrap();
-    assert!(recover_recorder_using(&mut receipt, |_| bail!("untrusted task fingerprint")).is_err());
+    assert!(
+        recover_recorder_using(&mut receipt, |_, _| bail!("untrusted task fingerprint")).is_err()
+    );
     assert_eq!(
         receipt.pending_recorder_executable.as_ref(),
         Some(&expected)
     );
     assert!(receipt.task_identity.is_none());
-    recover_recorder_using(&mut receipt, |actual| {
+    recover_recorder_using(&mut receipt, |actual, id| {
         assert_eq!(actual, expected);
+        assert_eq!(id, "new");
         Ok(Some("trusted-task-id".into()))
     })
     .unwrap();
     assert_eq!(receipt.task_identity.as_deref(), Some("trusted-task-id"));
+    assert_eq!(receipt.recorder_registration_id.as_deref(), Some("new"));
     assert!(receipt.pending_recorder_executable.is_none());
     receipt.pending_recorder_executable = Some(expected);
-    recover_recorder_using(&mut receipt, |_| Ok(None)).unwrap();
-    assert!(receipt.task_identity.is_none());
+    receipt.pending_recorder_registration_id = Some("replacement".into());
+    recover_recorder_using(&mut receipt, |_, _| Ok(None)).unwrap();
+    assert_eq!(receipt.recorder_registration_id.as_deref(), Some("new"));
     assert!(receipt.pending_recorder_executable.is_none());
 }
 
@@ -299,12 +309,38 @@ fn recorder_recovery_write_failure_keeps_pending_in_returned_receipt() {
     let (_temp, mut receipt) = fixture();
     let expected = receipt.root.join("versions/build/codex-usage-monit.exe");
     receipt.pending_recorder_executable = Some(expected.clone());
+    receipt.pending_recorder_registration_id = Some("pending".into());
     // A directory in the receipt's slot makes the atomic write fail without
     // touching registry state or relying on a platform-specific ACL failure.
     std::fs::create_dir(receipt.root.join(RECEIPT)).unwrap();
-    assert!(recover_recorder_using(&mut receipt, |_| Ok(Some("trusted-task-id".into()))).is_err());
+    assert!(
+        recover_recorder_using(&mut receipt, |_, _| Ok(Some("trusted-task-id".into()))).is_err()
+    );
     assert_eq!(receipt.pending_recorder_executable, Some(expected));
     assert!(receipt.task_identity.is_none());
+}
+
+#[test]
+fn legacy_receipt_and_pending_legacy_registration_do_not_authorize_uninstall() {
+    let (_temp, mut receipt) = fixture();
+    receipt.task_identity = Some("legacy-task".into());
+    receipt.pending_recorder_executable =
+        Some(receipt.root.join("versions/build/codex-usage-monit.exe"));
+    write_receipt(&receipt).unwrap();
+    let mut loaded = read_receipt(&receipt.root, &receipt.user_sid)
+        .unwrap()
+        .unwrap();
+    recover_recorder_using(&mut loaded, |_, _| {
+        panic!("legacy pending task has no registration ID")
+    })
+    .unwrap();
+    assert!(
+        !unregister_owned_task(&mut loaded, |_, _| panic!(
+            "legacy task has no ownership proof"
+        ))
+        .unwrap()
+    );
+    assert!(loaded.task_identity.is_none());
 }
 
 #[test]

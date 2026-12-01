@@ -160,6 +160,9 @@ pub struct ServiceOptions {
     /// unchanged; the full task fingerprint and upgrade journal bind the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_host: Option<WindowsRecorderHost>,
+    /// Per-registration ownership proof for the Windows user installer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installer_registration_id: Option<String>,
     pub codex_home: PathBuf,
     pub codex_bin: Option<PathBuf>,
     pub history_dir: PathBuf,
@@ -219,6 +222,7 @@ impl ServiceOptions {
         Self {
             executable,
             windows_host: None,
+            installer_registration_id: None,
             codex_home,
             codex_bin: None,
             history_dir,
@@ -286,6 +290,10 @@ impl ServiceOptions {
         if let Some(project_mapping_file) = self.project_mapping_file.as_deref() {
             arguments.push(OsString::from("--service-project-mapping-file"));
             arguments.push(project_mapping_file.as_os_str().to_owned());
+        }
+        if let Some(id) = &self.installer_registration_id {
+            arguments.push(OsString::from("--installer-registration-id"));
+            arguments.push(OsString::from(id.as_str()));
         }
         arguments.extend([
             OsString::from("--history-dir"),
@@ -1083,6 +1091,39 @@ pub fn uninstall(options: &ServiceOptions) -> Result<ServiceStatus> {
     let _upgrade_guard = upgrade::mutation_lock(&root)?;
     let registered = upgrade::registered_options_for_mutation(&root)?;
     let options = registered.as_ref().unwrap_or(options);
+    uninstall_registered(&root, options)
+}
+
+/// A SID-scoped task name can be reused by a later independent installation.
+/// Hold the same lock as service install and upgrade through the actual removal.
+pub(crate) fn uninstall_installer_recorder(task_name: &str, id: &str) -> Result<bool> {
+    let root = service_coordination_root()?;
+    let _guard = upgrade::mutation_lock(&root)?;
+    if task_name != windows_task_name(&windows_current_user_sid()?) {
+        bail!("install_ownership_conflict: the recorder task name differs from the receipt");
+    }
+    let registered = upgrade::registered_options_for_mutation(&root)?;
+    uninstall_matching_registration(registered.as_ref(), id, |options| {
+        uninstall_registered(&root, options).map(|_| ())
+    })
+}
+
+fn uninstall_matching_registration(
+    registered: Option<&ServiceOptions>,
+    id: &str,
+    remove: impl FnOnce(&ServiceOptions) -> Result<()>,
+) -> Result<bool> {
+    let Some(options) = registered else {
+        return Ok(true);
+    };
+    if options.installer_registration_id.as_deref() != Some(id) {
+        return Ok(false);
+    }
+    remove(options)?;
+    Ok(true)
+}
+
+fn uninstall_registered(root: &Path, options: &ServiceOptions) -> Result<ServiceStatus> {
     match current_platform() {
         Platform::MacOs => replace_service_after_quiescence(
             options,
@@ -1104,7 +1145,7 @@ pub fn uninstall(options: &ServiceOptions) -> Result<ServiceStatus> {
         )?,
         Platform::Unsupported => bail!("background service management is unsupported"),
     }
-    upgrade::clear_journal(&root)?;
+    upgrade::clear_journal(root)?;
     status(options)
 }
 
@@ -4272,6 +4313,38 @@ mod tests {
         assert_eq!(
             systemd_definition_id(systemd_unit(&options).as_bytes()).unwrap(),
             options.service_definition_id()
+        );
+    }
+
+    #[test]
+    fn installer_uninstall_preserves_an_independently_reregistered_recorder() {
+        let owned_id = "original-registration";
+        let mut current = windows_options();
+        assert!(
+            !uninstall_matching_registration(Some(&current), owned_id, |_| {
+                panic!("independently installed recorder must be preserved")
+            })
+            .unwrap()
+        );
+        current.installer_registration_id = Some("new-registration".into());
+        assert!(
+            !uninstall_matching_registration(Some(&current), owned_id, |_| {
+                panic!("replacement recorder must be preserved")
+            })
+            .unwrap()
+        );
+        current.installer_registration_id = Some(owned_id.into());
+        let mut removed = false;
+        assert!(
+            uninstall_matching_registration(Some(&current), owned_id, |_| {
+                removed = true;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(removed);
+        assert!(
+            uninstall_matching_registration(None, owned_id, |_| panic!("already absent")).unwrap()
         );
     }
 

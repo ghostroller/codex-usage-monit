@@ -888,7 +888,10 @@ pub fn registered_status(fallback: &ServiceOptions) -> Result<ServiceStatus> {
 
 /// Installer recovery can claim a task only after both its full definition and
 /// immutable business executable match, even if its first heartbeat failed.
-pub(crate) fn trusted_registration_identity(expected_executable: &Path) -> Result<Option<String>> {
+pub(crate) fn trusted_registration_identity(
+    expected_executable: &Path,
+    expected_id: &str,
+) -> Result<Option<String>> {
     if current_platform() != Platform::Windows {
         bail!("Windows task identity requested on another platform");
     }
@@ -897,6 +900,9 @@ pub(crate) fn trusted_registration_identity(expected_executable: &Path) -> Resul
     let Some(registration) = read_registration()? else {
         return Ok(None);
     };
+    if registration.options.installer_registration_id.as_deref() != Some(expected_id) {
+        return Ok(None);
+    }
     ensure_service_definition_is_trusted_at(
         &root,
         ServiceDefinitionObservation::Fingerprint(registration.fingerprint),
@@ -1262,6 +1268,9 @@ fn parse_registered_options(
         values.get("--perf-log").map(PathBuf::from),
     );
     options.codex_bin = values.get("--codex-bin").map(PathBuf::from);
+    options.installer_registration_id = values
+        .get("--installer-registration-id")
+        .map(|id| (*id).to_owned());
     options.trace_log = values.get("--trace-log").map(PathBuf::from);
     options.remotes_config_file = values.get("--service-remotes-config").map(PathBuf::from);
     options.project_mapping_file = values
@@ -1386,7 +1395,8 @@ mod tests {
     #[test]
     fn registration_import_preserves_every_option_and_rejects_unknown_or_changed_arguments() {
         let (_temp, journal) = fixture();
-        let options = journal.target;
+        let mut options = journal.target;
+        options.installer_registration_id = Some("installer-registration-fixture".into());
         let mut args = vec![options.executable.to_string_lossy().into_owned()];
         args.extend(
             options

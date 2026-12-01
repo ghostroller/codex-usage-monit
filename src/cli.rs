@@ -660,6 +660,9 @@ struct RecordArgs {
     #[arg(long, hide = true, value_name = "SHA256")]
     service_definition_id: Option<String>,
 
+    #[arg(long, hide = true)]
+    installer_registration_id: Option<String>,
+
     /// Internal project mapping path preserved by service registrations.
     #[arg(long, hide = true, value_name = "FILE")]
     service_project_mapping_file: Option<PathBuf>,
@@ -693,7 +696,7 @@ enum ServiceAction {
     #[cfg(windows)]
     Machine(machine::MachineArgs),
     /// Install and start the current user's background recorder.
-    Install(ServiceStatusArgs),
+    Install(ServiceInstallArgs),
     /// Replace an existing recorder with this build, preserving its configuration and enabled state.
     Upgrade(ServiceStatusArgs),
     /// Show registration state and the recorder's latest heartbeat.
@@ -708,6 +711,14 @@ enum ServiceAction {
     Restart(ServiceStatusArgs),
     /// Repair a known managed registration using its saved options.
     Repair(ServiceStatusArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct ServiceInstallArgs {
+    #[command(flatten)]
+    output: ServiceStatusArgs,
+    #[arg(long, hide = true)]
+    installer_registration_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1178,30 +1189,7 @@ fn run_with_event_log(
             );
         }
         Command::Uninstall(args) => {
-            let report = crate::installation::uninstall(|expected_identity| {
-                let history = default_history_root()
-                    .map(absolute_path)
-                    .ok_or_else(|| anyhow::anyhow!("a user state directory is unavailable"))?;
-                let options = build_service_options(
-                    &config,
-                    history.clone(),
-                    default_status_file(&history),
-                    None,
-                    None,
-                )?;
-                let registered = crate::service::registered_status(&options)?;
-                if registered.installed {
-                    anyhow::ensure!(
-                        registered
-                            .registration_path
-                            .as_ref()
-                            .is_some_and(|path| { path.to_string_lossy() == expected_identity }),
-                        "install_ownership_conflict: the current recorder does not match this installation receipt"
-                    );
-                }
-                uninstall_service(&options)?;
-                Ok(())
-            })?;
+            let report = crate::installation::uninstall()?;
             let code = if report.outcome == "pending" { 2 } else { 0 };
             return write_installation_report(&report, args.format, code);
         }
@@ -1471,7 +1459,8 @@ fn run_install(
             command.arg("--trace-log").arg(path);
         }
         command.args(["service", "install", "--format", "json"]);
-        let registration = crate::installation::with_recorder_registration(&executable, || {
+        let registration = crate::installation::with_recorder_registration(&executable, |id| {
+            command.arg("--installer-registration-id").arg(id);
             let result = crate::bounded_process::output(
                 &mut command,
                 Duration::from_secs(180),
@@ -3833,11 +3822,12 @@ fn run_service(
     }
     let (status, output_format) = match args.action {
         ServiceAction::Install(args) => {
+            options.installer_registration_id = args.installer_registration_id;
             #[cfg(windows)]
             {
                 options.executable = crate::update::install_current()?;
             }
-            (install_service(&options)?, Some(args))
+            (install_service(&options)?, Some(args.output))
         }
         ServiceAction::Status(args) => (crate::service::registered_status(&options)?, Some(args)),
         ServiceAction::Uninstall => (uninstall_service(&options)?, None),
@@ -4845,6 +4835,9 @@ fn recorder_service_options_for_identity(
     expected.no_rollout_cache = config.rollout_cache_dir.is_none();
     expected.remotes_config_file = remotes_config_file.map(absolute_path);
     expected.project_mapping_file = args.service_project_mapping_file.clone().map(absolute_path);
+    expected
+        .installer_registration_id
+        .clone_from(&args.installer_registration_id);
     #[cfg(windows)]
     {
         expected.environment_path = config
@@ -7433,9 +7426,12 @@ mod tests {
         assert!(matches!(
             install.command,
             Some(Command::Service(ServiceArgs {
-                action: ServiceAction::Install(ServiceStatusArgs {
-                    format: FormatArg::Json,
-                    compact: true,
+                action: ServiceAction::Install(ServiceInstallArgs {
+                    output: ServiceStatusArgs {
+                        format: FormatArg::Json,
+                        compact: true
+                    },
+                    installer_registration_id: None,
                 }),
             }))
         ));
