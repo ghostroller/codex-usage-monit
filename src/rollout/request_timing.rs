@@ -75,7 +75,7 @@ pub(super) fn insert_evidence(
 #[derive(Default)]
 pub(super) struct RequestTiming<'a> {
     turn_id: Option<String>,
-    has_task_start: bool,
+    open_task_starts: HashSet<&'a str>,
     ready_at: Option<UtcTimestamp>,
     last_user_input: Option<(UserInputSource, UtcTimestamp)>,
     started_at: Option<UtcTimestamp>,
@@ -87,28 +87,36 @@ pub(super) struct RequestTiming<'a> {
 }
 
 impl<'a> RequestTiming<'a> {
-    pub(super) fn set_turn(&mut self, turn_id: Option<&str>) {
+    pub(super) fn reset_turns(&mut self) {
+        self.open_task_starts.clear();
+        self.set_turn(None);
+    }
+
+    fn set_turn(&mut self, turn_id: Option<&str>) {
         self.turn_id = turn_id.map(str::to_owned);
-        self.has_task_start = false;
         self.last_terminal_at = None;
         self.clear_request();
     }
 
     pub(super) fn start_turn(&mut self, turn_id: &'a str) {
         self.set_turn(Some(turn_id));
-        self.has_task_start = true;
+        self.open_task_starts.insert(turn_id);
     }
 
     pub(super) fn finish_turn(&mut self, turn_id: &str, resumed: Option<&str>) {
+        self.open_task_starts.remove(turn_id);
         if self.turn_id.as_deref() == Some(turn_id) {
             self.set_turn(resumed);
-            self.has_task_start = resumed.is_some();
         }
     }
 
     pub(super) fn context(&mut self, turn_id: Option<&'a str>, at: Option<UtcTimestamp>) {
         if self.turn_id.as_deref() != turn_id {
-            if self.has_task_start {
+            if self
+                .turn_id
+                .as_deref()
+                .is_some_and(|id| self.open_task_starts.contains(id))
+            {
                 return;
             }
             self.set_turn(turn_id);

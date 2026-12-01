@@ -20,10 +20,14 @@ fn task(ms: i64, kind: &str, turn: &str) -> Value {
 }
 
 fn request(ms: i64, response: &str, output: u64) -> Value {
+    turn_request(ms, "outer", response, output)
+}
+
+fn turn_request(ms: i64, turn: &str, response: &str, output: u64) -> Value {
     row(
         ms,
         "token_usage_record",
-        json!({"thread_id":"owner","turn_id":"outer",
+        json!({"thread_id":"owner","turn_id":turn,
         "response_id":response,"usage":usage(100, 0, output, 0, output + 100)}),
     )
 }
@@ -37,7 +41,6 @@ fn output(ms: i64) -> Value {
 }
 
 fn speed(rows: Vec<Value>, redacted: bool) -> Option<EstimatedOutputSpeed> {
-    let dir = TempDir::new().unwrap();
     let mut records = vec![
         row(0, "session_meta", json!({"id":"owner"})),
         task(0, "task_started", "outer"),
@@ -49,9 +52,14 @@ fn speed(rows: Vec<Value>, redacted: bool) -> Option<EstimatedOutputSpeed> {
     ];
     records.extend(rows);
     records.push(task(60_000, "task_complete", "outer"));
+    speed_in_turn(&records, "outer", redacted)
+}
+
+fn speed_in_turn(records: &[Value], turn_id: &str, redacted: bool) -> Option<EstimatedOutputSpeed> {
+    let dir = TempDir::new().unwrap();
     write_jsonl(
         &dir.path().join("sessions/rollout-request.jsonl"),
-        &records,
+        records,
         false,
     );
     let mut cfg = config(dir.path());
@@ -60,7 +68,7 @@ fn speed(rows: Vec<Value>, redacted: bool) -> Option<EstimatedOutputSpeed> {
     dataset
         .turns
         .iter()
-        .find(|turn| turn.turn_id == "outer")
+        .find(|turn| turn.turn_id == turn_id)
         .unwrap()
         .estimated_output_speed
 }
@@ -157,6 +165,124 @@ fn outer_turn_resumes_only_after_fresh_input_on_nested_finish_or_abort() {
             ),
             (400, 2_000, 1)
         );
+    }
+}
+
+#[test]
+fn nested_finish_preserves_whether_the_outer_turn_had_a_task_start() {
+    for explicit_start in [false, true] {
+        let mut rows = vec![row(0, "session_meta", json!({"id":"owner"}))];
+        if explicit_start {
+            rows.push(task(0, "task_started", "outer"));
+        }
+        rows.extend([
+            row(0, "turn_context", json!({"turn_id":"outer"})),
+            task(1_000, "task_started", "inner"),
+            task(2_000, "task_complete", "inner"),
+            row(3_000, "turn_context", json!({"turn_id":"next"})),
+            turn_request(5_000, "next", "next-request", 400),
+        ]);
+        let speed = speed_in_turn(&rows, "next", false);
+        assert_eq!(
+            speed.map(|speed| speed.duration_ms),
+            (!explicit_start).then_some(2_000)
+        );
+    }
+}
+
+#[test]
+fn nested_unscoped_user_input_cannot_time_an_inner_request() {
+    let outer_input = json!({"type":"message","role":"user","turn_id":"outer",
+        "content":[{"type":"input_text","text":"Outer prompt"}]});
+    let forms = [
+        row(
+            1_010,
+            "event_msg",
+            json!({"type":"user_message","message":"Outer prompt"}),
+        ),
+        row(
+            1_010,
+            "response_item",
+            json!({"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Outer prompt"}]}),
+        ),
+        row(
+            1_010,
+            "event_msg",
+            json!({"type":"item_completed",
+            "item":{"type":"UserMessage","content":[{"type":"text","text":"Outer prompt"}]}}),
+        ),
+    ];
+    for redacted in [true, false] {
+        for input in &forms {
+            let rows = [
+                row(0, "session_meta", json!({"id":"owner"})),
+                task(0, "task_started", "outer"),
+                row(1_000, "response_item", outer_input.clone()),
+                task(1_005, "task_started", "inner"),
+                input.clone(),
+                turn_request(3_010, "inner", "unanchored", 600),
+                row(
+                    4_000,
+                    "event_msg",
+                    json!({"type":"user_message","turn_id":"inner","message":"Inner prompt"}),
+                ),
+                turn_request(6_000, "inner", "anchored", 400),
+            ];
+            let speed = speed_in_turn(&rows, "inner", redacted).unwrap();
+            assert_eq!(
+                (speed.output_tokens, speed.duration_ms, speed.request_count),
+                (400, 2_000, 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_counter_mirrors_use_the_same_turn_as_replayed_usage() {
+    let first = usage(100, 0, 300, 0, 400);
+    let second = usage(100, 0, 400, 0, 500);
+    let counter = |ms, total: &Value, last: &Value| {
+        row(
+            ms,
+            "event_msg",
+            json!({"type":"token_count","info":{"total_token_usage":total,"last_token_usage":last}}),
+        )
+    };
+    for end in ["task_complete", "turn_aborted"] {
+        let dir = TempDir::new().unwrap();
+        let mut rows = vec![
+            row(0, "session_meta", json!({"id":"owner"})),
+            task(0, "task_started", "outer"),
+            task(1_000, "task_started", "inner"),
+            turn_request(2_000, "inner", "inner-request", 300),
+        ];
+        if end == "turn_aborted" {
+            // Refreshing an already active outer context keeps inner on top.
+            rows.push(row(2_001, "turn_context", json!({"turn_id":"outer"})));
+        }
+        rows.extend([
+            counter(2_005, &first, &first),
+            task(2_200, end, "inner"),
+            turn_request(4_000, "outer", "outer-request", 400),
+            counter(4_005, &usage(200, 0, 700, 0, 900), &second),
+            task(5_000, "task_complete", "outer"),
+        ]);
+        write_jsonl(
+            &dir.path().join("sessions/rollout-request.jsonl"),
+            &rows,
+            false,
+        );
+        let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+        assert_eq!(dataset.calls.len(), 2);
+        for (turn, expected_output) in [("inner", 300), ("outer", 400)] {
+            let turn = dataset
+                .turns
+                .iter()
+                .find(|row| row.turn_id == turn)
+                .unwrap();
+            assert_eq!(turn.token_usage.output_tokens, expected_output);
+        }
     }
 }
 

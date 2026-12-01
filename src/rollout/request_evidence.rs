@@ -1,5 +1,13 @@
 //! Reconcile source-owned request records with their legacy counter mirrors.
-use super::*;
+use std::collections::{HashMap, HashSet};
+
+use crate::domain::TokenUsage;
+use crate::time::UtcTimestamp;
+
+use super::{
+    NATIVE_USAGE_EVENT_ID_PREFIX, ParsedEvent, ParsedEvents, RequestUsageEvent, RolloutDataset,
+    ThreadBuilder, TokenCountEvent, push_replay_warning,
+};
 
 #[derive(Default)]
 struct TurnRequests<'a> {
@@ -9,91 +17,57 @@ struct TurnRequests<'a> {
     inconsistent: bool,
 }
 
-pub(super) fn request_covered_counters(
+pub(super) fn covered_request_prefixes(
     events: &ParsedEvents,
     as_of: Option<UtcTimestamp>,
-) -> HashSet<usize> {
+) -> HashMap<&str, usize> {
     let mut turns = HashMap::<&str, TurnRequests<'_>>::new();
-    let mut counters = Vec::new();
-    let mut current_turn = None;
-    let mut pending_request = None;
-    let mut covered = HashSet::new();
     for (index, event) in events.iter().enumerate() {
-        if as_of.is_some_and(|now| parsed_event_available_at(event).is_some_and(|at| at > now)) {
-            pending_request = None;
+        let ParsedEvent::RequestUsage(request) = event else {
+            continue;
+        };
+        if as_of.is_some_and(|cutoff| request.timestamp > cutoff) {
             continue;
         }
-        match event {
-            ParsedEvent::TaskStarted { turn_id, .. } => {
-                current_turn = Some(turn_id.as_str());
-                pending_request = None;
+        let state = turns.entry(&request.turn_id).or_default();
+        match state.requests.insert(&request.response_id, request.usage) {
+            Some(previous) if previous != request.usage => state.inconsistent = true,
+            Some(_) => {}
+            None => state.sum.add_assign(request.usage),
+        }
+        if let Some(total) = request.turn_usage {
+            if total == state.sum {
+                state.covered_through = Some(index);
+            } else {
+                // A native suffix does not prove coverage of an earlier
+                // legacy-only prefix or an inherited cumulative gap.
+                state.inconsistent = true;
             }
-            ParsedEvent::TurnContext { payload, .. } => {
-                if let Some(turn) = string_field_in(payload, &["turn_id", "turnId"]) {
-                    if current_turn != Some(turn) {
-                        pending_request = None;
-                    }
-                    current_turn = Some(turn);
-                }
-            }
-            ParsedEvent::RequestUsage(request) => {
-                let RequestUsageEvent {
-                    turn_id,
-                    response_id,
-                    usage,
-                    turn_usage,
-                    ..
-                } = request.as_ref();
-                let state = turns.entry(turn_id).or_default();
-                match state.requests.insert(response_id, *usage) {
-                    Some(previous) if previous != *usage => state.inconsistent = true,
-                    Some(_) => {}
-                    None => state.sum.add_assign(*usage),
-                }
-                if let Some(total) = turn_usage {
-                    if *total == state.sum && !state.inconsistent {
-                        state.covered_through = Some(index);
-                    } else {
-                        // A native suffix does not prove coverage of an earlier
-                        // legacy-only prefix or an inherited cumulative gap.
-                        state.inconsistent = true;
-                    }
-                }
-                pending_request = Some((turn_id.as_str(), *usage));
-            }
-            ParsedEvent::TokenCount(counter) => {
-                let TokenCountEvent {
-                    total_usage,
-                    last_usage,
-                    ..
-                } = counter.as_ref();
-                if let Some(turn) = current_turn {
-                    counters.push((index, turn));
-                    // Consume only one following mirror, retaining its counter
-                    // baseline so later legacy-only deltas remain countable.
-                    if let Some((request_turn, usage)) = pending_request.take()
-                        && request_turn == turn
-                        && *last_usage == Some(usage)
-                        && total_usage.is_some_and(|total| {
-                            total.has_valid_breakdown() && total.total_tokens >= usage.total_tokens
-                        })
-                    {
-                        covered.insert(index);
-                    }
-                }
-            }
-            _ => {}
         }
     }
-    for (index, turn) in counters {
-        if let Some(state) = turns.get(turn)
-            && !state.inconsistent
-            && state.covered_through.is_some_and(|end| index <= end)
-        {
-            covered.insert(index);
-        }
-    }
-    covered
+    turns
+        .into_iter()
+        .filter_map(|(turn, state)| {
+            state
+                .covered_through
+                .filter(|_| !state.inconsistent)
+                .map(|end| (turn, end))
+        })
+        .collect()
+}
+
+pub(super) fn counter_mirrors_request(
+    request: Option<&RequestUsageEvent>,
+    counter_turn: Option<&str>,
+    counter: &TokenCountEvent,
+) -> bool {
+    request.is_some_and(|request| {
+        counter_turn == Some(request.turn_id.as_str())
+            && counter.last_usage == Some(request.usage)
+            && counter.total_usage.is_some_and(|total| {
+                total.has_valid_breakdown() && total.total_tokens >= request.usage.total_tokens
+            })
+    })
 }
 
 pub(super) fn deduplicate_native_calls(

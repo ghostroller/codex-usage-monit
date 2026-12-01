@@ -373,7 +373,7 @@ fn rollout_memory_chunk_boundary_keeps_global_counter_indices_and_baseline_cow_l
         turn_id: "turn".into(),
         response_id: "request".into(),
         usage,
-        turn_usage: None,
+        turn_usage: Some(usage),
     })));
     events.push(ParsedEvent::TokenCount(Box::new(TokenCountEvent {
         timestamp: at,
@@ -384,8 +384,8 @@ fn rollout_memory_chunk_boundary_keeps_global_counter_indices_and_baseline_cow_l
         rate_limits: None,
     })));
     assert_eq!(
-        request_covered_counters(&events, None),
-        HashSet::from([256])
+        covered_request_prefixes(&events, None),
+        HashMap::from([("turn", 255)])
     );
     assert_eq!(events.iter().enumerate().next_back().unwrap().0, 256);
     let mut events = ParsedEvents::default();

@@ -1764,11 +1764,14 @@ impl<'a> DetailParser<'a> {
         if !self.owner_seen {
             return;
         }
-        let explicit_thread = string(payload, &["thread_id", "threadId"]);
-        if explicit_thread.is_some_and(|thread| thread != self.thread) {
+        if payload
+            .as_object()
+            .is_some_and(|fields| crate::rollout::record_has_foreign_thread(fields, self.thread))
+        {
             return;
         }
         if self.foreign {
+            let explicit_thread = string(payload, &["thread_id", "threadId"]);
             if explicit_thread == Some(self.thread)
                 || crate::rollout::starts_owning_segment(
                     record_type,
@@ -4160,6 +4163,41 @@ mod tests {
         let result = parser.finish();
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].text, "own body");
+    }
+
+    #[test]
+    fn session_details_foreign_passthrough_cannot_claim_or_expose_messages() {
+        let mut parser = DetailParser::new("child", None, None, SessionDetails::default());
+        parser.record(&record(
+            "session_meta",
+            json!({"id":"child","parent_thread_id":"parent"}),
+        ));
+        let user_message = |text| json!({"type":"user_message","turn_id":"one","message":text});
+        for key in [
+            "internal_chat_message_metadata_passthrough",
+            "internalChatMessageMetadataPassthrough",
+        ] {
+            let mut start = json!({"type":"task_started","threadId":"child","turn_id":"one"});
+            start[key] = json!({"threadId":"parent"});
+            parser.record(&record("event_msg", start));
+            parser.record(&record("event_msg", user_message("inherited")));
+        }
+        parser.record(&record(
+            "event_msg",
+            json!({"type":"task_started","threadId":"child","turn_id":"one"}),
+        ));
+        for key in [
+            "internal_chat_message_metadata_passthrough",
+            "internalChatMessageMetadataPassthrough",
+        ] {
+            let mut message = json!({"type":"message","role":"user","turn_id":"one","content":[{"type":"input_text","text":"foreign"}]});
+            message[key] = json!({"thread_id":"parent"});
+            parser.record(&record("response_item", message));
+        }
+        parser.record(&record("event_msg", user_message("child message")));
+        let details = parser.finish();
+        assert_eq!(details.messages.len(), 1);
+        assert_eq!(details.messages[0].text, "child message");
     }
 
     #[test]

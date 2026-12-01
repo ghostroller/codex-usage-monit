@@ -154,7 +154,7 @@ Rollout JSONL 中可利用以下事件重建历史：
 - `task_complete`：完成时间和耗时；
 - `turn_aborted`：中断原因和时间。
 
-近期 rollout 的 `turn_context.effort` 通常可提供 `low/medium/high/xhigh/ultra`，缺少该字段的旧版本显示 unknown。Turns 表格根据该轮记录的 `thread_settings_applied.thread_settings.service_tier` 显示速度标识。`fast` 或兼容的 `priority` 对应黄色模型名和 `F` 后缀，`ultrafast` 对应紫色模型名和 `U` 后缀。轮次详情底栏使用全称 `Fast` 和 `Ultrafast`。Desktop 的 `session_meta.source` 当前仍可能是底层兼容值 `vscode`，具体客户端应优先读取 `originator=Codex Desktop`，子代理角色则优先由结构化 source/thread source 判断。
+近期 rollout 的 `turn_context.effort` 通常可提供 `low/medium/high/xhigh/ultra`，缺少该字段的旧版本显示 unknown。Turns 表格根据该轮生效的 `thread_settings_applied.thread_settings.service_tier` 显示速度标识。`fast` 或兼容的 `priority` 对应黄色模型名和 `F` 后缀，`ultrafast` 对应紫色模型名和 `U` 后缀。轮次详情底栏使用全称 `Fast` 和 `Ultrafast`。Desktop 的 `session_meta.source` 当前仍可能是底层兼容值 `vscode`，具体客户端应优先读取 `originator=Codex Desktop`，子代理角色则优先由结构化 source/thread source 判断。
 
 subagent 的 owning `session_meta` 通常提供直接父 thread：新版位于 `source.subagent.thread_spawn.parent_thread_id`，旧版可回退到顶层 `parent_thread_id` / `forked_from_id`。`forked_from_id` 也可能出现在普通 resume/fork，因此只有 metadata 已确认 subagent 身份时才能建立父子关系；`session_id` 表示根会话，不可代替直接父节点。旧日志缺少父标识、父 rollout 不在扫描范围或父任务被 TUI 过滤时，只能把该 subagent 作为当前视图的根节点。Tree 模式收起父节点时，父行会在渲染层汇总当前过滤树内隐藏后代的 token、所选 reset cycle `TOKEN%`、estimated quota 与 `API EQ.`；展开后恢复逐会话值。该显示层汇总不改变底层 task/turn 归属，也不会影响一次性输出。
 
