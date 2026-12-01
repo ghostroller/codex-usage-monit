@@ -127,6 +127,17 @@ pub(super) fn read_rows(
     cursor: Option<&RowCursor>,
     budget: &mut Budget,
 ) -> io::Result<(Vec<RawRow>, bool)> {
+    let charges_at_page_start = budget.rows;
+    read_row_page(connection, predicate, cursor, budget, charges_at_page_start)
+}
+
+fn read_row_page(
+    connection: &rusqlite::Connection,
+    predicate: &str,
+    cursor: Option<&RowCursor>,
+    budget: &mut Budget,
+    charges_at_page_start: usize,
+) -> io::Result<(Vec<RawRow>, bool)> {
     let query = format!(
         "SELECT namespace,sort_time,record_key,payload FROM history_records WHERE ({predicate}) AND (namespace,sort_time,record_key)>(?1,?2,?3) ORDER BY namespace,sort_time,record_key LIMIT ?4"
     );
@@ -147,7 +158,7 @@ pub(super) fn read_rows(
             .as_blob()
             .map_err(|e| invalid_data(e.to_string()))?;
         if !budget.take(payload.len())? {
-            if result.is_empty() && budget.capacity() > 0 {
+            if budget.rows == charges_at_page_start && budget.capacity() > 0 {
                 return Err(invalid_data(
                     "GC record cannot fit beside its bounded metadata in one work unit",
                 ));
@@ -207,6 +218,9 @@ pub(super) fn scan_family(
     budget: &mut Budget,
     eligible: impl Fn(&str) -> bool,
 ) -> io::Result<(Vec<RawRow>, bool)> {
+    // A namespace seek advances the durable cursor even when the first row
+    // must wait for the next page. Previously charged metadata does not.
+    let charges_at_page_start = budget.rows;
     let mut result = Vec::new();
     while budget.capacity() > 0 {
         let namespace = if let Some(current) = cursor.as_ref().filter(|c| c.sort_time != i64::MAX) {
@@ -224,6 +238,11 @@ pub(super) fn scan_family(
                 return Err(invalid_data("GC namespace exceeds its size limit"));
             }
             if !budget.take(next.len())? {
+                if budget.rows == charges_at_page_start {
+                    return Err(invalid_data(
+                        "GC namespace cannot fit beside its bounded metadata",
+                    ));
+                }
                 return Ok((result, false));
             }
             *cursor = Some(RowCursor {
@@ -246,7 +265,13 @@ pub(super) fn scan_family(
             sql_string(&namespace),
             cutoff.map_or_else(String::new, |at| format!(" AND sort_time<{at}"))
         );
-        let (rows, complete) = read_rows(connection, &predicate, cursor.as_ref(), budget)?;
+        let (rows, complete) = read_row_page(
+            connection,
+            &predicate,
+            cursor.as_ref(),
+            budget,
+            charges_at_page_start,
+        )?;
         if complete {
             *cursor = Some(RowCursor {
                 namespace,
@@ -652,10 +677,47 @@ fn collect_prepared_unit(
 mod tests {
     use crate::time::{Duration, UtcTimestamp};
 
-    use super::collect_unit;
+    use super::{Budget, RowCursor, collect_unit, delete_rows, scan_family};
     use crate::domain::Provenance;
     use crate::history::QuotaPoint;
     use crate::source_history::{RedactionProfile, SourceHistoryStore, SourceKind, SourceMetadata};
+
+    #[test]
+    fn sqlite_gc_resumes_at_first_row_after_namespace_seek_uses_remaining_bytes() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE history_records(namespace TEXT, sort_time INTEGER, record_key TEXT, payload BLOB);
+             INSERT INTO history_records VALUES ('a', 1, 'first', zeroblob(10)), ('b', 1, 'second', zeroblob(10));"
+        ).unwrap();
+        let mut cursor = None;
+        let mut budget = Budget::with_limits(8, 13);
+        let (first, complete) =
+            scan_family(&connection, None, &mut cursor, None, &mut budget, |_| true).unwrap();
+        assert!(!complete);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].cursor.key, "first");
+        delete_rows(&connection, &first).unwrap();
+        let saved = serde_json::to_vec(&cursor).unwrap();
+
+        // A resumed scan that has only mandatory metadata overhead and still
+        // cannot fit the row must fail instead of saving the same cursor forever.
+        let mut resumed: Option<RowCursor> = serde_json::from_slice(&saved).unwrap();
+        let mut budget = Budget::with_limits(8, 13);
+        budget.charge(4).unwrap();
+        let error =
+            scan_family(&connection, None, &mut resumed, None, &mut budget, |_| true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(resumed, cursor);
+
+        let mut resumed = serde_json::from_slice(&saved).unwrap();
+        let mut budget = Budget::with_limits(8, 13);
+        let (second, complete) =
+            scan_family(&connection, None, &mut resumed, None, &mut budget, |_| true).unwrap();
+        assert!(complete);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].cursor.key, "second");
+        assert_eq!(budget.rows, 1);
+    }
 
     #[test]
     fn first_gc_preparation_uses_two_read_connections_and_resumes() {
