@@ -228,6 +228,42 @@ fn malformed_rollout_warning_floods_are_bounded_and_summarized() {
 }
 
 #[test]
+fn consecutive_malformed_records_retain_one_timing_barrier_per_owned_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rollout.jsonl");
+    fs::write(&path, "").unwrap();
+    let file = inspect_rollout_file(&path).unwrap();
+    let invalid = "null\n{broken\n".repeat(100);
+    let input = format!(
+        "{invalid}{}\n{invalid}",
+        r#"{"type":"session_meta","payload":{"id":"owner"}}"#
+    );
+    let config = CollectConfig::default();
+    let parsed = parse_rollout_reader(&file, &config, ParsedFile::default(), input.as_bytes());
+    assert_eq!(parsed.skipped_lines, 400);
+    assert_eq!(parsed.events.len(), 2);
+    assert!(matches!(
+        parsed.events.iter().next(),
+        Some(ParsedEvent::SessionMeta { .. })
+    ));
+    let tail = format!(
+        "{invalid}{}\n{invalid}",
+        r#"{"type":"turn_context","payload":{"turn_id":"turn"}}"#
+    );
+    let appended = parse_rollout_reader(&file, &config, parsed, tail.as_bytes());
+    assert_eq!(appended.skipped_lines, 800);
+    assert_eq!(appended.events.len(), 4);
+    assert_eq!(
+        appended
+            .events
+            .iter()
+            .filter(|event| is_undated_request_timing(event))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn warning_collection_is_bounded_before_materialization() {
     let mut warnings = Vec::new();
     let mut suppressed = 0_usize;

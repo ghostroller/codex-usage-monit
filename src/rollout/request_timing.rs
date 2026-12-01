@@ -22,9 +22,17 @@ const SAME_FLUSH_MS: i64 = 100;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum TimingEvidenceKind {
     Input,
+    UserInput(UserInputSource),
     ToolOutput,
     ModelOutput,
     Gap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum UserInputSource {
+    EventMessage,
+    ResponseItem,
+    CompletedItem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,9 +74,10 @@ pub(super) fn insert_evidence(
 
 #[derive(Default)]
 pub(super) struct RequestTiming<'a> {
-    turn_id: Option<&'a str>,
+    turn_id: Option<String>,
     has_task_start: bool,
     ready_at: Option<UtcTimestamp>,
+    last_user_input: Option<(UserInputSource, UtcTimestamp)>,
     started_at: Option<UtcTimestamp>,
     last_model_output: Option<UtcTimestamp>,
     tool_output_after_model: Option<UtcTimestamp>,
@@ -78,8 +87,8 @@ pub(super) struct RequestTiming<'a> {
 }
 
 impl<'a> RequestTiming<'a> {
-    pub(super) fn set_turn(&mut self, turn_id: Option<&'a str>) {
-        self.turn_id = turn_id;
+    pub(super) fn set_turn(&mut self, turn_id: Option<&str>) {
+        self.turn_id = turn_id.map(str::to_owned);
         self.has_task_start = false;
         self.last_terminal_at = None;
         self.clear_request();
@@ -90,14 +99,15 @@ impl<'a> RequestTiming<'a> {
         self.has_task_start = true;
     }
 
-    pub(super) fn finish_turn(&mut self, turn_id: &str) {
-        if self.turn_id == Some(turn_id) {
-            self.set_turn(None);
+    pub(super) fn finish_turn(&mut self, turn_id: &str, resumed: Option<&str>) {
+        if self.turn_id.as_deref() == Some(turn_id) {
+            self.set_turn(resumed);
+            self.has_task_start = resumed.is_some();
         }
     }
 
     pub(super) fn context(&mut self, turn_id: Option<&'a str>, at: Option<UtcTimestamp>) {
-        if self.turn_id != turn_id {
+        if self.turn_id.as_deref() != turn_id {
             if self.has_task_start {
                 return;
             }
@@ -112,7 +122,7 @@ impl<'a> RequestTiming<'a> {
         kind: TimingEvidenceKind,
         at: Option<UtcTimestamp>,
     ) {
-        if self.turn_id.is_none() || turn_id.is_some_and(|id| self.turn_id != Some(id)) {
+        if self.turn_id.is_none() || turn_id.is_some_and(|id| self.turn_id.as_deref() != Some(id)) {
             return;
         }
         let Some(at) = at.filter(|_| kind != TimingEvidenceKind::Gap) else {
@@ -126,8 +136,21 @@ impl<'a> RequestTiming<'a> {
             self.clear_request();
             return;
         }
+        let previous_input = self.last_user_input.take();
         match kind {
             TimingEvidenceKind::Input => self.ready_at = Some(at),
+            TimingEvidenceKind::UserInput(source) => {
+                // Several wire forms can describe one input in the same flush.
+                // Keep its first timestamp without caching message content.
+                let anchor = previous_input
+                    .filter(|(previous_source, first)| {
+                        *previous_source != source
+                            && at.signed_duration_since(*first).num_milliseconds() <= SAME_FLUSH_MS
+                    })
+                    .map_or(at, |(_, first)| first);
+                self.last_user_input = Some((source, anchor));
+                self.ready_at = Some(anchor);
+            }
             TimingEvidenceKind::ToolOutput => {
                 self.ready_at = Some(at);
                 if self.last_model_output.is_some() {
@@ -161,7 +184,7 @@ impl<'a> RequestTiming<'a> {
         if !self.seen_native.insert(response_id) {
             return None;
         }
-        if self.turn_id != Some(turn_id) {
+        if self.turn_id.as_deref() != Some(turn_id) {
             return None;
         }
         let window = self.finish_request(at, false);
@@ -193,11 +216,12 @@ impl<'a> RequestTiming<'a> {
         turn_id: Option<&str>,
     ) -> Option<RequestWindow> {
         let window = self.finish_request(at, true)?;
-        (self.turn_id.is_some() && self.turn_id == turn_id).then_some(window)
+        (self.turn_id.is_some() && self.turn_id.as_deref() == turn_id).then_some(window)
     }
 
     fn clear_request(&mut self) {
         self.ready_at = None;
+        self.last_user_input = None;
         self.started_at = None;
         self.last_model_output = None;
         self.tool_output_after_model = None;
@@ -240,6 +264,18 @@ impl<'a> RequestTiming<'a> {
 }
 
 pub(super) fn push_gap(events: &mut ParsedEvents, timestamp: Option<UtcTimestamp>) {
+    if timestamp.is_none()
+        && matches!(
+            events.iter().next_back(),
+            None | Some(ParsedEvent::RequestTiming {
+                kind: TimingEvidenceKind::Gap,
+                timestamp: None,
+                turn_id: None,
+            })
+        )
+    {
+        return;
+    }
     events.push(ParsedEvent::RequestTiming {
         timestamp,
         turn_id: None,
@@ -250,24 +286,17 @@ pub(super) fn push_gap(events: &mut ParsedEvents, timestamp: Option<UtcTimestamp
 pub(super) fn response_item(
     payload: &Map<String, Value>,
     timestamp: Option<UtcTimestamp>,
-    thread_id: &str,
 ) -> Option<ParsedEvent> {
     let metadata = payload
         .get("internal_chat_message_metadata_passthrough")
+        .or_else(|| payload.get("internalChatMessageMetadataPassthrough"))
         .and_then(Value::as_object);
-    if metadata
-        .and_then(|metadata| nonempty_string_field_in(metadata, &["thread_id", "threadId"]))
-        .or_else(|| nonempty_string_field_in(payload, &["thread_id", "threadId"]))
-        .is_some_and(|owner| owner != thread_id)
-    {
-        return None;
-    }
     let turn_id = metadata
         .and_then(|metadata| nonempty_string_field_in(metadata, &["turn_id", "turnId"]))
         .or_else(|| nonempty_string_field_in(payload, &["turn_id", "turnId"]));
     let kind = match payload.get("type").and_then(Value::as_str)? {
         "message" => match payload.get("role").and_then(Value::as_str) {
-            Some("user") => TimingEvidenceKind::Input,
+            Some("user") => TimingEvidenceKind::UserInput(UserInputSource::ResponseItem),
             Some("assistant") => TimingEvidenceKind::ModelOutput,
             _ => return None,
         },
@@ -298,6 +327,10 @@ pub(super) fn completed_item(
     timestamp: Option<UtcTimestamp>,
 ) -> Option<ParsedEvent> {
     let kind = match payload.get("item")?.get("type")?.as_str()? {
+        "UserMessage" | "userMessage" | "user_message" => {
+            TimingEvidenceKind::UserInput(UserInputSource::CompletedItem)
+        }
+        "ContextCompaction" | "contextCompaction" | "context_compaction" => TimingEvidenceKind::Gap,
         "AgentMessage" | "Reasoning" | "agentMessage" | "reasoning" => {
             TimingEvidenceKind::ModelOutput
         }

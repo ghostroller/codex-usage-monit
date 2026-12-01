@@ -32,12 +32,12 @@ use request_evidence::{deduplicate_native_calls, request_covered_counters};
 mod parsed_events;
 use parsed_events::ParsedEvents;
 mod request_timing;
-use request_timing::{RequestTiming, RequestTimingEvidence, TimingEvidenceKind};
+use request_timing::{RequestTiming, RequestTimingEvidence, TimingEvidenceKind, UserInputSource};
 
 const TURN_MESSAGE_PREVIEW_CHARS: usize = 72;
 const ROLLOUT_CACHE_FORMAT_VERSION: u32 = 3;
 // Bump when the projected event schema or replay semantics change.
-const ROLLOUT_PARSER_REVISION: u32 = 17;
+const ROLLOUT_PARSER_REVISION: u32 = 18;
 // Keep the historical flat namespace as a read-only migration source. The
 // active cache lives below a format/parser generation so an incompatible old
 // entry can neither shadow a current entry nor consume the current budget.
@@ -5632,15 +5632,17 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
             continue;
         };
 
+        let payload = object_at(&record, &["payload"]);
+        let foreign_owner = matches!(
+            record_type,
+            Some("event_msg" | "turn_context" | "response_item")
+        ) && payload
+            .is_some_and(|payload| record_has_foreign_thread(payload, thread_id));
         if replaying_foreign_history {
             if (record_type == Some("token_usage_record")
                 && string_field(&record, &["payload", "thread_id"]) == Some(thread_id))
-                || starts_owning_segment(
-                    record_type,
-                    object_at(&record, &["payload"]),
-                    thread_id,
-                    owning_created_at,
-                )
+                || (!foreign_owner
+                    && starts_owning_segment(record_type, payload, thread_id, owning_created_at))
             {
                 replaying_foreign_history = false;
             } else {
@@ -5675,6 +5677,9 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                 continue;
             }
         }
+        if foreign_owner {
+            continue;
+        }
         if let Some(explicit_timestamp) = explicit_timestamp {
             set_min_timestamp(&mut parsed.replay_started_at, explicit_timestamp);
             set_max_timestamp(&mut parsed.replay_updated_at, explicit_timestamp);
@@ -5688,9 +5693,10 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
         let event_count_before = parsed.events.len();
 
         match record_type {
-            Some("inter_agent_communication" | "inter_agent_communication_metadata") => {
-                // Mail delivery and its trigger flag do not timestamp a model
-                // request. An earlier ready marker cannot span this boundary.
+            Some(
+                "inter_agent_communication" | "inter_agent_communication_metadata" | "compacted",
+            ) => {
+                // Delivery and compaction can invalidate an earlier request anchor.
                 request_timing::push_gap(&mut parsed.events, explicit_timestamp);
             }
             Some("token_usage_record") => {
@@ -5757,6 +5763,12 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
             Some("event_msg") => {
                 if let Some(payload) = object_at(&record, &["payload"]) {
                     if string_field_in(payload, &["type"]) == Some("user_message") {
+                        parsed.events.push(ParsedEvent::RequestTiming {
+                            timestamp: explicit_timestamp,
+                            turn_id: nonempty_string_field_in(payload, &["turn_id", "turnId"])
+                                .map(str::to_owned),
+                            kind: TimingEvidenceKind::UserInput(UserInputSource::EventMessage),
+                        });
                         if !config.redact_content
                             && let Some(title) = payload
                                 .get("message")
@@ -5807,15 +5819,13 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                             timestamp,
                             explicit_timestamp,
                             line_number,
-                            thread_id,
                         );
                     }
                 }
             }
             Some("response_item") => {
                 if let Some(payload) = object_at(&record, &["payload"]) {
-                    if let Some(event) =
-                        request_timing::response_item(payload, explicit_timestamp, thread_id)
+                    if let Some(event) = request_timing::response_item(payload, explicit_timestamp)
                     {
                         parsed.events.push(event);
                     }
@@ -5924,7 +5934,6 @@ fn cache_event_message(
     timestamp: UtcTimestamp,
     explicit_timestamp: Option<UtcTimestamp>,
     line_number: usize,
-    owner_thread_id: &str,
 ) {
     let turn_id = || string_field_in(payload, &["turn_id", "turnId"]).map(str::to_owned);
     match string_field_in(payload, &["type"]) {
@@ -5934,7 +5943,7 @@ fn cache_event_message(
             };
             events.push(ParsedEvent::TaskStarted {
                 timestamp,
-                causality: parse_turn_causality(payload, owner_thread_id, &turn_id).map(Box::new),
+                causality: parse_turn_causality(payload, &turn_id).map(Box::new),
                 turn_id,
                 started_at: payload
                     .get("started_at")
@@ -6006,14 +6015,8 @@ fn cache_event_message(
 
 fn parse_turn_causality(
     payload: &Map<String, Value>,
-    owner_thread_id: &str,
     turn_id: &str,
 ) -> Option<TurnCausalityEvidence> {
-    if nonempty_string_field_in(payload, &["thread_id", "threadId"])
-        .is_some_and(|id| id != owner_thread_id)
-    {
-        return None;
-    }
     let attribution = payload
         .get("turn_attribution")
         .or_else(|| payload.get("turnAttribution"))
@@ -6499,7 +6502,6 @@ fn replay_rollout_file(
                 completed_at,
                 duration_ms,
             } => {
-                timing.finish_turn(turn_id);
                 finish_turn(
                     thread,
                     turn_id,
@@ -6507,6 +6509,7 @@ fn replay_rollout_file(
                     *duration_ms,
                     TurnStatus::Completed,
                 );
+                timing.finish_turn(turn_id, thread.active_turn_ids.last().map(String::as_str));
             }
             ParsedEvent::TurnAborted {
                 timestamp,
@@ -6515,7 +6518,6 @@ fn replay_rollout_file(
                 duration_ms,
                 failed,
             } => {
-                timing.finish_turn(turn_id);
                 finish_turn(
                     thread,
                     turn_id,
@@ -6527,6 +6529,7 @@ fn replay_rollout_file(
                         TurnStatus::Interrupted
                     },
                 );
+                timing.finish_turn(turn_id, thread.active_turn_ids.last().map(String::as_str));
             }
             ParsedEvent::TokenCount(counter) => {
                 let TokenCountEvent {
@@ -6539,8 +6542,10 @@ fn replay_rollout_file(
                 } = counter.as_ref();
                 let covered = covered_counters.contains(&event_index);
                 let observed_at = has_explicit_timestamp.then_some(*timestamp);
-                if let Some(response_id) =
-                    timing.conflicting_mirror(observed_at, *total_usage, *last_usage)
+                let previous_cumulative = thread.previous_cumulative;
+                if *total_usage != previous_cumulative
+                    && let Some(response_id) =
+                        timing.conflicting_mirror(observed_at, *total_usage, *last_usage)
                 {
                     request_timing::insert_evidence(
                         &mut thread.request_timing,
@@ -6549,7 +6554,6 @@ fn replay_rollout_file(
                     );
                 }
                 let calls_before = dataset.calls.len();
-                let previous_cumulative = thread.previous_cumulative;
                 apply_token_count(
                     thread,
                     TokenCounterSample {
@@ -7043,6 +7047,23 @@ fn last_token_usage(payload: &Map<String, Value>) -> Option<TokenUsage> {
         .and_then(parse_token_usage)
 }
 
+fn record_has_foreign_thread(payload: &Map<String, Value>, owner: &str) -> bool {
+    let metadata = [
+        "internal_chat_message_metadata_passthrough",
+        "internalChatMessageMetadataPassthrough",
+    ]
+    .into_iter()
+    .filter_map(|key| payload.get(key).and_then(Value::as_object));
+    std::iter::once(payload).chain(metadata).any(|fields| {
+        ["thread_id", "threadId"].iter().any(|key| {
+            fields
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty() && id != owner)
+        })
+    })
+}
+
 pub(crate) fn starts_owning_segment(
     record_type: Option<&str>,
     payload: Option<&Map<String, Value>>,
@@ -7059,35 +7080,35 @@ pub(crate) fn starts_owning_segment(
         return false;
     }
 
-    let turn_id = string_field_in(payload, &["turn_id", "turnId"]);
-    let uuid_time_is_owning = turn_id
+    if let Some(explicit_thread) = nonempty_string_field_in(payload, &["thread_id", "threadId"]) {
+        return explicit_thread == owning_thread_id;
+    }
+    if let Some((turn_ms, owner_ms)) = string_field_in(payload, &["turn_id", "turnId"])
         .and_then(uuid_v7_timestamp_ms)
         .zip(uuid_v7_timestamp_ms(owning_thread_id))
-        .is_some_and(|(turn_timestamp, owner_timestamp)| turn_timestamp >= owner_timestamp);
+    {
+        return turn_ms >= owner_ms;
+    }
 
     let started_at = payload
         .get("started_at")
         .or_else(|| payload.get("startedAt"))
         .and_then(parse_timestamp);
-    let timestamp_is_owning = match (started_at, owning_created_at) {
+    match (started_at, owning_created_at) {
         // started_at is second-granularity in current rollouts, hence tolerance.
         (Some(started_at), Some(created_at)) => {
             started_at >= created_at - SignedDuration::seconds(2)
         }
         _ => false,
-    };
-    uuid_time_is_owning || timestamp_is_owning
+    }
 }
 
 fn uuid_v7_timestamp_ms(value: &str) -> Option<u64> {
     let bytes = value.as_bytes();
-    let valid = bytes.len() == 36
-        && bytes.get(8) == Some(&b'-')
-        && bytes.get(13) == Some(&b'-')
-        && bytes.get(14) == Some(&b'7')
-        && bytes.get(18) == Some(&b'-')
-        && bytes.get(23) == Some(&b'-');
-    if !valid {
+    if !uuid_text(value)
+        || bytes[14] != b'7'
+        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'A' | b'b' | b'B')
+    {
         return None;
     }
 

@@ -11,6 +11,9 @@ use codex_usage_monit::time::{Duration as SignedDuration, UtcTimestamp};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "rollout_parser/request_timing.rs"]
+mod request_timing;
+
 fn timestamp(value: UtcTimestamp) -> String {
     value.to_rfc3339_millis_z()
 }

@@ -34,6 +34,26 @@ pub(super) fn local_parents<'a>(
                 .or_insert(&interaction.parent_thread_id);
         }
     }
+    // Each child has at most one parent. Remove every edge within a cycle,
+    // preserving valid children attached to its members.
+    let mut visited = HashSet::new();
+    let mut path = Vec::new();
+    for thread in threads.keys() {
+        let mut current = thread.as_str();
+        while let Some(&parent) = parents.get(current) {
+            if !visited.insert(current) {
+                if let Some(start) = path.iter().position(|&node| node == current) {
+                    for node in &path[start..] {
+                        parents.remove(node);
+                    }
+                }
+                break;
+            }
+            path.push(current);
+            current = parent;
+        }
+        path.clear();
+    }
     parents
 }
 
@@ -176,4 +196,49 @@ fn covered_duration(mut windows: impl Iterator<Item = RequestWindow>) -> Option<
         }
     }
     duration.checked_add(range.duration_ms()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::{Duration, UtcTimestamp};
+
+    #[test]
+    fn combined_output_speed_drops_cycle_edges_and_keeps_valid_child_samples() {
+        let threads = [("a", "b"), ("b", "a"), ("child", "a"), ("self", "self")]
+            .into_iter()
+            .map(|(id, parent)| {
+                (
+                    id.to_owned(),
+                    ThreadBuilder {
+                        parent_thread_id: Some(parent.to_owned()),
+                        ..ThreadBuilder::default()
+                    },
+                )
+            })
+            .collect();
+        let parents = local_parents(&threads, &[]);
+        let started_at = UtcTimestamp::from_utc(2026, 10, 2, 0, 0, 0).unwrap();
+        let samples = [("a", 200), ("b", 500), ("child", 300), ("self", 400)]
+            .into_iter()
+            .map(|(id, output_tokens)| {
+                (
+                    id,
+                    vec![Sample {
+                        window: RequestWindow {
+                            started_at,
+                            ended_at: started_at + Duration::seconds(1),
+                        },
+                        output_tokens,
+                        duration_ms: 1_000,
+                    }],
+                )
+            })
+            .collect();
+        let estimates = aggregate_sessions(&parents, &samples);
+        assert_eq!(parents, HashMap::from([("child", "a")]));
+        assert_eq!(estimates.len(), 1);
+        assert_eq!(estimates["a"].output_tokens, 500);
+        assert_eq!(estimates["a"].request_count, 2);
+    }
 }

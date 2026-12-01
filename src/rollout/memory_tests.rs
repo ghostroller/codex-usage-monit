@@ -191,9 +191,9 @@ fn rollout_memory_shared_append_keeps_full_chunks_and_unique_append_moves_buffer
     let temp = tempfile::tempdir().unwrap();
     let at = UtcTimestamp::now() - SignedDuration::minutes(1);
     let path = temp.path().join("sessions/rollout-tail.jsonl");
-    // Four setup events + 509 Activities + one counter: two full chunks and
+    // Five setup events + 508 timing observations + one counter: two full chunks and
     // two events in the last chunk, which has room for subsequent appends.
-    write_records(&path, &session(at, "tail", 509));
+    write_records(&path, &session(at, "tail", 508));
     let config = fixture_config(temp.path());
     let now = at + SignedDuration::seconds(10);
     let mut live = RolloutCache::new();

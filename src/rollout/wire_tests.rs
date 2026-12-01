@@ -424,7 +424,7 @@ fn rollout_memory_previous_parser_entries_are_reparsed_for_timing_evidence() {
         redact_content: false,
     };
     let current_entry = persistent_entry_path(&cache_root, &key, &source);
-    let previous_entries = [14, 15, 16].map(|revision| {
+    let previous_entries = [14, 15, 16, 17].map(|revision| {
         let path = cache_root
             .join(ROLLOUT_CACHE_DIRECTORY)
             .join(format!("format-3-parser-{revision}"))

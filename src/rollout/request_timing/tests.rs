@@ -25,7 +25,7 @@ fn delivered_agent_message_requires_a_new_request_anchor() {
         timestamp,
         turn_id,
         kind,
-    }) = response_item(delivery.as_object().unwrap(), Some(at(2)), "thread")
+    }) = response_item(delivery.as_object().unwrap(), Some(at(2)))
     else {
         panic!("delivered agent input must retain its timing effect");
     };
