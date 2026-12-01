@@ -18,7 +18,7 @@ rows:
 11|┌Turns · 5h cycle    [F2]Details Filter: ──────────────────┐
 12|│ EFFORT/MODEL      MESSAGE       TOKENS    EST.Q   API EQ.│
 13|│▏high/gpt-5.3-code Add determini D 0       -       $0.0000│
-14|│ medium/gpt-… FAST Inspect the e D 0       -       $0.0000│
+14|│ medium/gpt-5.3… F Inspect the e D 0       -       $0.0000│
 15|└──────────────────────────────────────────────────────────┘
 16|┌ Models · 5h · TOTAL────────────────────────────[I]Details┐
 17|│MODEL                    TOKENS       EST. QUOTA   API EQ.│
@@ -136,8 +136,9 @@ styles:
 13:001+058 fg=#5f6b7a bg=#e6f3f8 mods=none text="▏high/gpt-5.3-code Add determini D 0       -       $0.0000"
 13:059+001 fg=#7d8998 bg=#f7f9fc mods=none text="│"
 14:000+001 fg=#7d8998 bg=#f7f9fc mods=none text="│"
-14:001+013 fg=#075985 bg=#e6f3f8 mods=none text=" medium/gpt-…"
-14:014+005 fg=#8a5900 bg=#e6f3f8 mods=bold text=" FAST"
+14:001+008 fg=#075985 bg=#e6f3f8 mods=none text=" medium/"
+14:009+008 fg=#8a5900 bg=#e6f3f8 mods=none text="gpt-5.3…"
+14:017+002 fg=#8a5900 bg=#e6f3f8 mods=bold text=" F"
 14:019+040 fg=#075985 bg=#e6f3f8 mods=none text=" Inspect the e D 0       -       $0.0000"
 14:059+001 fg=#7d8998 bg=#f7f9fc mods=none text="│"
 15:000+060 fg=#7d8998 bg=#f7f9fc mods=none text="└──────────────────────────────────────────────────────────┘"

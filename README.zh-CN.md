@@ -402,8 +402,8 @@ TUI 中的重置和 turn 时间使用本地时间；Collection/Snapshot 的 `asO
 | `API EQ.` / `API.EQ5H` | 按当前生效的 OpenAI API 费率目录换算本地模型 token。TUI 中每个 Tasks 和 Turns 行都显示当前所选 5 小时或周 scope 内的独立值；它不是 lifetime 总额，窗口缺失时显示 `-`，且不随 `EST Longx` 切换。一次性 task/turn 行固定使用当前 5 小时重置周期。区间表示请求边界可能是短或长上下文；末尾 `+` 表示这是下界，因为未计价 sample 或不完整的本地 rollout 覆盖可能遗漏额外费用；`-` 也表示没有可用本地数据或没有可应用的公开价格。 |
 | Summary 中的 `~EST CR.` | 所选任意时间区间内可累加的 Codex credit 费率等价值；从估算权重归一化后以 credits 显示，适合比较相对消耗，但不是账户额度百分比或订阅账单。 |
 | `EFFORT` | Codex 记录的 reasoning-effort 值。 |
-| `FAST` | rollout 使用了可识别的 Fast 服务层（`serviceTier=fast` 或兼容的 `priority`）；归因会应用官方 Fast credit 倍率。 |
-| `ULTRAFAST` / `ULTRA` | 该 turn 记录了 `serviceTier=ultrafast`。紧凑 Turns 表格显示 `ULTRA`，可用 `ultrafast` 或 `ultra` 筛选。 |
+| `F` | 黄色模型名和后缀表示 Fast（`serviceTier=fast` 或兼容的 `priority`）。可用 `fast` 筛选。 |
+| `U` | 紫色模型名和后缀表示 Ultrafast（`serviceTier=ultrafast`）。可用 `ultrafast` 或 `ultra` 筛选。 |
 | `MESSAGE` | turn 消息的本地短摘要，最多 72 个字符。对话详情折叠时仍保留一行预览；展开 Message preview 可查看匹配到的本地已保留用户正文。 |
 | `SOURCE` | 记录的任务来源。TUI 筛选器包括 All（不限制来源）、Desktop（包含 `vscode`）、Subagent 和 CLI。 |
 

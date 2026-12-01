@@ -13,7 +13,7 @@ rows:
 06|┌5h tasks ↵[F2][O][R][E][A][D][S][C] Filter: ────────────────┐┌Turns · 5h cycle [F2] Filter: ──────────────────────────┐
 07|│ TOKENS     EST.Q5H  API EQ. TASK                           ││ EFFORT/MODEL      MESSAGE     TOKENS    EST.Q   API EQ.│
 08|│▌D 10.0K    ~25.0%   $0.0000 codex-usage-monit | desktop | 2││▏high/gpt-5.3-code Add determi D 0       -       $0.0000│
-09|│ W 5.0K     ~12.5%   $0.0000 codex-usage-monit | subagent | ││ medium/gpt-… FAST Inspect the D 0       -       $0.0000│
+09|│ W 5.0K     ~12.5%   $0.0000 codex-usage-monit | subagent | ││ medium/gpt-5.3… F Inspect the D 0       -       $0.0000│
 10|│ F 0        -        $0.0000 codex-usage-monit | cli | 1t | ││                                                        │
 11|│                                                            ││                                                        │
 12|│                                                            ││                                                        │
@@ -142,8 +142,9 @@ styles:
 09:001+060 fg=#d2d6dc bg=#363018 mods=none text=" W 5.0K     ~12.5%   $0.0000 codex-usage-monit | subagent | "
 09:061+001 fg=#3fb9c0 bg=#121417 mods=none text="│"
 09:062+001 fg=#4b525c bg=#121417 mods=none text="│"
-09:063+013 fg=#d2d6dc bg=#182a2f mods=none text=" medium/gpt-…"
-09:076+005 fg=#facc15 bg=#182a2f mods=bold text=" FAST"
+09:063+008 fg=#d2d6dc bg=#182a2f mods=none text=" medium/"
+09:071+008 fg=#facc15 bg=#182a2f mods=none text="gpt-5.3…"
+09:079+002 fg=#facc15 bg=#182a2f mods=bold text=" F"
 09:081+038 fg=#d2d6dc bg=#182a2f mods=none text=" Inspect the D 0       -       $0.0000"
 09:119+001 fg=#4b525c bg=#121417 mods=none text="│"
 10:000+001 fg=#3fb9c0 bg=#121417 mods=none text="│"

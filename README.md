@@ -420,8 +420,8 @@ Reset and turn timestamps in the TUI are shown in local time; Collection/Snapsho
 | `API EQ.` / `API.EQ5H` | Local model tokens valued at the active OpenAI API rate catalog. Each Tasks and Turns row in the TUI has its own value for the selected 5-hour or weekly scope; it is not a lifetime total, shows `-` when that window is unavailable, and is independent of `EST Longx`. One-shot task/turn rows use the current 5-hour reset cycle. A range means request boundaries could be short or long context; trailing `+` marks a lower bound because unpriced samples or incomplete local rollout coverage may hide additional cost; `-` also means no usable local data or no applicable public price. |
 | `~EST CR.` on Summary | Additive Codex credit-rate equivalent for the selected arbitrary time range, normalized from estimator weight units and shown in credits. It is useful for relative comparison, not an account quota percentage or subscription invoice. |
 | `EFFORT` | The reasoning-effort value recorded by Codex. |
-| `FAST` | The rollout used a recognized Fast tier (`serviceTier=fast` or the compatible `priority` value); attribution applies the published Fast credit multiplier. |
-| `ULTRAFAST` / `ULTRA` | The turn recorded `serviceTier=ultrafast`. The compact Turns table shows `ULTRA`. Filter by `ultrafast` or `ultra`. |
+| `F` | A yellow model name and suffix mark a Fast turn (`serviceTier=fast` or the compatible `priority` value). Filter by `fast`. |
+| `U` | A purple model name and suffix mark an Ultrafast turn (`serviceTier=ultrafast`). Filter by `ultrafast` or `ultra`. |
 | `MESSAGE` | A short local preview of the turn message, up to 72 characters. Turn details retain one preview line while collapsed; expand Message preview to read its matching retained local user text when available. |
 | `SOURCE` | The recorded task source. TUI filters include All (no source filter), Desktop (including `vscode`), Subagent, and CLI. |
 

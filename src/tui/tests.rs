@@ -8781,130 +8781,120 @@ fn clicking_the_task_scrollbar_closes_temporarily_visible_turns() {
 }
 
 #[test]
-fn fast_turns_are_badged_without_changing_ordinary_turns() {
-    let mut app = interaction_test_app(1, 2);
-    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    terminal.draw(|frame| render(frame, &mut app)).unwrap();
-    let ordinary = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
-    assert!(!ordinary.contains("FAST"));
+fn turn_speed_indicators_color_model_names_in_wide_and_compact_rows() {
+    let turn_row = |buffer: &ratatui::buffer::Buffer, hitbox: TableHitbox, index: usize| {
+        let y = hitbox.rows.y + u16::try_from(index - hitbox.offset).unwrap();
+        let text = (hitbox.rows.x..hitbox.rows.right())
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>();
+        (y, text)
+    };
+    for (theme, width, height, selected_rows) in [
+        (Theme::Dark, 180, 40, [0, 1].as_slice()),
+        (Theme::Light, 60, 24, [1].as_slice()),
+    ] {
+        let palette = theme.palette();
+        let mut app = interaction_test_app(1, 2);
+        app.theme = theme;
+        app.focus_turns();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
 
-    app.snapshot.turns[1].service_tier = Some("priority".to_string());
-    app.focus_turns();
-    app.select_turn(1, true);
-    terminal.draw(|frame| render(frame, &mut app)).unwrap();
-    let fast = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
-    assert!(fast.contains("FAST"));
-    assert!(fast.contains("model-0"));
-    assert!(fast.contains("model-1"));
-    let turn_hitbox = app.turn_table_hitbox.unwrap();
-    let fast_row_y = turn_hitbox.rows.y + u16::try_from(1 - turn_hitbox.offset).unwrap();
-    let fast_row = (turn_hitbox.rows.x..turn_hitbox.rows.right())
-        .map(|x| terminal.backend().buffer()[(x, fast_row_y)].symbol())
-        .collect::<String>();
-    assert!(fast_row.contains("model-1 FAST"));
-    assert!(!fast_row.contains("FAST model-1"));
+        for (tier, suffix, color) in [
+            ("priority", "F", palette.warning),
+            (" UlTrAfAsT ", "U", palette.ultrafast),
+        ] {
+            app.snapshot.turns[1].service_tier = Some(tier.to_string());
+            app.snapshot.turns[1].model = Some("model-1".to_string());
+            let expected = format!("model-1 {suffix}");
+            for &selected in selected_rows {
+                assert!(app.select_turn(selected, true));
+                terminal.draw(|frame| render(frame, &mut app)).unwrap();
+                let hitbox = app.turn_table_hitbox.unwrap();
+                let buffer = terminal.backend().buffer();
+                let (y, text) = turn_row(buffer, hitbox, 1);
+                let before_model = text
+                    .split_once(&expected)
+                    .unwrap_or_else(|| panic!("missing {expected:?} in {text:?}"))
+                    .0;
+                let model_x =
+                    hitbox.rows.x + u16::try_from(UnicodeWidthStr::width(before_model)).unwrap();
+                let suffix_x = model_x + u16::try_from(expected.len() - 1).unwrap();
+                for x in model_x..=suffix_x {
+                    assert_eq!(buffer[(x, y)].fg, color, "{theme:?} {text:?} at {x}");
+                }
+                assert!(buffer[(suffix_x, y)].modifier.contains(Modifier::BOLD));
 
-    let mut compact_terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
-    app.turn_reveal_pending = true;
-    compact_terminal
-        .draw(|frame| render(frame, &mut app))
-        .unwrap();
-    let compact_hitbox = app.turn_table_hitbox.unwrap();
-    let compact_fast_row_y =
-        compact_hitbox.rows.y + u16::try_from(1 - compact_hitbox.offset).unwrap();
-    let compact_fast_row = (compact_hitbox.rows.x..compact_hitbox.rows.right())
-        .map(|x| compact_terminal.backend().buffer()[(x, compact_fast_row_y)].symbol())
-        .collect::<String>();
-    assert!(
-        compact_fast_row.contains("high/model-1 FAST"),
-        "compact row was {compact_fast_row:?}"
-    );
+                if width == 60 {
+                    assert!(before_model.ends_with("high/"), "{text:?}");
+                    assert_eq!(buffer[(model_x - 1, y)].fg, palette.accent);
+                } else {
+                    let (_, ordinary) = turn_row(buffer, hitbox, 0);
+                    assert!(ordinary.contains("model-0"), "{ordinary:?}");
+                    assert!(!ordinary.contains("model-0 F"));
+                    assert!(!ordinary.contains("model-0 U"));
+                }
+            }
 
-    app.snapshot.turns[1].model = Some("gpt-5.6-codex-super-long".to_string());
-    app.turn_reveal_pending = true;
-    terminal.draw(|frame| render(frame, &mut app)).unwrap();
-    let wide_hitbox = app.turn_table_hitbox.unwrap();
-    let wide_row_y = wide_hitbox.rows.y + u16::try_from(1 - wide_hitbox.offset).unwrap();
-    let wide_row = (wide_hitbox.rows.x..wide_hitbox.rows.right())
-        .map(|x| terminal.backend().buffer()[(x, wide_row_y)].symbol())
-        .collect::<String>();
-    assert!(wide_row.contains("… FAST"), "wide row was {wide_row:?}");
-
-    app.turn_reveal_pending = true;
-    compact_terminal
-        .draw(|frame| render(frame, &mut app))
-        .unwrap();
-    let compact_hitbox = app.turn_table_hitbox.unwrap();
-    let compact_row_y = compact_hitbox.rows.y + u16::try_from(1 - compact_hitbox.offset).unwrap();
-    let compact_row = (compact_hitbox.rows.x..compact_hitbox.rows.right())
-        .map(|x| compact_terminal.backend().buffer()[(x, compact_row_y)].symbol())
-        .collect::<String>();
-    assert!(
-        compact_row.contains("… FAST"),
-        "compact long-model row was {compact_row:?}"
-    );
+            app.snapshot.turns[1].model = Some("gpt-5.6-codex-super-long".to_string());
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let (_, text) = turn_row(
+                terminal.backend().buffer(),
+                app.turn_table_hitbox.unwrap(),
+                1,
+            );
+            let before_suffix = text
+                .split_once(&format!(" {suffix} "))
+                .unwrap_or_else(|| panic!("missing {suffix:?} after truncated model in {text:?}"))
+                .0;
+            assert!(before_suffix.contains("…"), "{text:?}");
+        }
+    }
 }
 
 #[test]
-fn ultrafast_turns_keep_the_badge_in_wide_and_compact_rows() {
-    let mut app = interaction_test_app(1, 2);
-    let turn = &mut app.snapshot.turns[1];
-    turn.service_tier = Some(" UlTrAfAsT ".to_string());
-    turn.model = Some("gpt-6.2-astra".to_string());
-    app.focus_turns();
+fn turn_detail_footer_shows_full_speed_names_in_model_color() {
+    let mut app = interaction_test_app(1, 1);
+    let turn = &mut app.snapshot.turns[0];
+    turn.model = Some("gpt-6.2-sol".to_string());
+    let theme = Theme::Light;
+    let palette = theme.palette();
+    let area = Rect::new(0, 0, 32, 8);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
 
-    let mut terminal = Terminal::new(TestBackend::new(180, 40)).unwrap();
-    terminal.draw(|frame| render(frame, &mut app)).unwrap();
-    let hitbox = app.turn_table_hitbox.unwrap();
-    let row_text = |buffer: &ratatui::buffer::Buffer, hitbox: TableHitbox, index: usize| {
-        let y = hitbox.rows.y + u16::try_from(index - hitbox.offset).unwrap();
-        (hitbox.rows.x..hitbox.rows.right())
-            .map(|x| buffer[(x, y)].symbol())
-            .collect::<String>()
-    };
-    let buffer = terminal.backend().buffer();
-    let ordinary_row = row_text(buffer, hitbox, 0);
-    assert!(ordinary_row.contains("model-0"), "{ordinary_row:?}");
-    assert!(!ordinary_row.contains("ULTRA"), "{ordinary_row:?}");
-    let ultrafast_row = row_text(buffer, hitbox, 1);
-    assert!(
-        ultrafast_row.contains("g…stra ULTRAFAST"),
-        "{ultrafast_row:?}"
-    );
-    let (before_badge, _) = ultrafast_row.split_once("ULTRAFAST").unwrap();
-    let badge_x = hitbox.rows.x + u16::try_from(UnicodeWidthStr::width(before_badge)).unwrap();
-    let y = hitbox.rows.y + u16::try_from(1 - hitbox.offset).unwrap();
-    let badge = &buffer[(badge_x, y)];
-    assert_eq!(badge.fg, app.theme.palette().warning);
-    assert!(badge.modifier.contains(Modifier::BOLD));
-
-    assert!(app.select_turn(1, true));
-    app.turn_reveal_pending = true;
-    let mut compact_terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
-    compact_terminal
-        .draw(|frame| render(frame, &mut app))
-        .unwrap();
-    let compact_row = row_text(
-        compact_terminal.backend().buffer(),
-        app.turn_table_hitbox.unwrap(),
-        1,
-    );
-    assert!(
-        compact_row.contains("high/gpt-6… ULTRA "),
-        "{compact_row:?}"
-    );
+    for (tier, expected, color) in [
+        ("priority", "gpt-6.2-sol Fast", palette.warning),
+        ("ultrafast", "gpt-6.2-sol Ultrafast", palette.ultrafast),
+    ] {
+        turn.service_tier = Some(tier.to_string());
+        terminal
+            .draw(|frame| {
+                render_turn_detail(
+                    frame,
+                    area,
+                    Some(turn),
+                    "",
+                    0,
+                    1,
+                    false,
+                    WindowScope::FiveHours,
+                    WindowUsage::default(),
+                    ApiCostWindowState::Unavailable,
+                    theme,
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let y = area.bottom() - 1;
+        let footer = buffer_rect_row_text(buffer, area, y);
+        let (before_model, _) = footer
+            .split_once(&format!("{expected} · high"))
+            .unwrap_or_else(|| panic!("missing {expected:?} in {footer:?}"));
+        let model_x = area.x + u16::try_from(UnicodeWidthStr::width(before_model)).unwrap();
+        let name_width = u16::try_from(UnicodeWidthStr::width(expected)).unwrap();
+        for x in model_x..model_x + name_width {
+            assert_eq!(buffer[(x, y)].fg, color, "{footer:?} at {x}");
+        }
+    }
 }
 
 #[test]

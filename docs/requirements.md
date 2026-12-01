@@ -41,7 +41,7 @@ TUI Overview 显示近期 tasks：
 - 默认焦点在 Tasks；`Enter` 将焦点移入所选 task 的 Turns，`Backspace` 返回 Tasks，上下方向键与 `j` / `k` 只移动当前焦点面板的选择。当前焦点使用醒目标记，非焦点面板保留弱上下文标记；Tasks/Turns 标题在对应跳转动作可用时分别以轻量 `↵` / `←` 提示，两个提示整体都是鼠标按钮，且出现或消失不得移动相邻控件；无匹配 task 或无 turn 时不得进入 Turns 或显示旧详情；
 - Turns 维护独立于 Tasks 的大小写不敏感 Filter，可匹配 turn ID、model、reasoning effort、消息摘要、状态与 `fast`、`ultrafast` 标识；筛选后的键盘选择、鼠标选择、详情、滚动条和跨刷新 ID 恢复必须使用同一投影。筛选编辑确认后，非输入状态下的 `Delete` 与可点击 `[Del]` 清空当前焦点面板的查询；从 Turns 切换回 Tasks 时自动清空 Turns 查询及编辑恢复状态、重置 Turns 筛选投影，同时保留 Tasks 查询；
 - `V` 切换 Turns 默认显隐。默认显示时 Turns 常显；默认隐藏时 Tasks 使用完整内容区域，`Enter` / `↵` 临时展开并聚焦 Turns，`Backspace` / `←` 返回 Tasks 后关闭临时面板；
-- rollout 在 turn 激活时快照 `thread_settings_applied.thread_settings.service_tier`。TUI 在模型名称后标记 `FAST`（`fast` 或兼容的 `priority`）或 `ULTRAFAST`（`ultrafast`），后者在紧凑表格中显示为 `ULTRA`；
+- rollout 在 turn 激活时快照 `thread_settings_applied.thread_settings.service_tier`。Turns 表格用黄色显示 Fast（`fast` 或兼容的 `priority`）模型名称和 ` F` 后缀，用紫色显示 Ultrafast（`ultrafast`）模型名称和 ` U` 后缀。Turn detail 底栏使用全称 ` Fast` 和 ` Ultrafast`；
 - 选中 task 的近期 turns、模型、推理强度、最多 72 字符的用户消息摘要、状态和 token；旧日志缺失强度时显示 unknown，不在 task 层臆造单值；选中 turn 后以响应式详情显示时长、总量与所选 5h/Week reset cycle 的 token breakdown，并在空间允许时补充起止时间、占比、带 `~`/`-` 的 EST 和 turn ID，不回读或展示完整消息正文。
 
 独立启动的监控进程不能读取其他 Codex runtime 的精确等待状态。未闭合 turn 只根据事件与文件新鲜度标为 `inferred running`，超过宽限期标为 `stale`；不得把 `notLoaded` 当成 completed。
@@ -231,7 +231,7 @@ Turns 可分页滚动；Recent tasks 和 Turns 以轻量背景色及单字符标
 - Overview 最顶栏中的 `5` / `W` 和鼠标按钮会同步切换 Tasks、Turns、Models 与归因摘要，`V` / `[V]Turns` 和 `M` / `[M]Models` 可稳定隐藏并恢复对应面板；`L` / `[L]EST Longx` 默认关闭，键盘和整块鼠标 hitbox 都能同步切换 Overview 与 Trends 的 EST 口径，搜索焦点和其他视图不会误触发；
 - Tasks/Turns 的独立 `API EQ.` 会随 5h/Week scope 切换、不随 Longx 改变，并区分窗口缺失 `-` 与已观察零值；`4 Settings`、全部设置行快捷键、整行鼠标命中、非默认列配置持久化、隐藏 Tokens 后状态标识以及 60x24 紧凑布局均有覆盖；
 - Tree 节点收起时父行准确汇总当前过滤树中隐藏后代的 token、`TOKEN%` 与 estimated quota，展开时不重复计数；
-- Turns 表格在模型名称后显示 Fast 或 Ultrafast 标识，覆盖宽表格和 60x24 紧凑表格；普通 turn 的模型单元格保持原显示；
+- Turns 表格的速度着色与后缀覆盖已选中、未选中、宽表格及 60x24 紧凑表格；
 - 相同 duration 出现多个额度桶时仍完整显示 gauge，但只有 `codex` 生成归因；Spark 精确模型名大小写不敏感排除，`codex_bengalfox` 保持 gauge-only，缺失模型名进入普通 `codex` 分母；
 - `windows` 与 `snapshot --section windows` 输出多窗口分析，旧 5h 字段保持兼容；
 - `summary` / `trends` 与 TUI 的共享报告在固定 snapshot/history fixture 下逐字段一致，覆盖 Longx、Summary 本地时间桶与 30 天回填、Trends day offset/readout，以及完整/partial/missing 退出码；

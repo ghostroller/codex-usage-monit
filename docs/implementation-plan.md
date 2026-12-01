@@ -100,7 +100,7 @@ turn/model metadata
 
 用户消息有显式 `turn_id` 时直接归属对应 turn；缺失时只归入 `active_turn_stack` 顶部，没有 active turn 时不猜测归属。每个 turn 只保留首条摘要；`--redact-content` 在规范化阶段同时丢弃 task 标题与 turn 消息摘要。
 
-Task 来源先识别 subagent，再使用 `originator` 区分 desktop/cli，最后回退到 rollout `source`。Turn 的 reasoning effort 从 `turn_context` 保留到 JSON、text 和 TUI；窄 TUI 面板将 effort 前置合并到 model 单元格。速度标识追加在模型名称后，紧凑表格将 `ULTRAFAST` 缩写为 `ULTRA`。
+Task 来源先识别 subagent，再使用 `originator` 区分 desktop/cli，最后回退到 rollout `source`。Turn 的 reasoning effort 从 `turn_context` 保留到 JSON、text 和 TUI。窄面板将 effort 前置合并到模型单元格。Turns 表格用黄色显示 Fast 的模型名称与 ` F` 后缀，用紫色显示 Ultrafast 的模型名称与 ` U` 后缀。详情底栏在模型名称后显示 ` Fast` 或 ` Ultrafast`。
 
 Recent tasks 和 Turns 不使用独立状态列，而以轻量行背景色及单字符标记表达状态；Tasks 底部始终渲染统一图例，空间足够时在右侧保留选中 task 的状态证据，并增加消息摘要列。Tasks/Turns 的点击选择与滚轮 viewport 独立，滚轮按 btop 的面板路由习惯每格移动 3 行；turn 选择按 `turn_id` 跨刷新保持，详情面板使用已有 TurnRecord 展示时间、时长、token breakdown 和归因指标。一次性 text 输出显示消息摘要，JSON schema v2 使用 `messagePreview`。
 

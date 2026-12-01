@@ -1049,6 +1049,7 @@ struct Palette {
     gauge_track: Color,
     success: Color,
     warning: Color,
+    ultrafast: Color,
     error: Color,
 }
 
@@ -1072,6 +1073,7 @@ impl Theme {
                 gauge_track: Color::Rgb(32, 36, 42),
                 success: Color::Rgb(74, 222, 128),
                 warning: Color::Rgb(250, 204, 21),
+                ultrafast: Color::Rgb(196, 160, 255),
                 error: Color::Rgb(248, 113, 113),
             },
             Self::Light => Palette {
@@ -1084,6 +1086,7 @@ impl Theme {
                 gauge_track: Color::Rgb(230, 234, 240),
                 success: Color::Rgb(22, 121, 74),
                 warning: Color::Rgb(138, 89, 0),
+                ultrafast: Color::Rgb(91, 0, 181),
                 error: Color::Rgb(180, 35, 24),
             },
         }
@@ -4399,8 +4402,7 @@ impl App {
                 .as_deref()
                 .is_some_and(|message| message.to_lowercase().contains(query))
             || turn.status.label().to_lowercase().contains(query)
-            || turn_speed_label(turn, false)
-                .is_some_and(|label| label.to_ascii_lowercase().contains(query))
+            || turn_speed_marker(turn, self.theme).is_some_and(|speed| speed.name.contains(query))
     }
 
     fn filtered_turn_indices(&self) -> Vec<usize> {
@@ -8514,40 +8516,67 @@ fn tab_label_hitbox(
     }
 }
 
-fn turn_speed_label(turn: &TurnRecord, compact: bool) -> Option<&'static str> {
+struct TurnSpeedMarker {
+    name: &'static str,
+    table_suffix: &'static str,
+    detail_suffix: &'static str,
+    color: Color,
+}
+
+impl TurnSpeedMarker {
+    fn model_spans(&self, model: String, suffix: &'static str) -> [Span<'static>; 2] {
+        let style = Style::default().fg(self.color);
+        [
+            Span::styled(model, style),
+            Span::styled(suffix, style.add_modifier(Modifier::BOLD)),
+        ]
+    }
+}
+
+fn turn_speed_marker(turn: &TurnRecord, theme: Theme) -> Option<TurnSpeedMarker> {
     match PricingTier::from_recorded(turn.service_tier.as_deref())? {
         PricingTier::Standard => None,
-        PricingTier::Fast => Some("FAST"),
-        PricingTier::Ultrafast if compact => Some("ULTRA"),
-        PricingTier::Ultrafast => Some("ULTRAFAST"),
+        PricingTier::Fast => Some(TurnSpeedMarker {
+            name: "fast",
+            table_suffix: " F",
+            detail_suffix: " Fast",
+            color: theme.palette().warning,
+        }),
+        PricingTier::Ultrafast => Some(TurnSpeedMarker {
+            name: "ultrafast",
+            table_suffix: " U",
+            detail_suffix: " Ultrafast",
+            color: theme.palette().ultrafast,
+        }),
     }
 }
 
 fn turn_model_line(
-    value: String,
-    speed_label: Option<&str>,
+    model: String,
+    effort: Option<&str>,
+    speed: Option<TurnSpeedMarker>,
     column_width: usize,
-    theme: Theme,
 ) -> Line<'static> {
-    let Some(speed_label) = speed_label else {
-        return Line::from(value);
+    let Some(speed) = speed else {
+        return Line::from(match effort {
+            Some(effort) => format!("{effort}/{model}"),
+            None => model,
+        });
     };
-    let suffix = format!(" {speed_label}");
-    let value_width = column_width.saturating_sub(UnicodeWidthStr::width(suffix.as_str()));
-    let value = if speed_label == "ULTRAFAST" {
-        truncate_middle_display_text(&value, value_width)
-    } else {
-        truncate_display_text(&value, value_width)
-    };
-    Line::from(vec![
-        Span::raw(value),
-        Span::styled(
-            suffix,
-            Style::default()
-                .fg(theme.palette().warning)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])
+    let mut model_width = column_width.saturating_sub(UnicodeWidthStr::width(speed.table_suffix));
+    let mut spans = Vec::new();
+    if let Some(effort) = effort {
+        // Reserve one column each for the separator and the model text.
+        let effort = truncate_display_text(effort, model_width.saturating_sub(2));
+        let prefix = format!("{effort}/");
+        model_width = model_width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
+        spans.push(Span::raw(prefix));
+    }
+    spans.extend(speed.model_spans(
+        truncate_display_text(&model, model_width),
+        speed.table_suffix,
+    ));
+    Line::from(spans)
 }
 
 fn handle_key_event(app: &mut App, key: KeyEvent) -> bool {
@@ -21091,6 +21120,13 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         usize::from(TURN_COMPACT_MODEL_WIDTH)
     };
     let theme = app.theme;
+    let selected_style = if turns_focused {
+        Style::default()
+            .fg(theme.palette().accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.palette().muted)
+    };
     let rows = turns
         .iter()
         .skip(offset)
@@ -21133,16 +21169,11 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
                 format!("{} {message}", status_marker(tone))
             };
             let mut cells = Vec::new();
-            let model = if show_effort_column {
-                model
-            } else {
-                format!("{effort}/{model}")
-            };
             cells.push(Cell::from(turn_model_line(
                 model,
-                turn_speed_label(turn, !show_effort_column),
+                (!show_effort_column).then_some(effort.as_str()),
+                turn_speed_marker(turn, theme),
                 model_column_width,
-                theme,
             )));
             if show_effort_column {
                 cells.push(Cell::from(effort));
@@ -21167,7 +21198,12 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
             if visible_columns.api_equivalent {
                 cells.push(Cell::from(api_cost_values[visible_position].clone()));
             }
-            Row::new(cells).style(status_tone_style(tone, theme))
+            let mut row_style = status_tone_style(tone, theme);
+            // Ratatui's row highlight would override the model spans' colors.
+            if selected_in_view == Some(visible_position) {
+                row_style = row_style.patch(selected_style);
+            }
+            Row::new(cells).style(row_style)
         });
     let mut headers = if show_effort_column {
         vec!["MODEL", "EFFORT", "MESSAGE"]
@@ -21197,19 +21233,6 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
     )
     .header(header)
     .block(table_block)
-    .row_highlight_style(
-        Style::default()
-            .fg(if turns_focused {
-                theme.palette().accent
-            } else {
-                theme.palette().muted
-            })
-            .add_modifier(if turns_focused {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-    )
     .highlight_spacing(HighlightSpacing::Always)
     .highlight_symbol(if turns_focused { "▌" } else { "▏" });
     let mut state = TableState::default().with_selected(selected_in_view);
@@ -21338,18 +21361,14 @@ fn render_turn_detail(
     );
     let model = terminal_safe_text(turn.model.as_deref().unwrap_or("unknown"));
     let effort = terminal_safe_text(turn.reasoning_effort.as_deref().unwrap_or("unknown"));
-    let mut bottom_title = vec![Span::styled(
-        format!(" {model} · {effort}"),
-        Style::default().fg(theme.palette().muted),
-    )];
-    if let Some(speed_label) = turn_speed_label(turn, false) {
-        bottom_title.push(Span::styled(
-            format!(" · {speed_label}"),
-            Style::default()
-                .fg(theme.palette().warning)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let muted = Style::default().fg(theme.palette().muted);
+    let mut bottom_title = vec![Span::styled(" ", muted)];
+    if let Some(speed) = turn_speed_marker(turn, theme) {
+        bottom_title.extend(speed.model_spans(model, speed.detail_suffix));
+    } else {
+        bottom_title.push(Span::styled(model, muted));
     }
+    bottom_title.push(Span::styled(format!(" · {effort}"), muted));
     bottom_title.push(Span::raw(" "));
     let content_width = usize::from(area.width.saturating_sub(2));
     let all_tokens = format_token_breakdown("all", turn.token_usage, content_width);
