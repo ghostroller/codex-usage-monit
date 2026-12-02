@@ -35,6 +35,17 @@ pub(crate) struct BuildIdentity {
     pub executable_sha256: Option<String>,
 }
 
+/// Capabilities reported by the running binary are independent of the fields
+/// that identify its published release manifest.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentInfoResponse {
+    #[serde(flatten)]
+    pub identity: BuildIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installer_registration_id_supported: bool,
+}
+
 impl BuildIdentity {
     pub fn local() -> Self {
         Self {
@@ -402,6 +413,48 @@ fn unpack_binary(bytes: &[u8], expected_size: u64) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn bootstrap_is_stable_json_and_rejects_protocol_drift_even_at_same_version() {
+        let local = BuildIdentity::local();
+        assert_eq!(local.target, env!("MONIT_BUILD_TARGET"));
+        if local.target == "aarch64-pc-windows-msvc" {
+            assert!(
+                local
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("agent_target_unsupported")
+            );
+        } else {
+            local.validate().unwrap();
+        }
+        let encoded = serde_json::to_vec(&local).unwrap();
+        let mut remote: BuildIdentity = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(serde_json::to_vec(&remote).unwrap(), encoded);
+        let legacy: AgentInfoResponse = serde_json::from_slice(&encoded).unwrap();
+        assert!(!legacy.installer_registration_id_supported);
+        let response = AgentInfoResponse {
+            identity: local.clone(),
+            installer_registration_id_supported: true,
+        };
+        let modern = serde_json::to_vec(&response).unwrap();
+        assert!(
+            serde_json::from_slice::<AgentInfoResponse>(&modern)
+                .unwrap()
+                .installer_registration_id_supported
+        );
+        assert_eq!(
+            serde_json::from_slice::<BuildIdentity>(&modern).unwrap(),
+            local
+        );
+        remote.protocol_version -= 1;
+        let error = remote.check_protocol().unwrap_err().to_string();
+        assert!(error.contains("agent_version_mismatch"));
+        assert!(error.contains("Old data protocols are not supported"));
+        remote.schema_version = 2;
+        assert!(remote.validate().is_err());
+    }
 
     #[test]
     fn executable_checksum_covers_multiple_buffers_and_rejects_invalid_sizes() {

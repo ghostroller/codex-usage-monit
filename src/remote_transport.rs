@@ -471,6 +471,15 @@ pub enum RemoteTransportError {
 }
 
 impl RemoteTransportError {
+    pub(crate) fn agent_command_missing(&self) -> bool {
+        matches!(self, Self::ExitFailure { code: Some(127), diagnostic }
+            if diagnostic.contains("codex-usage-monit")
+                && (diagnostic.contains("command not found")
+                    || diagnostic.contains(": not found")
+                    || diagnostic.contains("No such file or directory")
+                    || diagnostic.contains("no such file or directory")))
+    }
+
     pub(crate) fn is_version_mismatch(&self) -> bool {
         match self {
             Self::Remote(failure) => {

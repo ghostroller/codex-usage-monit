@@ -69,14 +69,35 @@ pub(crate) fn safe_diagnostic(bytes: &[u8]) -> String {
         .take(1200)
         .collect()
 }
-pub(crate) fn successful(output: &Output, stage: &str) -> Result<()> {
-    ensure!(
-        output.status.success(),
-        "{stage}: SSH/command exit {:?}: {}",
-        output.status.code(),
-        safe_diagnostic(&output.stderr)
-    );
-    Ok(())
+#[derive(Debug)]
+pub(crate) struct CommandFailure {
+    pub(crate) stage: &'static str,
+    pub(crate) diagnostic: String,
+    exit_code: Option<i32>,
+}
+
+impl std::fmt::Display for CommandFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: SSH/command exit {:?}: {}",
+            self.stage, self.exit_code, self.diagnostic
+        )
+    }
+}
+
+impl std::error::Error for CommandFailure {}
+
+pub(crate) fn successful(output: &Output, stage: &'static str) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(CommandFailure {
+        stage,
+        exit_code: output.status.code(),
+        diagnostic: safe_diagnostic(&output.stderr),
+    }
+    .into())
 }
 pub(crate) fn windows_script_bytes(script: &str) -> Vec<u8> {
     // PowerShell 5.1 requires a BOM to recognize non-ASCII UTF-8 source.

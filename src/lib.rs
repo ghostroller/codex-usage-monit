@@ -46,6 +46,7 @@ pub mod remote_export_state;
 pub mod remote_exporter;
 pub mod remote_fact_exporter;
 pub mod remote_fact_sync;
+pub(crate) mod remote_helper_result;
 pub mod remote_ingest_state;
 mod remote_overview;
 pub mod remote_protocol;

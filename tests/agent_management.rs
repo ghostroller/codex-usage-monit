@@ -34,6 +34,33 @@ fn success(stage: &str, command: &mut Command) -> Vec<u8> {
 }
 
 #[test]
+fn stale_remote_command_only_emits_failure_json_for_the_tui_helper() {
+    let root = tempfile::tempdir().unwrap();
+    let stale_command = || {
+        let mut cmd = command(root.path());
+        cmd.args(["remote", "--expected-revision", "999", "remove", "absent"]);
+        cmd
+    };
+    let public = stale_command()
+        .env_remove("CODEX_USAGE_MONIT_TUI_HELPER_RESULT")
+        .output()
+        .unwrap();
+    let helper = stale_command()
+        .env("CODEX_USAGE_MONIT_TUI_HELPER_RESULT", "1")
+        .output()
+        .unwrap();
+    assert_eq!(public.status.code(), Some(1));
+    assert_eq!(helper.status.code(), public.status.code());
+    assert!(public.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&public.stderr).contains("configuration revision changed"));
+    assert_eq!(public.stderr, helper.stderr);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&helper.stdout).unwrap(),
+        serde_json::json!({"remoteHelperFailureV1": "busy"})
+    );
+}
+
+#[test]
 fn bootstrap_info_is_independent_of_state_catalog_and_usage_protocol() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("config")).unwrap();

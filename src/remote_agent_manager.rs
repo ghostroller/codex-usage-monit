@@ -9,24 +9,12 @@ use crate::release::preparation::{
 use crate::release::{BuildIdentity, checksum};
 use crate::remote_transport::{SSH_OPTIONS, SshCommandEnvironment};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
-
-/// Capabilities reported by the running binary are independent of the fields
-/// that identify its published release manifest.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AgentInfoResponse {
-    #[serde(flatten)]
-    pub identity: BuildIdentity,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub installer_registration_id_supported: bool,
-}
 
 #[cfg(test)]
 type CommandRunner<'a> = &'a dyn Fn(&Command) -> Result<Output>;
@@ -1055,48 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_is_stable_json_and_rejects_protocol_drift_even_at_same_version() {
-        let local = BuildIdentity::local();
-        assert_eq!(local.target, env!("MONIT_BUILD_TARGET"));
-        if local.target == "aarch64-pc-windows-msvc" {
-            assert!(
-                local
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("agent_target_unsupported")
-            );
-        } else {
-            local.validate().unwrap();
-        }
-        let encoded = serde_json::to_vec(&local).unwrap();
-        let mut remote: BuildIdentity = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(serde_json::to_vec(&remote).unwrap(), encoded);
-        let legacy: AgentInfoResponse = serde_json::from_slice(&encoded).unwrap();
-        assert!(!legacy.installer_registration_id_supported);
-        let response = AgentInfoResponse {
-            identity: local.clone(),
-            installer_registration_id_supported: true,
-        };
-        let modern = serde_json::to_vec(&response).unwrap();
-        assert!(
-            serde_json::from_slice::<AgentInfoResponse>(&modern)
-                .unwrap()
-                .installer_registration_id_supported
-        );
-        assert_eq!(
-            serde_json::from_slice::<BuildIdentity>(&modern).unwrap(),
-            local
-        );
-        remote.protocol_version -= 1;
-        let error = remote.check_protocol().unwrap_err().to_string();
-        assert!(error.contains("agent_version_mismatch"));
-        assert!(error.contains("Old data protocols are not supported"));
-        remote.schema_version = 2;
-        assert!(remote.validate().is_err());
-    }
-
-    #[test]
     fn windows_arm64_identity_is_not_an_eligible_release_fixture() {
         let mut data = manifest(b"agent");
         data.agent.target = "aarch64-pc-windows-msvc".into();
@@ -1389,6 +1335,20 @@ mod tests {
                             .any(|call| call.contains("bootstrap.ps1")
                                 && call.contains("[IO.File]::Delete(")
                                 && !call.contains("agent_bootstrap_stage_exists"))
+                    );
+                }
+                if matches!(failure, "missing" | "download") {
+                    let kind = crate::remote_helper_result::RemoteHelperFailure::from_error(
+                        result.as_ref().unwrap_err(),
+                    )
+                    .kind();
+                    assert_eq!(
+                        kind,
+                        if failure == "missing" {
+                            "agent_release_unavailable"
+                        } else {
+                            "agent_release_download_failed"
+                        }
                     );
                 }
                 if let Ok(installed) = result {

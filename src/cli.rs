@@ -1216,7 +1216,17 @@ fn run_with_event_log(
             );
         }
         Command::Remote(args) => {
-            return run_remote(&config, args, inherit_remote_process_tree);
+            let outcome = run_remote(&config, args, inherit_remote_process_tree);
+            if let Err(error) = &outcome
+                && std::env::var_os(crate::remote_helper_result::HELPER_RESULT_ENV).as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                // The helper reserves stdout for its result. Keep the usual CLI diagnostic
+                // and exit code even if the TUI has already closed its pipe.
+                let failure = crate::remote_helper_result::RemoteHelperFailure::from_error(error);
+                let _ = failure.write_frame(io::stdout().lock());
+            }
+            return outcome;
         }
         Command::RemoteAgent(args) => return run_remote_agent(&config, args),
         Command::Summary(args) => {
@@ -1607,7 +1617,7 @@ fn run_remote_agent(config: &CollectConfig, args: RemoteAgentArgs) -> Result<i32
     match args.action {
         RemoteAgentAction::Info { sha256 } => {
             let info = crate::release::BuildIdentity::local();
-            let info = crate::remote_agent_manager::AgentInfoResponse {
+            let info = crate::release::AgentInfoResponse {
                 identity: if sha256 { info.with_checksum()? } else { info },
                 installer_registration_id_supported: cfg!(windows),
             };
@@ -2917,8 +2927,7 @@ fn probe_with_agent_discovery<T>(
     let mut last_error = match probe(configured, timeout) {
         Ok(report) => return Ok((report, configured.to_owned())),
         Err(error)
-            if configured == DEFAULT_REMOTE_AGENT_EXECUTABLE
-                && remote_agent_command_missing(&error) =>
+            if configured == DEFAULT_REMOTE_AGENT_EXECUTABLE && error.agent_command_missing() =>
         {
             error
         }
@@ -2935,22 +2944,13 @@ fn probe_with_agent_discovery<T>(
         }
         match probe(candidate, remaining) {
             Ok(report) => return Ok((report, (*candidate).to_owned())),
-            Err(error) if remote_agent_command_missing(&error) => last_error = error,
+            Err(error) if error.agent_command_missing() => last_error = error,
             Err(error) => return Err(error.into()),
         }
     }
     Err(anyhow::Error::new(last_error).context(
         "remote agent not found in SSH PATH or common install directories; install codex-usage-monit on the remote or set its full path in Edit > Agent exe",
     ))
-}
-
-fn remote_agent_command_missing(error: &RemoteTransportError) -> bool {
-    matches!(error, RemoteTransportError::ExitFailure { code: Some(127), diagnostic }
-        if diagnostic.contains("codex-usage-monit")
-            && (diagnostic.contains("command not found")
-                || diagnostic.contains(": not found")
-                || diagnostic.contains("No such file or directory")
-                || diagnostic.contains("no such file or directory")))
 }
 
 fn render_remotes_config(config: &RemotesConfig, format: FormatArg) -> Result<String> {
@@ -7252,6 +7252,10 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("paused before SSH"));
         assert!(error.to_string().contains("--ignore-budget"));
+        assert_eq!(
+            crate::remote_helper_result::RemoteHelperFailure::from_error(&error).kind(),
+            "resource_limit"
+        );
         let paused_health = RemoteSyncHealthStore::new(state_root.clone())
             .get("dev")
             .unwrap()

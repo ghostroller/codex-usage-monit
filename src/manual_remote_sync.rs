@@ -239,9 +239,10 @@ pub(crate) fn sync(
     };
     finish_manual_remote_sync_health(&health_store, store, health_write, &health_warning);
     if fact_process_containment {
-        return Err(anyhow::anyhow!(
-            "remote sync for {host_id:?} committed its aggregate page, but a session-fact SSH helper could not be fully reclaimed; automatic synchronization for this host is paused until its host configuration changes or an explicit test/sync succeeds"
-        ));
+        return Err(ManualSyncFailure {
+            category: RemoteSyncErrorCategory::ProcessContainment,
+            detail: format!("remote sync for {host_id:?} committed its aggregate page, but a session-fact SSH helper could not be fully reclaimed; automatic synchronization for this host is paused until its host configuration changes or an explicit test/sync succeeds")
+        }.into());
     }
     Ok(ManualSyncReport {
         host,
@@ -249,6 +250,20 @@ pub(crate) fn sync(
         facts: fact_followup,
     })
 }
+
+#[derive(Debug)]
+pub(crate) struct ManualSyncFailure {
+    pub(crate) category: RemoteSyncErrorCategory,
+    detail: String,
+}
+
+impl std::fmt::Display for ManualSyncFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for ManualSyncFailure {}
 
 fn manual_remote_bandwidth_pause_error(
     host_id: &str,
@@ -263,14 +278,15 @@ fn manual_remote_bandwidth_pause_error(
     } else {
         "retry later or explicitly run `remote sync <id> --ignore-budget` once"
     };
-    anyhow::anyhow!(
-        "remote sync for {host_id:?} paused before SSH by the rolling 24-hour bandwidth budget ({:?}/{:?}, {} used, {} limit, resumes {}); {override_hint}",
+    ManualSyncFailure {
+        category: RemoteSyncErrorCategory::ResourceLimit,
+        detail: format!("remote sync for {host_id:?} paused before SSH by the rolling 24-hour bandwidth budget ({:?}/{:?}, {} used, {} limit, resumes {}); {override_hint}",
         pause.level(),
         pause.reason(),
         pause.usage().rolling_bytes(),
         pause.limit_bytes(),
         resume,
-    )
+    )}.into()
 }
 
 fn prepare_manual_remote_sync_health(

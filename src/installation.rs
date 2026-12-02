@@ -779,7 +779,7 @@ pub(crate) fn with_recorder_registration<T>(
         output.status.success(),
         "install_recorder_invalid: selected executable could not report its capabilities"
     );
-    let info: crate::remote_agent_manager::AgentInfoResponse =
+    let info: crate::release::AgentInfoResponse =
         serde_json::from_slice(&output.stdout)?;
     ensure!(
         info.identity.schema_version == 1 && info.identity.product == "codex-usage-monit",

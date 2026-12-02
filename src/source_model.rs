@@ -626,8 +626,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn observed_project_key_preserves_windows_utf16_and_exact_case() {
-        let mixed_case = Path::new(r"C:\Users\Alice\椤圭洰");
-        let lower_case = Path::new(r"C:\users\alice\椤圭洰");
+        let mixed_case = Path::new(r"C:\Users\Alice\项目");
+        let lower_case = Path::new(r"C:\users\alice\项目");
         let identity = identity('1');
         let first = ObservedProjectKey::from_canonical_path(&identity, mixed_case).unwrap();
         let repeated = ObservedProjectKey::from_canonical_path(&identity, mixed_case).unwrap();
@@ -706,7 +706,7 @@ mod tests {
             "thread id",
             "thread\nspoof",
             "thread\u{202e}spoof",
-            "茅",
+            "é",
         ] {
             assert!(invalid.parse::<ThreadId>().is_err(), "accepted {invalid:?}");
         }
@@ -783,10 +783,8 @@ mod tests {
 
     #[test]
     fn project_display_label_is_bounded_and_terminal_safe() {
-        let label = "鐢ㄩ噺鐩戞帶 project"
-            .parse::<ProjectDisplayLabel>()
-            .unwrap();
-        assert_eq!(label.as_str(), "鐢ㄩ噺鐩戞帶 project");
+        let label = "用量监控 project".parse::<ProjectDisplayLabel>().unwrap();
+        assert_eq!(label.as_str(), "用量监控 project");
         assert_eq!(
             serde_json::from_value::<ProjectDisplayLabel>(serde_json::to_value(&label).unwrap())
                 .unwrap(),
