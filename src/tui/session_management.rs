@@ -396,7 +396,7 @@ impl App {
     }
 
     pub(super) fn entity_delete_available(&self) -> bool {
-        !self.refresh_stopped
+        !self.refresh.refresh_stopped
             && self
                 .entity_detail
                 .as_ref()
@@ -478,7 +478,7 @@ impl App {
         if self.refuse_session_delete_after_refresh_stops() {
             return;
         }
-        if self.worker_running || self.session_management.receiver.is_some() {
+        if self.refresh.worker_running || self.session_management.receiver.is_some() {
             return;
         }
         let Some(config) = self.session_management.config.clone() else {
@@ -520,7 +520,7 @@ impl App {
     }
 
     fn refuse_session_delete_after_refresh_stops(&mut self) -> bool {
-        if !self.refresh_stopped {
+        if !self.refresh.refresh_stopped {
             return false;
         }
         self.session_management.force_local_refresh = false;
@@ -559,7 +559,7 @@ impl App {
         match result {
             DeleteCompletion::Prepared(Ok(prepared)) => {
                 if let Some(dialog) = self.session_management.dialog.as_mut() {
-                    if self.refresh_stopped {
+                    if self.refresh.refresh_stopped {
                         dialog.phase = DeletePhase::Failed(REFRESH_STOPPED_DELETE_WARNING.into());
                         self.session_delete_hitbox = None;
                     } else if prepared.root_thread_id == dialog.target.thread_id {
@@ -575,20 +575,20 @@ impl App {
                 if let Some(dialog) = self.session_management.dialog.as_mut() {
                     dialog.phase = DeletePhase::Failed(error);
                 }
-                self.session_management.force_local_refresh = !self.refresh_stopped;
+                self.session_management.force_local_refresh = !self.refresh.refresh_stopped;
                 self.summary_cache = None;
             }
             DeleteCompletion::Executed(Ok(outcome)) => {
                 self.close_entity_detail();
                 self.session_management.dialog = None;
                 self.session_delete_hitbox = None;
-                self.session_management.force_local_refresh = !self.refresh_stopped;
+                self.session_management.force_local_refresh = !self.refresh.refresh_stopped;
                 self.summary_cache = None;
                 self.set_open_notice(
                     format!(
                         "Deleted {} session(s); {}",
                         outcome.deleted_threads.len(),
-                        if self.refresh_stopped {
+                        if self.refresh.refresh_stopped {
                             "restart monit to refresh retained usage"
                         } else {
                             "retained usage is being refreshed"
@@ -680,7 +680,7 @@ pub(super) fn render_session_delete(
             (false, true)
         }
     };
-    confirm &= !app.refresh_stopped && inner.width >= 18 && inner.height >= 8;
+    confirm &= !app.refresh.refresh_stopped && inner.width >= 18 && inner.height >= 8;
     let controls = Rect::new(
         inner.x,
         inner.bottom().saturating_sub(1),

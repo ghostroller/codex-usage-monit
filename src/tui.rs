@@ -85,14 +85,13 @@ use crate::history::{HistoryData, HistoryObservation, LOCAL_BUCKET_MINUTES};
 #[cfg(test)]
 use crate::history_application::acquire_runtime_profile_lease;
 use crate::history_application::interactive::refresh::{
-    RecorderHealth, flush_or_reload_history_if_due, flush_staged_history_on_exit,
-    history_source_scope_label, stage_and_load_history_selected,
-    stage_full_and_load_history_selected,
+    RecorderHealth, flush_staged_history_on_exit, history_source_scope_label,
+    stage_and_load_history_selected,
 };
 #[cfg(test)]
 use crate::history_application::interactive::refresh::{
-    TuiHistoryCacheEffect, TuiHistoryStageMode, stage_and_load_history,
-    stage_and_load_history_selected_with_mode, tui_history_cache_effect,
+    TuiHistoryCacheEffect, TuiHistoryStageMode, flush_or_reload_history_if_due,
+    stage_and_load_history, stage_and_load_history_selected_with_mode, tui_history_cache_effect,
 };
 use crate::history_application::interactive::{
     DeferredTuiHistoryPreparation, TuiHistoryProjection, TuiHistorySourceState, TuiHistoryStore,
@@ -103,10 +102,7 @@ use crate::history_application::interactive::{
     TUI_HISTORY_PROFILE_BUSY_WARNING, TuiHistoryBackend, TuiHistoryRuntimePreparation,
     prepare_tui_history_runtime, tui_history_store_from_binding,
 };
-use crate::history_application::{
-    SummaryBackfillObservation, apply_summary_backfill_marker, normalize_history_warnings,
-    report_history_observation, summary_backfill_attempt,
-};
+use crate::history_application::{SummaryBackfillObservation, report_history_observation};
 #[cfg(test)]
 use crate::history_query::HistorySourceUnavailableReason;
 use crate::history_query::{HistorySourceSelection, HistorySourceSelectionStatus};
@@ -191,10 +187,13 @@ use crate::ui_state::{
     UiView, UiWindowScope,
 };
 
-const LOCAL_REFRESH: Duration = Duration::from_secs(2);
-const ACCOUNT_REFRESH: Duration = Duration::from_secs(45);
-const ACCOUNT_REFRESH_RETRY_DELAYS: [Duration; 2] =
-    [Duration::from_secs(5), Duration::from_secs(10)];
+#[cfg(test)]
+use crate::history_application::interactive::schedule::{
+    ACCOUNT_REFRESH, ACCOUNT_REFRESH_RETRY_DELAYS,
+};
+use crate::history_application::interactive::schedule::{
+    LOCAL_REFRESH, RefreshSchedule, RefreshWork, account_refresh_is_complete,
+};
 const REFRESH_WORKER_PANIC_RETRY: Duration = Duration::from_secs(5);
 const HISTORY_VIEW_DAYS: i64 = 8;
 const BACKGROUND_CHANNEL_POLL: Duration = Duration::from_millis(100);
@@ -1708,6 +1707,30 @@ struct SummaryCache {
     query_local_date: Date,
     prepared: PreparedSummary,
     chart: SummaryChartData,
+    tree: std::cell::RefCell<Option<PreparedSummaryTree>>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedSummaryTree {
+    metric: SummaryMetric,
+    long_context: bool,
+    expanded: HashSet<String>,
+    rows: Arc<SummaryRows>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SummaryRows {
+    items: Vec<SummaryTreeRow>,
+    positions: HashMap<String, usize>,
+    metric_values: Vec<String>,
+    widest_value: usize,
+}
+
+impl std::ops::Deref for SummaryRows {
+    type Target = [SummaryTreeRow];
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1984,26 +2007,6 @@ impl Drop for RefreshWorker {
     }
 }
 
-fn account_limits_are_fresh(result: &CollectionResult) -> bool {
-    result
-        .account
-        .limits
-        .iter()
-        .any(|limit| limit.provenance == Provenance::ServerSnapshot)
-}
-
-fn account_refresh_is_complete(result: &CollectionResult) -> bool {
-    let reset_credits_complete = result
-        .account
-        .rate_limit_reset_credits
-        .as_ref()
-        .is_none_or(|reset_credits| reset_credits.provenance == Provenance::ServerSnapshot);
-
-    account_limits_are_fresh(result)
-        && !result.account.rate_limit_reset_credits_partial
-        && reset_credits_complete
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RemoteSourcesState {
     config: Option<RemotesConfig>,
@@ -2204,7 +2207,7 @@ enum RemoteUiActionError {
     ConfigChanged,
     Local(String),
     LauncherUnavailable,
-    Helper(String),
+    Helper { kind: &'static str, detail: String },
 }
 
 impl RemoteUiActionError {
@@ -2216,7 +2219,7 @@ impl RemoteUiActionError {
             Self::ConfigChanged => "config_changed",
             Self::Local(_) => "action_failed",
             Self::LauncherUnavailable => "launcher_unavailable",
-            Self::Helper(detail) => remote_ui_action_error_kind(detail),
+            Self::Helper { kind, .. } => kind,
         }
     }
 
@@ -2227,7 +2230,7 @@ impl RemoteUiActionError {
             Self::ConfigUnavailable => "remote config unavailable",
             Self::ConfigChanged => "configuration changed",
             Self::LauncherUnavailable => "launcher unavailable",
-            Self::Local(detail) | Self::Helper(detail) => detail,
+            Self::Local(detail) | Self::Helper { detail, .. } => detail,
         }
     }
 }
@@ -2493,11 +2496,13 @@ impl View {
 }
 
 struct App {
+    refresh: RefreshSchedule,
     #[cfg(test)]
     overview_projections: usize,
     prepared_overview: Option<Arc<PreparedOverview>>,
     prepared_turns: Option<PreparedTurns>,
     prepared_trends: Option<PreparedTrends>,
+    prepared_models: Option<Arc<PreparedModelRows>>,
     session_management: SessionManagementState,
     session_delete_hitbox: Option<SessionDeleteHitbox>,
     snapshot: Snapshot,
@@ -2514,7 +2519,6 @@ struct App {
     history_source_status: Option<HistorySourceSelectionStatus>,
     history_source_query_error: Option<String>,
     history_source_loading: bool,
-    history_source_query_pending: bool,
     history_source_generation: u64,
     history_local_source_id: Option<NodeId>,
     history_remote_sources: Vec<(NodeId, String)>,
@@ -2626,8 +2630,6 @@ struct App {
     summary_inspected_date: Option<CivilDateTime>,
     summary_daily_dragging: bool,
     summary_scrollbar_hitbox: Option<ScrollbarHitbox>,
-    summary_backfill_pending: bool,
-    summary_backfill_running: bool,
     view_tabs_hitbox: Option<ViewTabsHitbox>,
     task_scrollbar_hitbox: Option<ScrollbarHitbox>,
     turn_scrollbar_hitbox: Option<ScrollbarHitbox>,
@@ -2648,34 +2650,24 @@ struct App {
     version_info_notes_override: Option<String>,
     quit_requested: bool,
     turn_reveal_pending: bool,
-    /// True only for the real TUI's placeholder first frame. The initial
-    /// rollout scan and history projection start in the refresh worker after
-    /// the terminal has already rendered.
-    initial_bootstrap_pending: bool,
     /// Remains true while the deferred initial worker is running or retrying.
     history_initialization_pending: bool,
-    worker_running: bool,
-    refresh_retry_not_before: Option<Instant>,
-    // A poisoned business-state mutex invalidates the whole refresh session.
-    // Never reuse its contents or retry against the same shared instance.
-    refresh_stopped: bool,
     startup_progress_tracker: Option<StartupLoadProgressTracker>,
     startup_progress: StartupLoadProgress,
     startup_progress_last_redraw: Instant,
-    last_local_refresh: Instant,
-    next_account_refresh: Instant,
-    account_refresh_retry_count: usize,
 }
 
 impl App {
     fn new(result: CollectionResult, theme: Theme) -> Self {
         let local_snapshot = result.snapshot.clone();
         Self {
+            refresh: RefreshSchedule::new(Instant::now()),
             #[cfg(test)]
             overview_projections: 0,
             prepared_overview: None,
             prepared_turns: None,
             prepared_trends: None,
+            prepared_models: None,
             session_management: SessionManagementState::default(),
             session_delete_hitbox: None,
             snapshot: result.snapshot,
@@ -2687,7 +2679,6 @@ impl App {
             history_source_status: Some(HistorySourceSelectionStatus::Applied),
             history_source_query_error: None,
             history_source_loading: false,
-            history_source_query_pending: false,
             history_source_generation: 0,
             history_local_source_id: None,
             history_remote_sources: Vec::new(),
@@ -2796,8 +2787,6 @@ impl App {
             summary_inspected_date: None,
             summary_daily_dragging: false,
             summary_scrollbar_hitbox: None,
-            summary_backfill_pending: false,
-            summary_backfill_running: false,
             view_tabs_hitbox: None,
             task_scrollbar_hitbox: None,
             turn_scrollbar_hitbox: None,
@@ -2818,28 +2807,11 @@ impl App {
             version_info_notes_override: None,
             quit_requested: false,
             turn_reveal_pending: false,
-            initial_bootstrap_pending: false,
             history_initialization_pending: false,
-            worker_running: false,
-            refresh_retry_not_before: None,
-            refresh_stopped: false,
             startup_progress_tracker: None,
             startup_progress: StartupLoadProgress::default(),
             startup_progress_last_redraw: Instant::now(),
-            last_local_refresh: Instant::now(),
-            next_account_refresh: Instant::now(),
-            account_refresh_retry_count: 0,
         }
-    }
-
-    fn account_refresh_due(&self, now: Instant) -> bool {
-        now >= self.next_account_refresh
-    }
-
-    fn refresh_retry_wait(&self, now: Instant) -> Option<Duration> {
-        self.refresh_retry_not_before
-            .map(|retry_not_before| retry_not_before.saturating_duration_since(now))
-            .filter(|wait| !wait.is_zero())
     }
 
     fn attach_startup_progress(&mut self, tracker: StartupLoadProgressTracker) {
@@ -2890,44 +2862,18 @@ impl App {
                 && source.message.as_deref() == Some("no cached account snapshot")
         });
         if awaiting_initial_refresh {
-            if self.account_refresh_retry_count > 0 {
+            if self.refresh.account_refresh_retry_count > 0 {
                 return Some("retrying");
             }
-            return (self.worker_running || self.account_refresh_due(now)).then_some("loading");
+            return (self.refresh.worker_running || self.refresh.account_refresh_due(now))
+                .then_some("loading");
         }
 
         let retryable = self.snapshot.rate_limit_reset_credits_partial
             || reset_credits.is_some_and(|reset_credits| {
                 reset_credits.provenance != Provenance::ServerSnapshot
             });
-        (retryable && self.account_refresh_retry_count > 0).then_some("retrying")
-    }
-
-    fn schedule_next_account_refresh(&mut self, result: &CollectionResult, now: Instant) {
-        let delay = if account_refresh_is_complete(result) {
-            self.account_refresh_retry_count = 0;
-            ACCOUNT_REFRESH
-        } else {
-            self.next_account_refresh_retry_delay()
-        };
-        self.next_account_refresh = now.checked_add(delay).unwrap_or(now);
-    }
-
-    fn schedule_account_refresh_retry(&mut self, now: Instant) {
-        let delay = self.next_account_refresh_retry_delay();
-        self.next_account_refresh = now.checked_add(delay).unwrap_or(now);
-    }
-
-    fn next_account_refresh_retry_delay(&mut self) -> Duration {
-        let delay = ACCOUNT_REFRESH_RETRY_DELAYS
-            .get(self.account_refresh_retry_count)
-            .copied()
-            .unwrap_or(ACCOUNT_REFRESH);
-        self.account_refresh_retry_count = self
-            .account_refresh_retry_count
-            .saturating_add(1)
-            .min(ACCOUNT_REFRESH_RETRY_DELAYS.len());
-        delay
+        (retryable && self.refresh.account_refresh_retry_count > 0).then_some("retrying")
     }
 
     fn apply_ui_state(&mut self, state: &UiState, theme_override: Option<Theme>) {
@@ -2968,9 +2914,10 @@ impl App {
     fn replace_history(&mut self, history: HistoryData) {
         let summary_inputs_unchanged =
             self.summary_cache.is_some() && summary_history_inputs_eq(&self.history, &history);
-        if !self.summary_backfill_running {
+        if !self.refresh.summary_backfill_running {
             let query_now = UtcTimestamp::now().max(self.snapshot.as_of);
-            self.summary_backfill_pending = summary_history_backfill_needed(&history, query_now);
+            self.refresh.summary_backfill_pending =
+                summary_history_backfill_needed(&history, query_now);
         }
         if self
             .prepared_trends
@@ -3002,7 +2949,7 @@ impl App {
         self.history_source_status = projection.status;
         self.history_source_query_error = projection.query_error;
         self.history_source_loading = false;
-        self.history_source_query_pending = false;
+        self.refresh.history_source_query_pending = false;
         self.replace_history(projection.history);
         if scope_changed {
             self.summary_selected_id = None;
@@ -3813,7 +3760,7 @@ impl App {
     }
 
     fn request_history_source(&mut self, selection: HistorySourceSelection) {
-        if self.refresh_stopped {
+        if self.refresh.refresh_stopped {
             return;
         }
         if selection == self.history_source_selection
@@ -3827,12 +3774,12 @@ impl App {
     }
 
     fn force_history_source_refresh(&mut self) {
-        if self.refresh_stopped {
+        if self.refresh.refresh_stopped {
             return;
         }
         self.history_source_generation = self.history_source_generation.wrapping_add(1);
         self.history_source_loading = true;
-        self.history_source_query_pending = true;
+        self.refresh.history_source_query_pending = true;
         self.history_source_query_error = None;
         self.summary_cache = None;
         self.summary_selected_id = None;
@@ -5472,10 +5419,10 @@ impl App {
             tracker.finish();
             self.startup_progress = tracker.snapshot();
         }
-        self.worker_running = false;
-        self.refresh_retry_not_before = None;
+        self.refresh.worker_running = false;
+        self.refresh.refresh_retry_not_before = None;
         let now = Instant::now();
-        self.last_local_refresh = if force_local_materialization {
+        self.refresh.last_local_refresh = if force_local_materialization {
             now.checked_sub(LOCAL_REFRESH).unwrap_or(now)
         } else {
             now
@@ -5520,7 +5467,8 @@ impl App {
         let anchor = self.overview_refresh_anchor();
         let mut snapshot = if let Some(local) = result {
             if refreshed_account {
-                self.schedule_next_account_refresh(&local, Instant::now());
+                self.refresh
+                    .schedule_next_account_refresh(&local, Instant::now());
             }
             self.account = local.account;
             self.local_snapshot = local.snapshot.clone();
@@ -5543,6 +5491,7 @@ impl App {
                 next_snapshot_as_of.max(self.snapshot.as_of),
             )
         });
+        self.prepared_models = None;
         self.snapshot = snapshot;
         if summary_inputs_unchanged {
             if let Some(cache) = self.summary_cache.as_mut()
@@ -5634,18 +5583,18 @@ impl App {
         push_warning(&mut self.local_snapshot, &warning);
         self.local_snapshot.partial = true;
         if failure.stops_refresh() {
-            self.refresh_stopped = true;
-            self.worker_running = false;
-            self.refresh_retry_not_before = None;
-            self.initial_bootstrap_pending = false;
+            self.refresh.refresh_stopped = true;
+            self.refresh.worker_running = false;
+            self.refresh.refresh_retry_not_before = None;
+            self.refresh.initial_bootstrap_pending = false;
             self.history_initialization_pending = false;
             self.history_source_loading = false;
-            self.history_source_query_pending = false;
+            self.refresh.history_source_query_pending = false;
             self.history_source_status = None;
             self.history_source_query_error = Some(warning.clone());
             self.history.read_only = true;
-            self.summary_backfill_pending = false;
-            self.summary_backfill_running = false;
+            self.refresh.summary_backfill_pending = false;
+            self.refresh.summary_backfill_running = false;
             for snapshot in [&mut self.snapshot, &mut self.local_snapshot] {
                 for source in &mut snapshot.sources {
                     if source.status == "loading" {
@@ -5659,10 +5608,10 @@ impl App {
                 self.startup_progress = tracker.snapshot();
             }
             self.event_log
-                .record(LogLevel::Error, "tui.refresh_stopped", &warning);
+                .record(LogLevel::Error, "tui.refresh.refresh_stopped", &warning);
             return true;
         }
-        self.refresh_retry_not_before =
+        self.refresh.refresh_retry_not_before =
             Some(now.checked_add(REFRESH_WORKER_PANIC_RETRY).unwrap_or(now));
 
         match failure {
@@ -5672,21 +5621,21 @@ impl App {
                 // happen before either step is published, so retain the whole
                 // bootstrap operation for a bounded automatic retry instead of
                 // falling through to an ordinary local/account refresh.
-                self.initial_bootstrap_pending = true;
+                self.refresh.initial_bootstrap_pending = true;
                 self.history_source_loading = false;
-                self.history_source_query_pending = false;
+                self.refresh.history_source_query_pending = false;
                 self.history_source_status = None;
                 self.history_source_query_error = Some(warning);
             }
             RefreshWorkerFailure::HistorySourceQuery => {
                 self.history_source_loading = false;
-                self.history_source_query_pending = false;
+                self.refresh.history_source_query_pending = false;
                 self.history_source_status = None;
                 self.history_source_query_error = Some(warning);
             }
             RefreshWorkerFailure::SummaryBackfill => {
-                self.summary_backfill_pending = false;
-                self.summary_backfill_running = false;
+                self.refresh.summary_backfill_pending = false;
+                self.refresh.summary_backfill_running = false;
                 self.history.summary_backfill_attempted_at = Some(observed_at);
                 self.history.summary_backfill_attempt_complete = Some(false);
                 if !self
@@ -5703,7 +5652,7 @@ impl App {
                 self.summary_cache = None;
             }
             RefreshWorkerFailure::AccountRefresh => {
-                self.schedule_account_refresh_retry(now);
+                self.refresh.schedule_account_refresh_retry(now);
             }
             RefreshWorkerFailure::LocalRefresh => {}
             RefreshWorkerFailure::HistoryStatePoisoned
@@ -5713,9 +5662,9 @@ impl App {
     }
 
     fn finish_unchanged_refresh(&mut self) {
-        self.worker_running = false;
-        self.refresh_retry_not_before = None;
-        self.last_local_refresh = Instant::now();
+        self.refresh.worker_running = false;
+        self.refresh.refresh_retry_not_before = None;
+        self.refresh.last_local_refresh = Instant::now();
     }
 
     fn select_next(&mut self) {
@@ -6296,21 +6245,65 @@ impl App {
         self.summary_inspected_date.is_some()
     }
 
-    fn summary_rows(&self) -> Vec<SummaryTreeRow> {
-        self.summary_cache.as_ref().map_or_else(Vec::new, |cache| {
-            summary_tree_rows(
-                &cache.prepared.usage,
-                self.summary_metric,
-                self.api_long_context_multiplier,
-                &self.summary_expanded_nodes,
-            )
-        })
+    fn summary_rows(&self) -> Arc<SummaryRows> {
+        let Some(cache) = &self.summary_cache else {
+            return Arc::default();
+        };
+        let mut tree = cache.tree.borrow_mut();
+        if let Some(tree) = tree.as_ref()
+            && tree.metric == self.summary_metric
+            && tree.long_context == self.api_long_context_multiplier
+            && tree.expanded == self.summary_expanded_nodes
+        {
+            return Arc::clone(&tree.rows);
+        }
+        let items = summary_tree_rows(
+            &cache.prepared.usage,
+            self.summary_metric,
+            self.api_long_context_multiplier,
+            &self.summary_expanded_nodes,
+        );
+        let positions = items
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.id.clone(), index))
+            .collect();
+        let metric_values = items
+            .iter()
+            .map(|row| {
+                format_summary_metric(
+                    row.metrics,
+                    self.summary_metric,
+                    self.api_long_context_multiplier,
+                )
+            })
+            .collect::<Vec<_>>();
+        let widest_value = metric_values
+            .iter()
+            .map(|value| UnicodeWidthStr::width(value.as_str()))
+            .fold(
+                UnicodeWidthStr::width(self.summary_metric.label()),
+                usize::max,
+            );
+        let rows = Arc::new(SummaryRows {
+            items,
+            positions,
+            metric_values,
+            widest_value,
+        });
+        *tree = Some(PreparedSummaryTree {
+            metric: self.summary_metric,
+            long_context: self.api_long_context_multiplier,
+            expanded: self.summary_expanded_nodes.clone(),
+            rows: Arc::clone(&rows),
+        });
+        rows
     }
 
-    fn summary_selected_index(&self, rows: &[SummaryTreeRow]) -> usize {
+    fn summary_selected_index(&self, rows: &SummaryRows) -> usize {
         self.summary_selected_id
             .as_deref()
-            .and_then(|selected| rows.iter().position(|row| row.id == selected))
+            .and_then(|selected| rows.positions.get(selected).copied())
             .unwrap_or(0)
             .min(rows.len().saturating_sub(1))
     }
@@ -8520,7 +8513,7 @@ fn prepare_deferred_initial_tui(
     app.reload_remote_sources();
     app.apply_ui_state(&ui_state, theme_override);
     app.history_source_loading = true;
-    app.initial_bootstrap_pending = true;
+    app.refresh.initial_bootstrap_pending = true;
     if app.view == View::Settings {
         app.reload_project_mappings();
     }
@@ -8575,8 +8568,8 @@ pub fn debug_startup(
     let history_source_generation = app.history_source_generation;
     let history_source_selection = app.history_source_selection.clone();
     let startup_progress = app.startup_progress_tracker.clone();
-    app.initial_bootstrap_pending = false;
-    app.worker_running = true;
+    app.refresh.initial_bootstrap_pending = false;
+    app.refresh.worker_running = true;
     let completion = collect_initial_refresh_completion(
         &config,
         &rollout_cache,
@@ -8612,7 +8605,7 @@ fn poll_refresh_worker(
     let mut changed = false;
     if let Some(initial) = worker.take_initial_snapshot()
         && app.history_initialization_pending
-        && !app.refresh_stopped
+        && !app.refresh.refresh_stopped
     {
         if let Some(failure) = poisoned_refresh_state(rollout_cache, history_store) {
             changed |=
@@ -8670,7 +8663,7 @@ fn apply_refresh_completion_at(
         refresh_changed = true;
     }
     if completion.summary_backfill {
-        app.summary_backfill_running = false;
+        app.refresh.summary_backfill_running = false;
     }
     let no_collection = completion.result.is_none();
     refresh_changed |= app.apply_overview_delivery(
@@ -9452,10 +9445,10 @@ fn start_refresh_if_due(
     refresh_worker: &mut RefreshWorker,
 ) -> bool {
     let now = Instant::now();
-    if app.refresh_stopped {
+    if app.refresh.refresh_stopped {
         return false;
     }
-    if app.worker_running {
+    if app.refresh.worker_running {
         return false;
     }
     // Check before the retry deadline so a caught panic holding either mutex
@@ -9476,14 +9469,27 @@ fn start_refresh_if_due(
             );
         };
         cache.invalidate_after_session_mutation();
-        app.last_local_refresh = now.checked_sub(LOCAL_REFRESH).unwrap_or(now);
-        app.refresh_retry_not_before = None;
+        app.refresh.last_local_refresh = now.checked_sub(LOCAL_REFRESH).unwrap_or(now);
+        app.refresh.refresh_retry_not_before = None;
     }
-    if app.refresh_retry_wait(now).is_some() {
-        return false;
-    }
-    app.refresh_retry_not_before = None;
-    if app.initial_bootstrap_pending {
+    let work = app.refresh.claim_work(
+        now,
+        app.session_management.force_local_refresh,
+        !config.offline,
+        app.view == View::Summary && app.summary_range == SummaryRange::ThirtyDays,
+        matches!(
+            app.history_source_selection,
+            HistorySourceSelection::Remote(_)
+        ),
+        || {
+            summary_history_backfill_needed(
+                &app.history,
+                UtcTimestamp::now().max(app.snapshot.as_of),
+            )
+        },
+    );
+    let Some(work) = work else { return false };
+    if work == RefreshWork::Bootstrap {
         let worker_config = config.clone();
         let worker_sender = context.refresh_sender.clone();
         let worker_cache = Arc::clone(rollout_cache);
@@ -9492,10 +9498,8 @@ fn start_refresh_if_due(
         let history_source_selection = app.history_source_selection.clone();
         let startup_progress = app.startup_progress_tracker.clone();
         let (initial_sender, initial_receiver) = mpsc::channel();
-        app.initial_bootstrap_pending = false;
         app.history_source_loading = true;
         app.history_source_query_error = None;
-        app.worker_running = true;
         let handle = thread::spawn(move || {
             send_refresh_completion_catching_panics(
                 &worker_sender,
@@ -9521,13 +9525,11 @@ fn start_refresh_if_due(
         refresh_worker.start_initial(handle, initial_receiver);
         return true;
     }
-    if app.history_source_query_pending {
+    if work == RefreshWork::SourceQuery {
         let generation = app.history_source_generation;
         let worker_selection = app.history_source_selection.clone();
         let worker_sender = context.refresh_sender.clone();
         let worker_history = Arc::clone(history_store);
-        app.worker_running = true;
-        app.history_source_query_pending = false;
         refresh_worker.start(thread::spawn(move || {
             send_refresh_completion_catching_panics(
                 &worker_sender,
@@ -9568,42 +9570,13 @@ fn start_refresh_if_due(
         }));
         return true;
     }
-    let local_refresh_due = now.saturating_duration_since(app.last_local_refresh) >= LOCAL_REFRESH;
-    let forced_local_refresh = std::mem::take(&mut app.session_management.force_local_refresh);
-    let account_refresh_due =
-        !forced_local_refresh && !config.offline && app.account_refresh_due(now);
-    if !forced_local_refresh
-        && local_refresh_due
-        && app.view == View::Summary
-        && app.summary_range == SummaryRange::ThirtyDays
-        && !app.summary_backfill_running
-    {
-        let query_now = UtcTimestamp::now().max(app.snapshot.as_of);
-        app.summary_backfill_pending = summary_history_backfill_needed(&app.history, query_now);
-    }
-    let summary_backfill_due = !forced_local_refresh
-        && app.view == View::Summary
-        && app.summary_range == SummaryRange::ThirtyDays
-        && app.summary_backfill_pending
-        && !matches!(
-            &app.history_source_selection,
-            HistorySourceSelection::Remote(_)
-        )
-        && !account_refresh_due;
-    if !summary_backfill_due && !local_refresh_due && !account_refresh_due {
-        return false;
-    }
-
-    if summary_backfill_due {
+    if work == RefreshWork::SummaryBackfill {
         let worker_config = summary_backfill_config(config);
         let worker_sender = context.refresh_sender.clone();
         let worker_cache = Arc::clone(rollout_cache);
         let worker_history = Arc::clone(history_store);
         let history_source_generation = app.history_source_generation;
         let history_source_selection = app.history_source_selection.clone();
-        app.worker_running = true;
-        app.summary_backfill_pending = false;
-        app.summary_backfill_running = true;
         refresh_worker.start(thread::spawn(move || {
             send_refresh_completion_catching_panics(
                 &worker_sender,
@@ -9614,42 +9587,19 @@ fn start_refresh_if_due(
                         Ok(result) => result,
                         Err(failure) => return refresh_worker_failure_completion(failure),
                     };
-                    let SummaryBackfillObservation {
-                        scan_complete,
-                        observed_at,
-                        tasks,
-                        local_session_digests,
-                        observation,
-                    } = SummaryBackfillObservation::from_collection(result);
-                    let (mut projection, recorder_health) = {
+                    let backfill = SummaryBackfillObservation::from_collection(result);
+                    let (projection, recorder_health) = {
                         let Ok(mut history_store) = worker_history.lock() else {
                             return refresh_worker_failure_completion(
                                 RefreshWorkerFailure::HistoryStatePoisoned,
                             );
                         };
-                        let (mut projection, recorder_health) =
-                            stage_full_and_load_history_selected(
-                                &mut history_store,
-                                &observation,
-                                &tasks,
-                                &local_session_digests,
-                                observed_at,
-                                &worker_config.perf_log,
-                                &history_source_selection,
-                            );
-                        let requested = summary_backfill_attempt(
-                            &projection.history,
-                            observed_at,
-                            scan_complete,
-                        );
-                        let marker = history_store.mark_summary_backfill_attempt(
-                            requested.completed_at,
-                            requested.complete,
-                        );
-                        apply_summary_backfill_marker(&mut projection.history, requested, marker);
-                        (projection, recorder_health)
+                        history_store.publish_backfill(
+                            backfill,
+                            &worker_config.perf_log,
+                            &history_source_selection,
+                        )
                     };
-                    normalize_history_warnings(&mut projection.history);
                     RefreshCompletion {
                         deleted_sessions: None,
                         result: None,
@@ -9677,6 +9627,13 @@ fn start_refresh_if_due(
         return true;
     }
 
+    let RefreshWork::Collect {
+        account: account_refresh_due,
+    } = work
+    else {
+        unreachable!()
+    };
+    let forced_local_refresh = std::mem::take(&mut app.session_management.force_local_refresh);
     let worker_config = config.clone();
     let collection_inputs = RefreshCollectionInputs::prepare(
         account_refresh_due,
@@ -9694,7 +9651,6 @@ fn start_refresh_if_due(
     } else {
         RefreshWorkerFailure::LocalRefresh
     };
-    app.worker_running = true;
     refresh_worker.start(thread::spawn(move || {
         send_refresh_completion_catching_panics(
             &worker_sender,
@@ -9703,58 +9659,30 @@ fn start_refresh_if_due(
                     Ok(result) => result,
                     Err(failure) => return refresh_worker_failure_completion(failure),
                 };
-                let (history_and_recorder, remote_live, remote_overview_history) = {
+                let delivery = {
                     let Ok(mut history_store) = worker_history.lock() else {
                         return refresh_worker_failure_completion(
                             RefreshWorkerFailure::HistoryStatePoisoned,
                         );
                     };
-                    let query_now = result
-                        .as_ref()
-                        .map_or_else(UtcTimestamp::now, |result| result.snapshot.as_of);
-                    history_store.with_query_request(query_now, |history_store| {
-                        let history = match result.as_ref() {
-                            Some(result) => {
-                                let history_observation =
-                                    report_history_observation(result, worker_config.offline);
-                                Some(stage_and_load_history_selected(
-                                    history_store,
-                                    history_observation.as_ref(),
-                                    &result.snapshot.tasks,
-                                    &result.local_session_digests,
-                                    result.snapshot.as_of,
-                                    &worker_config.perf_log,
-                                    false,
-                                    &history_source_selection,
-                                ))
-                            }
-                            None => flush_or_reload_history_if_due(
-                                history_store,
-                                query_now,
-                                &worker_config.perf_log,
-                                &history_source_selection,
-                            ),
-                        };
-                        let remote_live = history_store.load_remote_live_states();
-                        let unified_seed = history.as_ref().and_then(|(projection, _)| {
-                            matches!(projection.selection, HistorySourceSelection::AllIncluded)
-                                .then_some(&projection.history)
-                        });
-                        let remote_overview_history =
-                            history_store.load_remote_overview_history(unified_seed, query_now);
-                        (history, Some(remote_live), Some(remote_overview_history))
-                    })
+                    history_store.collect_delivery(
+                        result.as_ref(),
+                        &worker_config,
+                        &history_source_selection,
+                    )
                 };
                 let (history, recorder_health) =
-                    history_and_recorder.map_or((None, None), |(projection, recorder_health)| {
-                        (
-                            Some(HistoryRefreshCompletion {
-                                generation: history_source_generation,
-                                projection,
-                            }),
-                            Some(recorder_health),
-                        )
-                    });
+                    delivery
+                        .history
+                        .map_or((None, None), |(projection, recorder_health)| {
+                            (
+                                Some(HistoryRefreshCompletion {
+                                    generation: history_source_generation,
+                                    projection,
+                                }),
+                                Some(recorder_health),
+                            )
+                        });
                 let deleted_sessions =
                     session_management::load_records(&worker_config, &worker_cache);
                 if let Some(failure) = poisoned_refresh_state(&worker_cache, &worker_history) {
@@ -9772,8 +9700,8 @@ fn start_refresh_if_due(
                 RefreshCompletion {
                     deleted_sessions: Some(deleted_sessions),
                     result,
-                    remote_live,
-                    remote_overview_history,
+                    remote_live: Some(delivery.remote_live),
+                    remote_overview_history: Some(delivery.remote_overview_history),
                     history,
                     history_source_state: None,
                     recorder_health,
@@ -9799,25 +9727,9 @@ fn mouse_event_requests_redraw(kind: MouseEventKind, handled: bool) -> bool {
 }
 
 fn next_run_loop_poll_timeout(app: &App, now: Instant, account_refresh_enabled: bool) -> Duration {
-    let local_refresh_wait =
-        LOCAL_REFRESH.saturating_sub(now.saturating_duration_since(app.last_local_refresh));
-    let refresh_retry_wait = app.refresh_retry_wait(now);
-    let mut timeout = if app.refresh_stopped {
-        LOCAL_REFRESH
-    } else if app.worker_running {
-        BACKGROUND_CHANNEL_POLL
-    } else if let Some(retry_wait) = refresh_retry_wait {
-        retry_wait
-    } else {
-        local_refresh_wait
-    };
-    if account_refresh_enabled
-        && !app.refresh_stopped
-        && !app.worker_running
-        && refresh_retry_wait.is_none()
-    {
-        timeout = timeout.min(app.next_account_refresh.saturating_duration_since(now));
-    }
+    let mut timeout = app
+        .refresh
+        .next_wake(now, account_refresh_enabled, BACKGROUND_CHANNEL_POLL);
     if !app.launching_threads.is_empty()
         || app.remote_action_running.is_some()
         || app.settings_io.busy()
@@ -10325,10 +10237,13 @@ fn execute_remote_ui_action(
                     {
                         RemoteUiActionError::Cancelled
                     } else {
-                        RemoteUiActionError::Helper(format!("remote helper failed: {error}"))
+                        RemoteUiActionError::Helper {
+                            kind: "action_failed",
+                            detail: format!("remote helper failed: {error}"),
+                        }
                     }
                 })?;
-            let result = remote_ui_action_output(&output).map_err(RemoteUiActionError::Helper)?;
+            let result = remote_ui_action_output(&output)?;
             if matches!(result, RemoteUiActionOutcome::Complete)
                 && matches!(
                     request.kind,
@@ -10412,7 +10327,7 @@ fn validate_remote_ui_action_config(
     Ok(())
 }
 
-fn remote_ui_action_output(output: &Output) -> Result<RemoteUiActionOutcome, String> {
+fn remote_ui_action_output(output: &Output) -> Result<RemoteUiActionOutcome, RemoteUiActionError> {
     // Details are for this user's interactive view only. Trace and persisted
     // sync-health records retain fixed categories, never raw SSH diagnostics.
     let diagnostic = |bytes: &[u8]| {
@@ -10467,28 +10382,51 @@ fn remote_ui_action_output(output: &Output) -> Result<RemoteUiActionOutcome, Str
         }
         Some(code) => {
             let detail = diagnostic(&output.stderr);
-            let hint = if detail.contains("update_entry_unmanaged") {
+            let reported = if code == 1 {
+                // A command can emit progress before its final machine-readable failure.
+                output
+                    .stdout
+                    .rsplit(|byte| *byte == b'\n')
+                    .map(<[u8]>::trim_ascii)
+                    .find(|line| !line.is_empty())
+                    .filter(|line| line.len() <= 8192)
+                    .and_then(|line| {
+                        serde_json::from_slice::<crate::remote_helper_result::RemoteHelperFailure>(
+                            line,
+                        )
+                        .ok()
+                    })
+                    .map(|failure| failure.kind())
+            } else {
+                None
+            };
+            let kind = reported.unwrap_or_else(|| match remote_ui_action_error_kind(&detail) {
+                "action_failed" => "command_failed",
+                known => known,
+            });
+            let hint = if kind == "update_entry_unmanaged" {
                 " To migrate a manually installed CLI, choose Node application and explicitly enable Adopt manual CLI."
-            } else if detail.contains("update_external_install") {
+            } else if kind == "update_external_install" {
                 " Update the CLI with its package manager, or choose Sync components to keep that CLI installation."
-            } else if detail.contains("update_entry_conflict") {
+            } else if kind == "update_entry_conflict" {
                 " The managed CLI entry changed outside this updater; inspect that entry before retrying."
-            } else if detail.contains("agent_node_update_failed") {
+            } else if kind == "agent_node_update_failed" {
                 " The node update is incomplete. Retry Update node with the same scope to resume."
-            } else if detail.contains("agent_recorder_upgrade")
-                || detail.contains("service_upgrade_")
-                || detail.contains("service_start_timeout")
+            } else if kind.starts_with("agent_recorder_upgrade")
+                || kind.starts_with("service_upgrade_")
+                || kind == "service_start_timeout"
             {
                 " Remote recorder upgrade is incomplete. Retry Update node to resume; retained history and service configuration are preserved."
-            } else if detail.contains("agent_release_unavailable") {
+            } else if kind == "agent_release_unavailable" {
                 " This center's matching official agent is not published. Use a matching published center build."
-            } else if detail.contains("agent_release_mismatch") {
+            } else if kind == "agent_release_mismatch" {
                 " Use a center build matching the official Release; trusted unpublished builds require the explicit deploy-dev CLI."
-            } else if detail.contains("agent_release_download_failed") {
+            } else if kind == "agent_release_download_failed" {
                 " Check HTTPS access to GitHub, curl and TLS on the remote host."
-            } else if detail.contains("agent_release_invalid") {
+            } else if kind == "agent_release_invalid" {
                 " Check the published agent manifest and assets. The configured agent was not changed."
-            } else if detail.contains("command not found")
+            } else if kind == "agent_executable_missing"
+                || detail.contains("command not found")
                 || detail.contains("No such file or directory")
                 || detail.contains("not found in SSH PATH")
             {
@@ -10499,7 +10437,8 @@ fn remote_ui_action_output(output: &Output) -> Result<RemoteUiActionOutcome, Str
                 || detail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
             {
                 " Verify the remote host key in system SSH."
-            } else if detail.contains("timed out")
+            } else if kind == "ssh_timeout"
+                || detail.contains("timed out")
                 || detail.contains("Connection refused")
                 || detail.contains("Could not resolve hostname")
             {
@@ -10507,16 +10446,22 @@ fn remote_ui_action_output(output: &Output) -> Result<RemoteUiActionOutcome, Str
             } else {
                 ""
             };
-            Err(format!(
-                "command failed (exit {code}): {}{hint}",
-                if detail.is_empty() {
-                    "No error details returned"
-                } else {
-                    &detail
-                }
-            ))
+            Err(RemoteUiActionError::Helper {
+                kind,
+                detail: format!(
+                    "command failed (exit {code}): {}{hint}",
+                    if detail.is_empty() {
+                        "No error details returned"
+                    } else {
+                        &detail
+                    }
+                ),
+            })
         }
-        None => Err(REMOTE_ACTION_TERMINATED.to_owned()),
+        None => Err(RemoteUiActionError::Helper {
+            kind: "command_terminated",
+            detail: REMOTE_ACTION_TERMINATED.to_owned(),
+        }),
     }
 }
 
@@ -10569,36 +10514,10 @@ fn trace_remote_ui_action(
 }
 
 fn remote_ui_action_error_kind(error: &str) -> &'static str {
-    if error.contains("agent_version_mismatch") || error.contains("VersionMismatch") {
+    if error.contains("VersionMismatch") {
         return "agent_version_mismatch";
     }
-    for kind in [
-        "update_entry_unmanaged",
-        "update_external_install",
-        "update_entry_conflict",
-        "agent_node_update_failed",
-        "agent_node_update_invalid",
-        "service_start_timeout",
-        "service_upgrade_conflict",
-        "service_upgrade_unverifiable",
-        "agent_recorder_upgrade_failed",
-        "agent_recorder_upgrade_invalid",
-        "agent_release_unavailable",
-        "agent_release_mismatch",
-        "agent_release_invalid",
-        "agent_release_download_failed",
-        "agent_artifact_missing",
-        "agent_artifact_mismatch",
-        "agent_checksum_mismatch",
-        "agent_release_prepare_failed",
-        "agent_verification_failed",
-        "agent_readiness_failed",
-        "agent_download_failed",
-        "agent_upload_failed",
-        "agent_install_failed",
-        "agent_discovery_failed",
-        "agent_info_invalid",
-    ] {
+    for &kind in crate::remote_helper_result::DEPLOYMENT_CODES {
         if error.contains(kind) {
             return kind;
         }
@@ -10630,6 +10549,7 @@ fn remote_ui_action_command(
         ));
     }
     let mut command = Command::new(executable);
+    command.env(crate::remote_helper_result::HELPER_RESULT_ENV, "1");
     let inheritance = TuiProcessTreeInheritanceContract::generate()?;
     inheritance.apply(&mut command);
     command.arg("--codex-home").arg(&config.codex_home);
@@ -10901,7 +10821,7 @@ fn render_history_source_control(
     } else {
         Style::default().fg(palette.muted)
     };
-    let shortcut_style = if !app.shortcuts_active() || app.refresh_stopped {
+    let shortcut_style = if !app.shortcuts_active() || app.refresh.refresh_stopped {
         style
     } else if selected {
         style.add_modifier(Modifier::UNDERLINED)
@@ -13473,6 +13393,7 @@ fn ensure_summary_cache(app: &mut App, query_now: UtcTimestamp) {
         query_local_date,
         prepared,
         chart,
+        tree: Default::default(),
     });
 }
 
@@ -14128,7 +14049,7 @@ fn render_summary_controls(
             theme: app.theme,
         },
     );
-    if app.summary_backfill_running {
+    if app.refresh.summary_backfill_running {
         let status = [" · BACKFILLING 30d HISTORY…", " · BACKFILL 30d…"]
             .into_iter()
             .find(|status| {
@@ -14156,7 +14077,7 @@ fn render_summary_tree(
     area: Rect,
     app: &mut App,
     prepared: &PreparedSummary,
-    rows: &[SummaryTreeRow],
+    rows: &SummaryRows,
     project_colors: &HashMap<String, Color>,
 ) {
     const DEFAULT_VALUE_WIDTH: u16 = 14;
@@ -14192,7 +14113,7 @@ fn render_summary_tree(
     if partial {
         title.push_str(" · PARTIAL");
     }
-    if app.summary_backfill_running {
+    if app.refresh.summary_backfill_running {
         title = format!(
             "Usage tree · {} · BACKFILLING 30d · {range_label} · {total} · {:.0}% coverage{}",
             app.history_source_scope_label(),
@@ -14209,7 +14130,7 @@ fn render_summary_tree(
     if UnicodeWidthStr::width(title.as_str()) > title_width {
         let source = app.history_source_compact_scope_label();
         let compact_range = range_label.as_str();
-        let status = if app.summary_backfill_running {
+        let status = if app.refresh.summary_backfill_running {
             Some("BACKFILLING 30d")
         } else if backfill_partial {
             Some("BACKFILL PARTIAL")
@@ -14231,22 +14152,6 @@ fn render_summary_tree(
     }
     let block = panel(&title, app.theme);
     let inner = block.inner(area);
-    let metric_values = rows
-        .iter()
-        .map(|row| {
-            format_summary_metric(
-                row.metrics,
-                app.summary_metric,
-                app.api_long_context_multiplier,
-            )
-        })
-        .collect::<Vec<_>>();
-    let widest_value = metric_values
-        .iter()
-        .map(|value| UnicodeWidthStr::width(value.as_str()))
-        .chain([UnicodeWidthStr::width(app.summary_metric.label())])
-        .max()
-        .unwrap_or(usize::from(DEFAULT_VALUE_WIDTH));
     // Preserve the complete ordinary API range and its trailing lower-bound
     // marker. At tiny widths the value column takes priority over share/label;
     // exceptionally long values are middle-truncated so their suffix survives.
@@ -14259,7 +14164,7 @@ fn render_summary_tree(
             .saturating_sub(14)
             .min(MAX_VALUE_WIDTH)
     };
-    let value_width = u16::try_from(widest_value)
+    let value_width = u16::try_from(rows.widest_value)
         .unwrap_or(u16::MAX)
         .max(DEFAULT_VALUE_WIDTH.min(maximum_value_width))
         .min(maximum_value_width);
@@ -14308,7 +14213,7 @@ fn render_summary_tree(
         .collect();
     let table_rows = rows
         .iter()
-        .zip(&metric_values)
+        .zip(&rows.metric_values)
         .skip(offset)
         .take(visible_capacity)
         .map(|(row, metric_value)| {
@@ -15483,7 +15388,7 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     } else if app
         .summary_selected_id
         .as_deref()
-        .is_none_or(|selected| !rows.iter().any(|row| row.id == selected))
+        .is_none_or(|selected| !rows.positions.contains_key(selected))
     {
         app.summary_selected_id = Some(rows[0].id.clone());
     }
@@ -15513,8 +15418,9 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
     let body = controls_and_body[1];
     let selected_can_toggle = app.summary_selected_id.as_deref().is_some_and(|selected| {
-        rows.iter()
-            .any(|row| row.id == selected && row.has_children)
+        rows.positions
+            .get(selected)
+            .is_some_and(|&index| rows[index].has_children)
     });
     let can_collapse_all = !app.summary_expanded_nodes.is_empty();
     let can_toggle_all_projects = chart_project_count > SUMMARY_STACKED_PROJECT_LIMIT;
@@ -20382,13 +20288,70 @@ fn model_table_display_rows(
     (rows, projection)
 }
 
+struct PreparedModelRows {
+    scope: WindowScope,
+    long_context: bool,
+    capacity: usize,
+    models: Arc<Vec<ModelUsage>>,
+    rows: Vec<ModelTableDisplayRow>,
+    projection: ModelTableProjection,
+}
+
+impl App {
+    fn model_rows(&mut self, capacity: usize) -> Arc<PreparedModelRows> {
+        let scope = self.window_scope;
+        let long_context = self.api_long_context_multiplier;
+        let models = if let Some(rows) = &self.prepared_models
+            && rows.scope == scope
+            && rows.long_context == long_context
+        {
+            if rows.capacity == capacity {
+                return Arc::clone(rows);
+            }
+            Arc::clone(&rows.models)
+        } else {
+            let mut models =
+                models_for_scope_with_api_long_context(&self.snapshot, scope, long_context);
+            models.sort_by(|left, right| {
+                right
+                    .token_usage
+                    .total_tokens
+                    .cmp(&left.token_usage.total_tokens)
+                    .then_with(|| left.model.cmp(&right.model))
+            });
+            Arc::new(models)
+        };
+        let api_cost_analysis = window_analysis(&self.snapshot, scope);
+        let (rows, projection) = model_table_display_rows(
+            &models,
+            capacity,
+            attribution_for_scope_with_api_long_context(&self.snapshot, scope, long_context),
+            api_cost_analysis,
+            api_cost_window_state(api_cost_analysis),
+        );
+        let prepared = Arc::new(PreparedModelRows {
+            scope,
+            long_context,
+            capacity,
+            models,
+            rows,
+            projection,
+        });
+        self.prepared_models = Some(Arc::clone(&prepared));
+        prepared
+    }
+}
+
 fn render_models(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let model_area = Block::default().borders(Borders::ALL).inner(area);
+    let prepared = app.model_rows(usize::from(model_area.height.saturating_sub(1)));
+    let display_rows = &prepared.rows;
+    let display_projection = prepared.projection;
     let theme = app.theme;
     let window_scope = app.window_scope;
     // API-equivalent cost always follows the published API pricing rules. The
     // optional long-context switch changes only the Codex quota estimate.
     let api_cost_analysis = window_analysis(&app.snapshot, window_scope);
-    let api_cost_state = api_cost_window_state(api_cost_analysis);
     let analysis = window_analysis_with_api_long_context(
         &app.snapshot,
         window_scope,
@@ -20399,34 +20362,12 @@ fn render_models(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         window_scope,
         app.api_long_context_multiplier,
     );
-    let mut models = models_for_scope_with_api_long_context(
-        &app.snapshot,
-        window_scope,
-        app.api_long_context_multiplier,
-    );
-    models.sort_by(|left, right| {
-        right
-            .token_usage
-            .total_tokens
-            .cmp(&left.token_usage.total_tokens)
-            .then_with(|| left.model.cmp(&right.model))
-    });
-
-    let model_area = Block::default().borders(Borders::ALL).inner(area);
     let selected_partial = analysis
         .map(|analysis| analysis.partial)
         .unwrap_or(window_scope == WindowScope::FiveHours && app.snapshot.partial);
     let partial_reasons = analysis
         .map(|analysis| analysis.partial_reasons.as_slice())
         .unwrap_or_default();
-    let visible_capacity = usize::from(model_area.height.saturating_sub(1));
-    let (display_rows, display_projection) = model_table_display_rows(
-        &models,
-        visible_capacity,
-        attribution,
-        api_cost_analysis,
-        api_cost_state,
-    );
     let api_cost_values = if app.table_columns.api_equivalent {
         display_rows
             .iter()
@@ -20464,7 +20405,7 @@ fn render_models(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             title_suffix.push_str(&format!(
                 " · top {}/{} + Other · TOTAL",
                 display_projection.direct_models,
-                models.len()
+                prepared.models.len()
             ));
         }
     } else if !display_rows.is_empty() {
@@ -20492,7 +20433,7 @@ fn render_models(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             || value.confidence != Confidence::Unknown
     }) || api_cost_analysis
         .is_some_and(|value| !value.api_equivalent_cost.amount.is_zero());
-    if models.is_empty() && !has_authoritative_usage {
+    if prepared.models.is_empty() && !has_authoritative_usage {
         let message = if attribution.is_some() {
             format!(
                 "No token usage in the current {} window",

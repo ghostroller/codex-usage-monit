@@ -83,7 +83,7 @@ impl InitialRefreshHarness {
         let mut app = App::new(initial_loading_result(&config), Theme::Dark);
         install_empty_remote_sources_fixture(&mut app, directory.path());
         app.attach_startup_progress(tracker);
-        app.initial_bootstrap_pending = true;
+        app.refresh.initial_bootstrap_pending = true;
         app.history_initialization_pending = true;
         app.history_source_loading = true;
         app.session_management.config = Some(config.clone());
@@ -140,7 +140,7 @@ impl InitialRefreshHarness {
         self.app.poll_startup_progress(Instant::now());
         assert_eq!(self.app.snapshot.tasks.len(), 1);
         assert_eq!(self.app.snapshot.tasks[0].token_usage.total_tokens, 17);
-        assert!(self.app.worker_running);
+        assert!(self.app.refresh.worker_running);
         assert!(self.app.history_initialization_pending);
         assert!(self.app.history_source_loading);
         assert!(self.app.startup_progress_tracker.is_some());
@@ -206,7 +206,7 @@ fn initial_snapshot_is_interactive_while_history_is_blocked_then_completes() {
 
     harness.finish();
 
-    assert!(!harness.app.worker_running);
+    assert!(!harness.app.refresh.worker_running);
     assert!(!harness.app.history_initialization_pending);
     assert!(!harness.app.history_source_loading);
     assert!(harness.app.startup_progress_tracker.is_none());
@@ -257,8 +257,8 @@ fn initial_snapshot_survives_poison_without_publishing_history() {
     harness.finish();
 
     assert!(harness.history.is_poisoned());
-    assert!(harness.app.refresh_stopped);
-    assert!(!harness.app.worker_running);
+    assert!(harness.app.refresh.refresh_stopped);
+    assert!(!harness.app.refresh.worker_running);
     assert!(!harness.app.history_initialization_pending);
     assert_eq!(harness.app.snapshot.tasks, displayed_tasks);
     assert_eq!(harness.app.snapshot.turns, displayed_turns);
@@ -284,7 +284,7 @@ fn initial_snapshot_and_final_completion_in_one_poll_finish_history() {
     // Polling must apply them in order and finish, never restore loading state.
     harness.finish();
     assert_eq!(harness.app.snapshot.tasks[0].token_usage.total_tokens, 17);
-    assert!(!harness.app.worker_running);
+    assert!(!harness.app.refresh.worker_running);
     assert!(!harness.app.history_initialization_pending);
     assert!(!harness.app.history_source_loading);
     assert_eq!(
@@ -336,15 +336,15 @@ fn initial_snapshot_survives_a_retryable_bootstrap_failure() {
     let mut app = interaction_test_app(1, 1);
     install_empty_remote_sources_fixture(&mut app, directory.path());
     app.history_initialization_pending = true;
-    app.worker_running = true;
+    app.refresh.worker_running = true;
     let tasks = app.snapshot.tasks.clone();
     let turns = app.snapshot.turns.clone();
     apply_refresh_completion(&mut app, initial_refresh_panic_completion(&config));
     assert_eq!(app.snapshot.tasks, tasks);
     assert_eq!(app.snapshot.turns, turns);
-    assert!(app.initial_bootstrap_pending);
+    assert!(app.refresh.initial_bootstrap_pending);
     assert!(app.history_initialization_pending);
-    assert!(app.refresh_retry_not_before.is_some());
-    assert!(!app.worker_running);
-    assert!(!app.refresh_stopped);
+    assert!(app.refresh.refresh_retry_not_before.is_some());
+    assert!(!app.refresh.worker_running);
+    assert!(!app.refresh.refresh_stopped);
 }

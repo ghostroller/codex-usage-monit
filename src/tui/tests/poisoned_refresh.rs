@@ -86,7 +86,7 @@ fn poisoned_initial_history_worker_stops_refresh_and_preserves_displayed_data() 
     let tracker = StartupLoadProgressTracker::default();
     tracker.begin();
     app.attach_startup_progress(tracker);
-    app.initial_bootstrap_pending = true;
+    app.refresh.initial_bootstrap_pending = true;
     app.history_initialization_pending = true;
     let termination = TerminationSignal::for_test();
     let (refresh_sender, refresh_receiver) = mpsc::channel();
@@ -127,12 +127,12 @@ fn poisoned_initial_history_worker_stops_refresh_and_preserves_displayed_data() 
         &mut worker,
     ));
     assert!(worker.handle.is_none());
-    assert!(app.refresh_stopped);
-    assert!(!app.worker_running);
-    assert!(!app.initial_bootstrap_pending);
+    assert!(app.refresh.refresh_stopped);
+    assert!(!app.refresh.worker_running);
+    assert!(!app.refresh.initial_bootstrap_pending);
     assert!(!app.history_initialization_pending);
     assert!(!app.history_source_loading);
-    assert!(!app.history_source_query_pending);
+    assert!(!app.refresh.history_source_query_pending);
     assert!(app.startup_progress_tracker.is_none());
     assert!(app.snapshot.partial);
     assert!(app.history.read_only);
@@ -148,9 +148,9 @@ fn poisoned_initial_history_worker_stops_refresh_and_preserves_displayed_data() 
     ));
     app.force_history_source_refresh();
     assert_eq!(app.history_source_selection, selection);
-    assert!(!app.history_source_query_pending);
-    app.last_local_refresh = Instant::now() - LOCAL_REFRESH;
-    app.next_account_refresh = Instant::now() - Duration::from_secs(1);
+    assert!(!app.refresh.history_source_query_pending);
+    app.refresh.last_local_refresh = Instant::now() - LOCAL_REFRESH;
+    app.refresh.next_account_refresh = Instant::now() - Duration::from_secs(1);
     assert!(!start_refresh_if_due(
         &mut app,
         &config,
@@ -164,7 +164,7 @@ fn poisoned_initial_history_worker_stops_refresh_and_preserves_displayed_data() 
     assert!(
         std::fs::read_to_string(events)
             .unwrap()
-            .contains("tui.refresh_stopped")
+            .contains("tui.refresh.refresh_stopped")
     );
 
     let failed = collect_initial_refresh_completion(
@@ -274,7 +274,7 @@ fn poisoned_refresh_stops_post_delete_refresh_even_with_a_visible_dialog() {
             let displayed_tasks = app.snapshot.tasks.clone();
             let displayed_turns = app.snapshot.turns.clone();
             app.session_management.force_local_refresh = true;
-            app.refresh_retry_not_before = Some(Instant::now() + Duration::from_secs(60));
+            app.refresh.refresh_retry_not_before = Some(Instant::now() + Duration::from_secs(60));
             if show_dialog {
                 app.session_management.dialog = Some(SessionDeleteDialog {
                     target: SessionDeleteTarget {
@@ -307,8 +307,8 @@ fn poisoned_refresh_stops_post_delete_refresh_even_with_a_visible_dialog() {
                 &history,
                 &mut worker,
             ));
-            assert!(app.refresh_stopped);
-            assert!(!app.worker_running);
+            assert!(app.refresh.refresh_stopped);
+            assert!(!app.refresh.worker_running);
             assert!(worker.handle.is_none());
             assert!(refresh_receiver.try_recv().is_err());
             assert_eq!(app.snapshot.tasks, displayed_tasks);
@@ -368,6 +368,6 @@ fn stopped_refresh_source_control_keeps_geometry_without_an_active_shortcut() {
             HistorySourceSelection::AllIncluded
         );
         assert!(!app.history_source_loading);
-        assert!(!app.history_source_query_pending);
+        assert!(!app.refresh.history_source_query_pending);
     }
 }

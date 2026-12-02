@@ -1026,20 +1026,20 @@ fn redraw_reasons_are_coalesced_for_one_logged_frame() {
 fn run_loop_poll_timeout_sleeps_until_work_and_checks_workers_promptly() {
     let mut app = mouse_test_app(1);
     let now = Instant::now();
-    app.last_local_refresh = now.checked_sub(Duration::from_millis(500)).unwrap();
+    app.refresh.last_local_refresh = now.checked_sub(Duration::from_millis(500)).unwrap();
 
     assert_eq!(
         next_run_loop_poll_timeout(&app, now, false),
         Duration::from_millis(1_500)
     );
 
-    app.worker_running = true;
+    app.refresh.worker_running = true;
     assert_eq!(
         next_run_loop_poll_timeout(&app, now, false),
         BACKGROUND_CHANNEL_POLL
     );
 
-    app.worker_running = false;
+    app.refresh.worker_running = false;
     app.launching_threads.insert("opening".to_string());
     assert_eq!(
         next_run_loop_poll_timeout(&app, now, false),
@@ -1117,7 +1117,7 @@ fn initial_tui_placeholder_is_renderable_without_rollout_or_history_data() {
     assert!(result.history_observation.half_hour_buckets.is_empty());
 
     let mut app = App::new(result, Theme::Dark);
-    app.initial_bootstrap_pending = true;
+    app.refresh.initial_bootstrap_pending = true;
     app.history_source_loading = true;
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
@@ -1140,7 +1140,7 @@ fn initial_tui_placeholder_reports_bounded_rollout_progress() {
     };
     let tracker = StartupLoadProgressTracker::default();
     let mut app = App::new(initial_loading_result(&config), Theme::Dark);
-    app.initial_bootstrap_pending = true;
+    app.refresh.initial_bootstrap_pending = true;
     app.history_source_loading = true;
     app.attach_startup_progress(tracker.clone());
     tracker.begin();
@@ -1173,8 +1173,8 @@ fn initial_worker_panic_completion_clears_loading_and_finishes_progress() {
     tracker.begin();
     let mut app = App::new(initial_loading_result(&config), Theme::Dark);
     app.attach_startup_progress(tracker.clone());
-    app.initial_bootstrap_pending = false;
-    app.worker_running = true;
+    app.refresh.initial_bootstrap_pending = false;
+    app.refresh.worker_running = true;
 
     let (sender, receiver) = mpsc::channel();
     send_refresh_completion_catching_panics(
@@ -1192,9 +1192,9 @@ fn initial_worker_panic_completion_clears_loading_and_finishes_progress() {
 
     assert!(apply_refresh_completion(&mut app, completion));
 
-    assert!(!app.worker_running);
+    assert!(!app.refresh.worker_running);
     assert!(
-        app.initial_bootstrap_pending,
+        app.refresh.initial_bootstrap_pending,
         "a caught panic must preserve the complete deferred bootstrap for retry"
     );
     assert!(!initial_collection_loading(&app.snapshot));
@@ -1206,7 +1206,7 @@ fn initial_worker_panic_completion_clears_loading_and_finishes_progress() {
     );
     assert_eq!(tracker.snapshot().stage, StartupLoadStage::Complete);
     assert!(
-        app.refresh_retry_wait(Instant::now()).is_some(),
+        app.refresh.refresh_retry_wait(Instant::now()).is_some(),
         "the retry must remain bounded by the shared panic backoff"
     );
     assert!(
@@ -1232,9 +1232,9 @@ fn caught_refresh_worker_panic(failure: RefreshWorkerFailure) -> RefreshCompleti
 #[test]
 fn history_source_query_worker_panic_clears_loading_and_can_be_retried() {
     let mut app = mouse_test_app(1);
-    app.worker_running = true;
+    app.refresh.worker_running = true;
     app.history_source_loading = true;
-    app.history_source_query_pending = false;
+    app.refresh.history_source_query_pending = false;
     let now = Instant::now();
 
     let completion = caught_refresh_worker_panic(RefreshWorkerFailure::HistorySourceQuery);
@@ -1249,15 +1249,15 @@ fn history_source_query_worker_panic_clears_loading_and_can_be_retried() {
         UtcTimestamp::now()
     ));
 
-    assert!(!app.worker_running);
+    assert!(!app.refresh.worker_running);
     assert!(!app.history_source_loading);
-    assert!(!app.history_source_query_pending);
+    assert!(!app.refresh.history_source_query_pending);
     assert_eq!(
         app.history_source_query_error.as_deref(),
         Some(RefreshWorkerFailure::HistorySourceQuery.warning())
     );
     assert_eq!(
-        app.refresh_retry_wait(now),
+        app.refresh.refresh_retry_wait(now),
         Some(REFRESH_WORKER_PANIC_RETRY)
     );
     assert!(
@@ -1270,15 +1270,15 @@ fn history_source_query_worker_panic_clears_loading_and_can_be_retried() {
     let selection = app.history_source_selection.clone();
     app.request_history_source(selection);
     assert!(app.history_source_loading);
-    assert!(app.history_source_query_pending);
+    assert!(app.refresh.history_source_query_pending);
 }
 
 #[test]
 fn summary_backfill_worker_panic_clears_both_running_flags_and_sets_cooldown() {
     let mut app = mouse_test_app(1);
-    app.worker_running = true;
-    app.summary_backfill_running = true;
-    app.summary_backfill_pending = false;
+    app.refresh.worker_running = true;
+    app.refresh.summary_backfill_running = true;
+    app.refresh.summary_backfill_pending = false;
     let now = Instant::now();
     let observed_at = UtcTimestamp::now();
 
@@ -1291,9 +1291,9 @@ fn summary_backfill_worker_panic_clears_both_running_flags_and_sets_cooldown() {
         observed_at
     ));
 
-    assert!(!app.worker_running);
-    assert!(!app.summary_backfill_running);
-    assert!(!app.summary_backfill_pending);
+    assert!(!app.refresh.worker_running);
+    assert!(!app.refresh.summary_backfill_running);
+    assert!(!app.refresh.summary_backfill_pending);
     assert_eq!(app.history.summary_backfill_attempted_at, Some(observed_at));
     assert_eq!(app.history.summary_backfill_attempt_complete, Some(false));
     assert!(!summary_history_backfill_needed(&app.history, observed_at));
@@ -1306,7 +1306,7 @@ fn summary_backfill_worker_panic_clears_both_running_flags_and_sets_cooldown() {
 #[test]
 fn account_refresh_worker_panic_uses_account_and_worker_backoff() {
     let mut app = mouse_test_app(1);
-    app.worker_running = true;
+    app.refresh.worker_running = true;
     let now = Instant::now();
 
     let completion = caught_refresh_worker_panic(RefreshWorkerFailure::AccountRefresh);
@@ -1317,14 +1317,16 @@ fn account_refresh_worker_panic_uses_account_and_worker_backoff() {
         UtcTimestamp::now()
     ));
 
-    assert!(!app.worker_running);
-    assert_eq!(app.account_refresh_retry_count, 1);
+    assert!(!app.refresh.worker_running);
+    assert_eq!(app.refresh.account_refresh_retry_count, 1);
     assert_eq!(
-        app.next_account_refresh.saturating_duration_since(now),
+        app.refresh
+            .next_account_refresh
+            .saturating_duration_since(now),
         ACCOUNT_REFRESH_RETRY_DELAYS[0]
     );
     assert_eq!(
-        app.refresh_retry_wait(now),
+        app.refresh.refresh_retry_wait(now),
         Some(REFRESH_WORKER_PANIC_RETRY)
     );
 }
@@ -1334,7 +1336,7 @@ fn local_refresh_worker_panic_is_bounded_by_the_shared_retry_deadline() {
     let mut app = mouse_test_app(1);
     let directory = tempfile::tempdir().unwrap();
     install_empty_remote_sources_fixture(&mut app, directory.path());
-    app.worker_running = true;
+    app.refresh.worker_running = true;
     let now = Instant::now();
 
     let completion = caught_refresh_worker_panic(RefreshWorkerFailure::LocalRefresh);
@@ -1345,9 +1347,9 @@ fn local_refresh_worker_panic_is_bounded_by_the_shared_retry_deadline() {
         UtcTimestamp::now()
     ));
 
-    assert!(!app.worker_running);
+    assert!(!app.refresh.worker_running);
     assert_eq!(
-        app.refresh_retry_wait(now),
+        app.refresh.refresh_retry_wait(now),
         Some(REFRESH_WORKER_PANIC_RETRY)
     );
     // Settings completions can wake the event loop during the history backoff.
@@ -1361,7 +1363,7 @@ fn local_refresh_worker_panic_is_bounded_by_the_shared_retry_deadline() {
         REFRESH_WORKER_PANIC_RETRY
     );
     let retry_at = now + REFRESH_WORKER_PANIC_RETRY;
-    assert_eq!(app.refresh_retry_wait(retry_at), None);
+    assert_eq!(app.refresh.refresh_retry_wait(retry_at), None);
     assert_eq!(
         next_run_loop_poll_timeout(&app, retry_at, false),
         Duration::ZERO
@@ -1387,9 +1389,9 @@ fn headless_initial_refresh_uses_the_deferred_data_ready_path() {
         Vec::new(),
     )));
     let mut app = App::new(initial_loading_result(&config), Theme::Dark);
-    app.initial_bootstrap_pending = true;
+    app.refresh.initial_bootstrap_pending = true;
     app.history_source_loading = true;
-    app.worker_running = true;
+    app.refresh.worker_running = true;
 
     let completion = collect_initial_refresh_completion(
         &config,
@@ -1403,9 +1405,9 @@ fn headless_initial_refresh_uses_the_deferred_data_ready_path() {
     assert!(completion.history.is_some());
     assert!(!completion.refreshed_account);
 
-    app.initial_bootstrap_pending = false;
+    app.refresh.initial_bootstrap_pending = false;
     assert!(apply_refresh_completion(&mut app, completion));
-    assert!(!app.worker_running);
+    assert!(!app.refresh.worker_running);
     assert!(!app.history_source_loading);
     assert!(!initial_collection_loading(&app.snapshot));
 
@@ -1455,7 +1457,7 @@ fn deferred_history_activation_observes_the_completed_first_frame() {
         ..CollectConfig::default()
     };
     let mut app = App::new(initial_loading_result(&config), Theme::Dark);
-    app.initial_bootstrap_pending = true;
+    app.refresh.initial_bootstrap_pending = true;
     app.history_source_loading = true;
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
 
@@ -1537,9 +1539,9 @@ fn online_initial_data_ready_defers_account_rpc_and_keeps_refresh_due() {
         Vec::new(),
     )));
     let mut app = App::new(initial_loading_result(&config), Theme::Dark);
-    app.initial_bootstrap_pending = true;
+    app.refresh.initial_bootstrap_pending = true;
     app.history_source_loading = true;
-    app.worker_running = true;
+    app.refresh.worker_running = true;
 
     let completion = collect_initial_refresh_completion(
         &config,
@@ -1552,10 +1554,10 @@ fn online_initial_data_ready_defers_account_rpc_and_keeps_refresh_due() {
     assert!(completion.result.is_some());
     assert!(!completion.refreshed_account);
 
-    app.initial_bootstrap_pending = false;
+    app.refresh.initial_bootstrap_pending = false;
     assert!(apply_refresh_completion(&mut app, completion));
-    assert!(!app.worker_running);
-    assert!(app.account_refresh_due(Instant::now()));
+    assert!(!app.refresh.worker_running);
+    assert!(app.refresh.account_refresh_due(Instant::now()));
     assert!(!initial_collection_loading(&app.snapshot));
 
     config.trace_log.finish();
@@ -1593,7 +1595,7 @@ fn account_refresh_is_due_immediately_after_app_creation() {
     let app = mouse_test_app(1);
     let now = Instant::now();
 
-    assert!(app.account_refresh_due(now));
+    assert!(app.refresh.account_refresh_due(now));
     assert_eq!(next_run_loop_poll_timeout(&app, now, true), Duration::ZERO);
 }
 
@@ -1609,7 +1611,7 @@ fn reset_credit_fetch_status_distinguishes_initial_load_and_retry() {
     }];
 
     assert_eq!(app.reset_credit_fetch_status(now), Some("loading"));
-    app.account_refresh_retry_count = 1;
+    app.refresh.account_refresh_retry_count = 1;
     assert_eq!(app.reset_credit_fetch_status(now), Some("retrying"));
 
     app.snapshot.rate_limit_reset_credits = Some(RateLimitResetCreditsSnapshot {
@@ -1642,9 +1644,11 @@ fn incomplete_account_refreshes_back_off_before_returning_to_normal_period() {
     let mut app = mouse_test_app(1);
     let first_attempt = Instant::now();
     let missing_reset_snapshot = account_refresh_result("partial", None, true);
-    app.schedule_next_account_refresh(&missing_reset_snapshot, first_attempt);
+    app.refresh
+        .schedule_next_account_refresh(&missing_reset_snapshot, first_attempt);
     assert_eq!(
-        app.next_account_refresh
+        app.refresh
+            .next_account_refresh
             .saturating_duration_since(first_attempt),
         Duration::from_secs(5)
     );
@@ -1660,21 +1664,24 @@ fn incomplete_account_refreshes_back_off_before_returning_to_normal_period() {
         }),
         false,
     );
-    app.schedule_next_account_refresh(&count_only_reset_snapshot, second_attempt);
+    app.refresh
+        .schedule_next_account_refresh(&count_only_reset_snapshot, second_attempt);
     assert_eq!(
-        app.next_account_refresh
+        app.refresh
+            .next_account_refresh
             .saturating_duration_since(second_attempt),
         ACCOUNT_REFRESH
     );
-    assert_eq!(app.account_refresh_retry_count, 0);
+    assert_eq!(app.refresh.account_refresh_retry_count, 0);
 }
 
 #[test]
 fn complete_account_refresh_uses_normal_period_and_resets_backoff() {
     let mut app = mouse_test_app(1);
     let failed_at = Instant::now();
-    app.schedule_next_account_refresh(&account_refresh_result("error", None, true), failed_at);
-    assert_eq!(app.account_refresh_retry_count, 1);
+    app.refresh
+        .schedule_next_account_refresh(&account_refresh_result("error", None, true), failed_at);
+    assert_eq!(app.refresh.account_refresh_retry_count, 1);
 
     let succeeded_at = failed_at + Duration::from_secs(5);
     let complete = account_refresh_result(
@@ -1689,11 +1696,13 @@ fn complete_account_refresh_uses_normal_period_and_resets_backoff() {
         }),
         false,
     );
-    app.schedule_next_account_refresh(&complete, succeeded_at);
+    app.refresh
+        .schedule_next_account_refresh(&complete, succeeded_at);
 
-    assert_eq!(app.account_refresh_retry_count, 0);
+    assert_eq!(app.refresh.account_refresh_retry_count, 0);
     assert_eq!(
-        app.next_account_refresh
+        app.refresh
+            .next_account_refresh
             .saturating_duration_since(succeeded_at),
         ACCOUNT_REFRESH
     );
@@ -2500,6 +2509,41 @@ fn tui_retries_partial_quota_after_repair_with_an_unchanged_projection_revision(
         damaged.history.half_hour_buckets
     );
     assert!(store.projection_cache.is_some());
+}
+
+#[test]
+fn models_redraw_reuses_grouped_rows_and_invalidates_on_resize_scope_and_delivery() {
+    let mut app = interaction_test_app(4, 2);
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    let area = Rect::new(0, 0, 90, 8);
+    terminal.draw(|f| render_models(f, area, &mut app)).unwrap();
+    let original = Arc::clone(app.prepared_models.as_ref().unwrap());
+    app.focus = Focus::Turns;
+    terminal.draw(|f| render_models(f, area, &mut app)).unwrap();
+    assert!(Arc::ptr_eq(
+        &original,
+        app.prepared_models.as_ref().unwrap()
+    ));
+    terminal
+        .draw(|f| render_models(f, Rect::new(0, 0, 70, 5), &mut app))
+        .unwrap();
+    let resized = Arc::clone(app.prepared_models.as_ref().unwrap());
+    assert!(resized.capacity < original.capacity);
+    app.window_scope = WindowScope::Week;
+    let weekly = app.model_rows(resized.capacity);
+    assert!(!Arc::ptr_eq(&resized, &weekly));
+    app.api_long_context_multiplier = !app.api_long_context_multiplier;
+    assert!(!Arc::ptr_eq(&weekly, &app.model_rows(resized.capacity)));
+    app.replace(
+        CollectionResult {
+            snapshot: app.local_snapshot.clone(),
+            account: app.account.clone(),
+            history_observation: Default::default(),
+            local_session_digests: Default::default(),
+        },
+        false,
+    );
+    assert!(app.prepared_models.is_none());
 }
 
 #[test]
@@ -4998,7 +5042,7 @@ fn source_controls_are_keyboard_styled_and_whole_label_clickable_in_compact_them
         );
         app.history_source_selection = HistorySourceSelection::AllIncluded;
         app.history_source_loading = false;
-        app.history_source_query_pending = false;
+        app.refresh.history_source_query_pending = false;
         assert!(handle_mouse_event(
             &mut app,
             mouse_event(
@@ -13785,9 +13829,10 @@ fn remote_ui_parent_traces_user_cancellation_distinctly() {
     );
     let cleanup_failure = "remote helper failed: command was cancelled; additional cleanup failure: primary was not reaped";
     assert!(
-        trace_remote_ui_action(&request, &trace, || Err(RemoteUiActionError::Helper(
-            cleanup_failure.to_owned()
-        )))
+        trace_remote_ui_action(&request, &trace, || Err(RemoteUiActionError::Helper {
+            kind: "action_failed",
+            detail: cleanup_failure.to_owned()
+        }))
         .is_err()
     );
     trace.finish();
@@ -14920,6 +14965,37 @@ fn successful_agent_deployment_keeps_cleanup_warnings_visible_and_logged() {
 }
 
 #[test]
+fn remote_ui_action_failure_prefers_the_helper_envelope_to_localized_or_spoofed_diagnostics() {
+    let output = remote_action_test_output(
+        1,
+        b"Agent: local build\r\nAgent: remote build\r\n\r\n{\"remoteHelperFailureV1\":\"ssh_timeout\"}\r\n\t\r\n",
+        "诊断记录: update_external_install".as_bytes(),
+    );
+    let failure = remote_ui_action_output(&output).unwrap_err();
+    assert_eq!(failure.kind(), "ssh_timeout");
+    assert!(failure.detail().contains("remote SSH service"));
+    assert!(!failure.detail().contains("package manager"));
+    for suffix in [
+        b"trailing progress".as_slice(),
+        b"{\"remoteHelperFailureV1\":",
+        b"{}",
+    ] {
+        let mut stdout = b"Agent: probe\n{\"remoteHelperFailureV1\":\"ssh_timeout\"}\n".to_vec();
+        stdout.extend_from_slice(suffix);
+        let failed = remote_action_test_output(1, &stdout, b"probe failed");
+        assert_eq!(
+            remote_ui_action_output(&failed).unwrap_err().kind(),
+            "command_failed"
+        );
+    }
+    let legacy = remote_action_test_output(1, b"", b"update_external_install: old helper");
+    assert_eq!(
+        remote_ui_action_output(&legacy).unwrap_err().kind(),
+        "update_external_install"
+    );
+}
+
+#[test]
 fn remote_ui_action_preserves_safe_error_details_hints_and_partial_results() {
     let report = serde_json::json!({
         "outcome": "partial",
@@ -14953,10 +15029,11 @@ fn remote_ui_action_preserves_safe_error_details_hints_and_partial_results() {
         ("error: Connection refused", "remote SSH service"),
     ] {
         let output = remote_action_test_output(1, b"", error.as_bytes());
-        let detail = remote_ui_action_output(&output).unwrap_err();
+        let failure = remote_ui_action_output(&output).unwrap_err();
+        let detail = failure.detail();
         assert!(detail.contains(error));
         assert!(detail.contains(hint));
-        assert_eq!(remote_ui_action_error_kind(&detail), "command_failed");
+        assert_eq!(failure.kind(), "command_failed");
     }
     for (kind, message, hint) in [
         (
@@ -15012,16 +15089,18 @@ fn remote_ui_action_preserves_safe_error_details_hints_and_partial_results() {
         ),
     ] {
         let error = format!("agent_release_prepare_failed: {kind}: {message}");
-        let detail = remote_ui_action_output(&remote_action_test_output(1, b"", error.as_bytes()))
+        let failure = remote_ui_action_output(&remote_action_test_output(1, b"", error.as_bytes()))
             .unwrap_err();
+        let detail = failure.detail();
         assert!(detail.contains(hint), "{detail}");
         assert!(!detail.contains("remote SSH service"), "{detail}");
-        assert_eq!(remote_ui_action_error_kind(&detail), kind);
+        assert_eq!(failure.kind(), kind);
     }
     let unsafe_text = format!("\x1b]52;c;clipboard\x07\n\u{202e}{}", "界".repeat(3000));
     let detail =
         remote_ui_action_output(&remote_action_test_output(1, b"", unsafe_text.as_bytes()))
             .unwrap_err();
+    let detail = detail.detail();
     assert!(!detail.chars().any(char::is_control));
     assert!(!detail.contains('\u{202e}'));
     assert!(detail.chars().count() < 1300);
@@ -15039,6 +15118,7 @@ fn remote_ui_action_preserves_safe_error_details_hints_and_partial_results() {
     assert!(
         remote_ui_action_output(&remote_action_test_output(1, b"", b""))
             .unwrap_err()
+            .detail()
             .contains("No error details")
     );
 }
@@ -15062,7 +15142,7 @@ fn settings_remote_error_details_render_without_moving_controls_and_reach_diagno
             let output = remote_action_test_output(1, b"", b"command not found: codex-usage-monit");
             app.apply_remote_action_completion(RemoteUiActionCompletion {
                 request: running,
-                result: remote_ui_action_output(&output),
+                result: remote_ui_action_output(&output).map_err(|err| err.detail().to_owned()),
             });
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
             assert_eq!(
@@ -15138,7 +15218,10 @@ fn remote_ui_action_error_details_are_not_written_to_trace() {
     };
     let detail = "command failed (exit 1): private-key-path private-ssh-diagnostic";
     let result = trace_remote_ui_action(&request, &trace, || {
-        Err(RemoteUiActionError::Helper(detail.to_owned()))
+        Err(RemoteUiActionError::Helper {
+            kind: "command_failed",
+            detail: detail.to_owned(),
+        })
     });
     assert_eq!(result.unwrap_err().detail(), detail);
     trace.finish();
@@ -16481,7 +16564,7 @@ fn other_view_reports_when_reset_data_is_unavailable() {
         provenance: Provenance::ServerSnapshot,
         as_of: app.snapshot.as_of,
     });
-    app.account_refresh_retry_count = 1;
+    app.refresh.account_refresh_retry_count = 1;
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let content = terminal
         .backend()

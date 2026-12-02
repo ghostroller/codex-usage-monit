@@ -1,5 +1,99 @@
 use super::*;
 
+fn settings_and_health_panels(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(180, 64)).unwrap();
+    terminal
+        .draw(|frame| {
+            let mut hitboxes = SettingsControlsHitbox::default();
+            render_remote_sources_settings(frame, Rect::new(0, 0, 180, 14), app, &mut hitboxes);
+            render_project_mapping_settings(frame, Rect::new(0, 14, 180, 18), app, &mut hitboxes);
+            render_remote_sync_health(frame, Rect::new(0, 32, 180, 32), app);
+        })
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+#[test]
+fn settings_io_each_store_recovers_after_unlock_and_renders_its_new_value() {
+    for (relative, expected) in [
+        ("remote-sync-health-v3/health.lock", "new-host"),
+        ("remote-bandwidth-v1/ledger.lock", "budget rolling=2345 B"),
+        ("config/project-mappings.lock", "recovered-mapping"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = interaction_test_app(0, 0);
+        let now = UtcTimestamp::now();
+        let (_, health) = install_remote_sources_fixture(&mut app, root.path(), now);
+        let mappings = install_project_mapping_fixture(&mut app, root.path());
+        match relative {
+            "remote-sync-health-v3/health.lock" => {
+                health
+                    .record_failure(
+                        "new-host",
+                        None,
+                        now,
+                        RemoteSyncErrorCategory::Transport,
+                        None,
+                    )
+                    .unwrap();
+            }
+            "remote-bandwidth-v1/ledger.lock" => record_remote_bandwidth(&app, "lab", now, 2345),
+            _ => {
+                mappings
+                    .resolve_or_create(
+                        mappings.load().unwrap().revision(),
+                        project_mapping_observation_without_git('3', '3', "recovered-mapping"),
+                    )
+                    .unwrap();
+            }
+        }
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(relative))
+            .unwrap();
+        lock.lock().unwrap();
+        app.reload_remote_sources();
+        app.reload_project_mappings();
+        app.settle_settings_io();
+        let retry = if relative.starts_with("config/") {
+            assert!(app.project_mappings.error.is_some());
+            assert!(app.remote_config_retry_not_before.is_none());
+            app.settings_io.mapping_retry_at.unwrap()
+        } else {
+            assert!(app.settings_io.mapping_retry_at.is_none());
+            if relative.starts_with("remote-sync-health") {
+                assert!(app.remote_sources.health_error.is_some());
+            } else {
+                assert!(
+                    app.remote_sources
+                        .bandwidth
+                        .iter()
+                        .all(|host| host.error.is_some())
+                );
+            }
+            app.remote_config_retry_not_before.unwrap()
+        };
+        assert!(!settings_and_health_panels(&mut app).contains(expected));
+        drop(lock);
+        app.retry_remote_config_if_due(retry);
+        app.settle_settings_io();
+        assert!(app.remote_config_retry_not_before.is_none());
+        assert!(app.settings_io.mapping_retry_at.is_none());
+        let rendered = settings_and_health_panels(&mut app);
+        assert!(
+            rendered.contains(expected),
+            "{relative}: missing {expected} in {rendered}"
+        );
+    }
+}
+
 #[test]
 fn settings_io_config_mutation_captures_revision_and_reloads_on_conflict() {
     let root = tempfile::tempdir().unwrap();
@@ -53,32 +147,8 @@ fn settings_io_refresh_and_editor_validation_preserve_intervening_input() {
 
 #[test]
 fn settings_io_panels_distinguish_loading_empty_and_failed_reads() {
-    fn panels(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
-        terminal
-            .draw(|frame| {
-                let mut hitboxes = SettingsControlsHitbox::default();
-                render_remote_sources_settings(frame, Rect::new(0, 0, 100, 12), app, &mut hitboxes);
-                render_project_mapping_settings(
-                    frame,
-                    Rect::new(0, 12, 100, 12),
-                    app,
-                    &mut hitboxes,
-                );
-                render_remote_sync_health(frame, Rect::new(0, 24, 100, 8), app);
-            })
-            .unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect()
-    }
-
     let mut app = interaction_test_app(0, 0);
-    let loading = panels(&mut app);
+    let loading = settings_and_health_panels(&mut app);
     assert_eq!(loading.matches("Loading remote sources").count(), 2);
     assert!(loading.contains("Loading project mappings"));
     assert!(!loading.contains("Automatic sync: Off"));
@@ -86,14 +156,14 @@ fn settings_io_panels_distinguish_loading_empty_and_failed_reads() {
     app.remote_sources.config = Some(RemotesConfig::default());
     app.last_remote_source_metadata_reload = Some(Instant::now());
     app.project_mappings.mappings = Some(ProjectMappings::default());
-    let empty = panels(&mut app);
+    let empty = settings_and_health_panels(&mut app);
     assert!(empty.contains("No configured or retained remote sources"));
     assert!(empty.contains("No configured remote sources"));
     assert!(empty.contains("No project instances or explicit logical mappings"));
 
     app.remote_sources.config_error = Some("local-state/config-denied".into());
     app.project_mappings.error = Some("local-state/mapping-denied".into());
-    let failed = panels(&mut app);
+    let failed = settings_and_health_panels(&mut app);
     assert_eq!(failed.matches("local-state/config-denied").count(), 2);
     assert!(failed.contains("local-state/mapping-denied"));
     assert!(!failed.contains("No configured"));

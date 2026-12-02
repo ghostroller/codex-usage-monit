@@ -156,7 +156,7 @@ fn summary_backfill_memory_scheduling_and_quit_do_not_wait_for_live_cache() {
         let mut app = App::new(initial_loading_result(&config), Theme::Dark);
         app.view = View::Summary;
         app.summary_range = SummaryRange::ThirtyDays;
-        app.summary_backfill_pending = true;
+        app.refresh.summary_backfill_pending = true;
         let termination = TerminationSignal::for_test();
         let (refresh_sender, refresh_receiver) = mpsc::channel();
         let (resume_sender, resume_receiver) = mpsc::channel();
@@ -184,7 +184,7 @@ fn summary_backfill_memory_scheduling_and_quit_do_not_wait_for_live_cache() {
         ready_sender
             .send((
                 started,
-                app.summary_backfill_running,
+                app.refresh.summary_backfill_running,
                 quit,
                 refresh_receiver,
             ))

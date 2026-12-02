@@ -3636,19 +3636,21 @@ fn entity_detail_summary_message_preview_requires_an_exact_turn_and_keeps_unassi
         let project = harness
             .app
             .summary_rows()
-            .into_iter()
+            .iter()
             .find(|row| row.kind == SummaryRowKind::Project)
             .unwrap()
-            .id;
+            .id
+            .clone();
         harness.app.summary_expanded_nodes.insert(project);
         harness.render();
         let session = harness
             .app
             .summary_rows()
-            .into_iter()
+            .iter()
             .find(|row| row.kind == SummaryRowKind::Session)
             .unwrap()
-            .id;
+            .id
+            .clone();
         harness.app.summary_expanded_nodes.insert(session.clone());
         harness.app.summary_selected_id = Some(session);
         harness.render();
@@ -3958,7 +3960,7 @@ fn entity_detail_local_enrichment_updates_the_modal_and_keeps_remote_content_sep
     assert!(section_expanded(&harness, MESSAGE_PREVIEW_SECTION));
     focus_section(&mut harness, MESSAGE_PREVIEW_SECTION);
     let now = Instant::now();
-    harness.app.last_local_refresh = now;
+    harness.app.refresh.last_local_refresh = now;
     assert_eq!(
         next_run_loop_poll_timeout(&harness.app, now, false),
         BACKGROUND_CHANNEL_POLL
@@ -4000,7 +4002,7 @@ fn entity_detail_local_enrichment_updates_the_modal_and_keeps_remote_content_sep
     assert!(harness.app.entity_detail.is_some());
     harness.key(KeyCode::Esc);
     let now = Instant::now();
-    harness.app.last_local_refresh = now;
+    harness.app.refresh.last_local_refresh = now;
     assert!(next_run_loop_poll_timeout(&harness.app, now, false) > BACKGROUND_CHANNEL_POLL);
 
     snapshot.tasks[0].source = Some("remote:other-machine".to_string());
@@ -4472,16 +4474,18 @@ fn entity_detail_restores_only_known_local_scopes_for_historical_summary_ids() {
             let project = harness
                 .app
                 .summary_rows()
-                .into_iter()
+                .iter()
                 .find(|row| row.kind == SummaryRowKind::Project)
+                .cloned()
                 .unwrap();
             harness.app.summary_expanded_nodes.insert(project.id);
             harness.render();
             let session = harness
                 .app
                 .summary_rows()
-                .into_iter()
+                .iter()
                 .find(|row| row.kind == SummaryRowKind::Session)
+                .cloned()
                 .unwrap();
             harness
                 .app
@@ -4491,8 +4495,9 @@ fn entity_detail_restores_only_known_local_scopes_for_historical_summary_ids() {
             let turn = harness
                 .app
                 .summary_rows()
-                .into_iter()
+                .iter()
                 .find(|row| row.kind == SummaryRowKind::Turn && row.label == "Historical prompt")
+                .cloned()
                 .unwrap();
 
             for (selected, allowed, is_turn) in [

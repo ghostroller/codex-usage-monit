@@ -465,6 +465,109 @@ fn restored_settings_handles_navigation_and_quit_while_store_is_locked() {
 }
 
 #[test]
+fn native_tui_renders_durable_health_bandwidth_and_mappings_after_each_unlock() {
+    use codex_usage_monit::project_mapping::{
+        ProjectMappingStore, ProjectObservation, SourceObservedProject,
+    };
+    use codex_usage_monit::remote_bandwidth_budget::{
+        RemoteBandwidthAdmission, RemoteBandwidthBudgetStore, RemoteBandwidthTransferKind,
+    };
+    use codex_usage_monit::remote_sync_health::{RemoteSyncErrorCategory, RemoteSyncHealthStore};
+    use codex_usage_monit::remotes_config::{RemotesConfigMutation, RemotesConfigStore};
+    use codex_usage_monit::time::UtcTimestamp;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let config = temp.path().join("config");
+    let now = UtcTimestamp::now();
+    let remotes = RemotesConfigStore::new(config.join("remotes.json"));
+    let mut txn = remotes.begin_transaction().unwrap();
+    txn.apply(RemotesConfigMutation::add_host("fixture", "fixture-box"))
+        .unwrap();
+    remotes.commit(txn).unwrap();
+    RemoteSyncHealthStore::new(state.clone())
+        .record_failure(
+            "fixture",
+            None,
+            now,
+            RemoteSyncErrorCategory::Transport,
+            None,
+        )
+        .unwrap();
+    let budget = RemoteBandwidthBudgetStore::new(state.clone());
+    let RemoteBandwidthAdmission::Granted(reservation) = budget
+        .begin_attempt(
+            "fixture",
+            None,
+            now,
+            RemoteBandwidthTransferKind::ManualOverride,
+            2345,
+        )
+        .unwrap()
+    else {
+        panic!("fresh fixture bandwidth budget was paused")
+    };
+    budget.complete_attempt(&reservation, now, 2345).unwrap();
+    let mappings = ProjectMappingStore::new(config.join("project-mappings.json"));
+    let revision = mappings.load_or_create().unwrap().revision();
+    let observation = ProjectObservation::new(SourceObservedProject::new(
+        "node-11111111111111111111111111111111".parse().unwrap(),
+        format!("opk-hmac-sha256-v1-{}", "1".repeat(64))
+            .parse()
+            .unwrap(),
+    ))
+    .with_display_label(Some("recovered-mapping".parse().unwrap()));
+    mappings.resolve_or_create(revision, observation).unwrap();
+
+    let hold = |path| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.lock().unwrap();
+        file
+    };
+    let health_lock = hold(state.join("remote-sync-health-v3/health.lock"));
+    let budget_lock = hold(state.join("remote-bandwidth-v1/ledger.lock"));
+    let mapping_lock = hold(config.join("project-mappings.lock"));
+    let mut session = PtySession::spawn_in(temp, false);
+    session.wait_for("initial Overview", |screen| {
+        label_is_bold(screen, "Overview")
+    });
+    session.resize(160, 42);
+    session.send(b"3");
+    session.wait_for("health and bandwidth pending while locked", |screen| {
+        let text = screen.contents();
+        label_is_bold(screen, "Other")
+            && text.contains("fixture")
+            && text.contains("result=never")
+            && text.contains("budget rolling=unavailable")
+    });
+    drop(health_lock);
+    session.wait_for("saved health after unlocking only health", |screen| {
+        let text = screen.contents();
+        text.contains("result=failure")
+            && text.contains("error=transport")
+            && text.contains("budget rolling=unavailable")
+    });
+    drop(budget_lock);
+    session.wait_for("saved bandwidth after unlocking bandwidth", |screen| {
+        screen.contents().contains("budget rolling=2345 B")
+    });
+    session.send(b"4");
+    session.wait_for("mapping read while its lock is held", |screen| {
+        label_is_bold(screen, "Settings") && screen.contents().contains("local-state/busy")
+    });
+    drop(mapping_lock);
+    session.wait_for("saved mapping after unlocking mappings", |screen| {
+        screen.contents().contains("recovered-mapping")
+    });
+    session.send(b"q");
+    session.wait_for_exit();
+}
+
+#[test]
 fn real_tui_pty_handles_keyboard_mouse_search_resize_and_exit() {
     let mut session = PtySession::spawn();
     session.wait_for("initial fixture session", |screen| {

@@ -248,6 +248,24 @@ fn summary_shared_projects_harness(width: u16, height: u16, theme: Theme) -> Tui
     harness
 }
 
+#[test]
+fn summary_redraw_reuses_tree_rows_until_their_selection_or_data_inputs_change() {
+    let mut harness = summary_shared_projects_harness(120, 40, Theme::Dark);
+    let rows = harness.app.summary_rows();
+    let selected = rows[0].id.clone();
+    harness.app.summary_selected_id = Some(selected.clone());
+    harness.render();
+    assert!(Arc::ptr_eq(&rows, &harness.app.summary_rows()));
+    assert!(harness.app.toggle_summary_node(&selected));
+    harness.render();
+    let collapsed = harness.app.summary_rows();
+    assert!(collapsed.len() < rows.len());
+    assert!(!Arc::ptr_eq(&rows, &collapsed));
+    harness.app.summary_cache = None;
+    harness.render();
+    assert!(!Arc::ptr_eq(&collapsed, &harness.app.summary_rows()));
+}
+
 fn summary_mouse(harness: &mut TuiHarness, kind: MouseEventKind, column: u16, row: u16) -> bool {
     let handled = handle_mouse_event(
         &mut harness.app,
@@ -675,7 +693,7 @@ fn summary_backfill_status_does_not_move_control_hitboxes() {
             ControlId::SummaryCollapseAll,
         ];
         let before = controls.map(|control| harness.control_rect(control));
-        harness.app.summary_backfill_running = true;
+        harness.app.refresh.summary_backfill_running = true;
         harness.render();
         let after = controls.map(|control| harness.control_rect(control));
 
@@ -2485,12 +2503,11 @@ fn summary_shared_turns_have_unique_rows_and_preserve_project_and_thread_details
 
     for (width, height, theme) in [(120, 40, Theme::Dark), (60, 24, Theme::Light)] {
         let mut harness = summary_shared_projects_harness(width, height, theme);
-        let sessions = harness
-            .app
-            .summary_rows()
-            .into_iter()
+        let rows = harness.app.summary_rows();
+        let sessions = rows
+            .iter()
             .filter(|row| row.kind == SummaryRowKind::Session)
-            .map(|row| row.id);
+            .map(|row| row.id.clone());
         harness.app.summary_expanded_nodes.extend(sessions);
         harness.render();
         let rows = harness.app.summary_rows();
@@ -2672,16 +2689,16 @@ fn summary_toggle_is_inactive_on_leaf_rows_for_keyboard_and_mouse() {
     let rows_before = harness
         .app
         .summary_rows()
-        .into_iter()
-        .map(|row| (row.id, row.collapsed))
+        .iter()
+        .map(|row| (row.id.clone(), row.collapsed))
         .collect::<Vec<_>>();
     harness.key(KeyCode::Enter);
     assert_eq!(
         harness
             .app
             .summary_rows()
-            .into_iter()
-            .map(|row| (row.id, row.collapsed))
+            .iter()
+            .map(|row| (row.id.clone(), row.collapsed))
             .collect::<Vec<_>>(),
         rows_before
     );
@@ -2690,8 +2707,8 @@ fn summary_toggle_is_inactive_on_leaf_rows_for_keyboard_and_mouse() {
         harness
             .app
             .summary_rows()
-            .into_iter()
-            .map(|row| (row.id, row.collapsed))
+            .iter()
+            .map(|row| (row.id.clone(), row.collapsed))
             .collect::<Vec<_>>(),
         rows_before
     );

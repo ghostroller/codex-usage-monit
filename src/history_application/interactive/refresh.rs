@@ -26,6 +26,93 @@ pub(crate) struct RecorderHealth {
     pub(crate) error: Option<String>,
 }
 
+pub(crate) struct InteractiveHistoryDelivery {
+    pub(crate) history: Option<(TuiHistoryProjection, RecorderHealth)>,
+    pub(crate) remote_live: Result<Vec<crate::source_history::SourceRemoteLiveSnapshot>, String>,
+    pub(crate) remote_overview_history:
+        Result<crate::remote_overview::RemoteOverviewHistory, String>,
+}
+
+impl TuiHistoryStore {
+    pub(crate) fn collect_delivery(
+        &mut self,
+        result: Option<&crate::snapshot::CollectionResult>,
+        config: &crate::config::CollectConfig,
+        selection: &HistorySourceSelection,
+    ) -> InteractiveHistoryDelivery {
+        let query_now = result.map_or_else(UtcTimestamp::now, |result| result.snapshot.as_of);
+        self.with_query_request(query_now, |history_store| {
+            let history = match result {
+                Some(result) => {
+                    let history_observation =
+                        crate::history_application::report_history_observation(
+                            result,
+                            config.offline,
+                        );
+                    Some(stage_and_load_history_selected(
+                        history_store,
+                        history_observation.as_ref(),
+                        &result.snapshot.tasks,
+                        &result.local_session_digests,
+                        result.snapshot.as_of,
+                        &config.perf_log,
+                        false,
+                        selection,
+                    ))
+                }
+                None => flush_or_reload_history_if_due(
+                    history_store,
+                    query_now,
+                    &config.perf_log,
+                    selection,
+                ),
+            };
+            let remote_live = history_store.load_remote_live_states();
+            let unified_seed = history.as_ref().and_then(|(projection, _)| {
+                matches!(projection.selection, HistorySourceSelection::AllIncluded)
+                    .then_some(&projection.history)
+            });
+            let remote_overview_history =
+                history_store.load_remote_overview_history(unified_seed, query_now);
+            InteractiveHistoryDelivery {
+                history,
+                remote_live,
+                remote_overview_history,
+            }
+        })
+    }
+
+    pub(crate) fn publish_backfill(
+        &mut self,
+        backfill: crate::history_application::SummaryBackfillObservation,
+        perf: &PerfLog,
+        selection: &HistorySourceSelection,
+    ) -> (TuiHistoryProjection, RecorderHealth) {
+        let (mut projection, recorder) = stage_full_and_load_history_selected(
+            self,
+            &backfill.observation,
+            &backfill.tasks,
+            &backfill.local_session_digests,
+            backfill.observed_at,
+            perf,
+            selection,
+        );
+        let attempt = crate::history_application::summary_backfill_attempt(
+            &projection.history,
+            backfill.observed_at,
+            backfill.scan_complete,
+        );
+        let marker = self.mark_summary_backfill_attempt(attempt.completed_at, attempt.complete);
+        crate::history_application::apply_summary_backfill_marker(
+            &mut projection.history,
+            attempt,
+            marker,
+        );
+        normalize_history_warnings(&mut projection.history);
+        (projection, recorder)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn stage_and_load_history(
     store: &mut TuiHistoryStore,

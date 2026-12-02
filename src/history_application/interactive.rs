@@ -1,5 +1,6 @@
 //! Interactive history session, including startup, staging and source-scoped query reuse.
 pub(crate) mod refresh;
+pub(crate) mod schedule;
 
 use super::{
     HistoryProjectionRevision, acquire_runtime_profile_lease, history_projection_revision,

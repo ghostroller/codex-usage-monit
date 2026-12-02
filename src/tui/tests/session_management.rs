@@ -909,7 +909,7 @@ fn stop_session_management_refresh(harness: &mut TuiHarness) {
         Instant::now(),
         UtcTimestamp::now(),
     );
-    assert!(harness.app.refresh_stopped);
+    assert!(harness.app.refresh.refresh_stopped);
 }
 
 #[test]
@@ -1189,7 +1189,7 @@ fn session_management_delete_footer_whole_labels_freeze_target_and_wait_for_refr
                     DeletePhase::QueuedPrepare
                 ));
                 harness.app.selected_task = 1;
-                harness.app.worker_running = true;
+                harness.app.refresh.worker_running = true;
                 harness.app.start_session_delete_work();
                 assert!(harness.app.session_management.receiver.is_none());
                 assert_eq!(
@@ -1215,7 +1215,7 @@ fn session_management_delete_footer_whole_labels_freeze_target_and_wait_for_refr
                     DeletePhase::QueuedPrepare
                 ));
                 harness.key(KeyCode::Esc);
-                harness.app.worker_running = false;
+                harness.app.refresh.worker_running = false;
                 harness.app.selected_task = 0;
                 harness.render();
             }
