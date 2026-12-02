@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bounded_process::NonblockingPipe;
 use crate::process_tree::{ProcessTree, TreeOwnership, with_cleanup};
-use crate::remote_protocol::GitRepositoryFingerprint;
+use crate::source_model::{GitProjectEvidence, GitRepositoryFingerprint};
 use crate::time::{Duration as SignedDuration, UtcTimestamp};
 use crate::trace::{TraceFields, TraceOutcome, process_trace_log};
 
@@ -95,22 +95,6 @@ struct PersistentGitEvidenceState {
     cache: PersistentGitEvidenceCache,
     dirty: bool,
     protected_keys: HashSet<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GitProjectEvidence {
-    /// The probe could not produce an authoritative result within its bounds.
-    /// Callers must preserve any previously verified evidence.
-    Unavailable,
-    /// Git and the filesystem authoritatively confirmed that the workspace is
-    /// not inside a repository. Callers must clear stale repository evidence.
-    ConfirmedNonRepository,
-    /// Git found the repository. A missing fingerprint authoritatively means
-    /// that the repository currently has no usable `remote.origin.url`.
-    Repository {
-        fingerprint: Option<GitRepositoryFingerprint>,
-        repository_relative_workspace_root: String,
-    },
 }
 
 #[derive(Clone)]

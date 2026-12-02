@@ -19,7 +19,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::domain::{TaskStatus, TurnStatus};
 use crate::source_history::{RedactionProfile, UsageEventId};
 use crate::source_identity::NodeId;
-use crate::source_model::{ObservedProjectKey, ProjectDisplayLabel, ThreadId};
+pub use crate::source_model::{
+    GitProjectEvidence as RemoteGitRepositoryEvidence, GitRepositoryFingerprint,
+    ProjectDescriptor as RemoteProjectDescriptor,
+};
+use crate::source_model::{ObservedProjectKey, ThreadId};
 use crate::time::{Duration, UtcTimestamp};
 
 /// Third remote export schema: negotiated model catalogs carry an exact
@@ -77,7 +81,6 @@ const MAX_TURN_ID_BYTES: usize = 256;
 const MAX_PREVIEW_BYTES: usize = 4 * 1024;
 const MAX_PREVIEW_CHARS: usize = 1_024;
 const MAX_REPOSITORY_RELATIVE_ROOT_BYTES: usize = 2 * 1024;
-const GIT_FINGERPRINT_PREFIX: &str = "git-sha256-v1-";
 const SESSION_DIGEST_FINGERPRINT_PREFIX: &str = "session-digest-sha256-v1-";
 const MODEL_CATALOG_FINGERPRINT_PREFIX: &str = "model-catalog-sha256-v1-";
 const SHA256_HEX_BYTES: usize = 64;
@@ -1040,11 +1043,6 @@ impl ProbeResult {
     }
 }
 
-/// SHA-256 fingerprint of a normalized Git remote identity. Raw repository
-/// URLs, credentials, queries, and userinfo never cross this boundary.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GitRepositoryFingerprint(String);
-
 /// SHA-256 fingerprint of the validated model-catalog lookup semantics and
 /// metadata used for EST and API-equivalent calculations.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -1112,49 +1110,11 @@ pub(crate) fn test_model_catalog_fingerprint(value: u64) -> ModelCatalogFingerpr
         .expect("test model catalog fingerprint is valid")
 }
 
-impl GitRepositoryFingerprint {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for GitRepositoryFingerprint {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 impl FromStr for GitRepositoryFingerprint {
     type Err = RemoteProtocolError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        validate_prefixed_lower_hex(
-            value,
-            GIT_FINGERPRINT_PREFIX,
-            SHA256_HEX_BYTES,
-            "Git repository fingerprint",
-        )?;
-        Ok(Self(value.to_owned()))
-    }
-}
-
-impl Serialize for GitRepositoryFingerprint {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for GitRepositoryFingerprint {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
+        Self::parse(value).map_err(|error| invalid_message(error.to_string()))
     }
 }
 
@@ -1347,71 +1307,12 @@ impl RemoteApiCostAmount {
     }
 }
 
-/// Explicit result of the source's bounded Git probe. Keeping unavailability
-/// distinct from an authoritative negative result lets the center preserve
-/// verified evidence across transient failures while still clearing stale
-/// merge suggestions when a workspace is no longer a repository.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum RemoteGitRepositoryEvidence {
-    #[default]
-    Unavailable,
-    ConfirmedNonRepository,
-    Repository {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fingerprint: Option<GitRepositoryFingerprint>,
-        repository_relative_workspace_root: String,
-    },
-}
-
-impl RemoteGitRepositoryEvidence {
-    fn validate(&self) -> Result<(), RemoteProtocolError> {
-        if let Self::Repository {
-            repository_relative_workspace_root,
-            ..
-        } = self
-        {
-            validate_repository_relative_root(repository_relative_workspace_root)?;
-        }
-        Ok(())
-    }
-
-    pub fn fingerprint(&self) -> Option<&GitRepositoryFingerprint> {
-        match self {
-            Self::Repository { fingerprint, .. } => fingerprint.as_ref(),
-            Self::Unavailable | Self::ConfirmedNonRepository => None,
-        }
-    }
-
-    pub fn repository_relative_workspace_root(&self) -> Option<&str> {
-        match self {
-            Self::Repository {
-                repository_relative_workspace_root,
-                ..
-            } => Some(repository_relative_workspace_root),
-            Self::Unavailable | Self::ConfirmedNonRepository => None,
-        }
-    }
-}
-
-/// Sanitized, source-owned project metadata. This deliberately has no absolute
-/// path or repository URL field.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RemoteProjectDescriptor {
-    pub observed_project_key: ObservedProjectKey,
-    pub display_label: ProjectDisplayLabel,
-    pub git_evidence: RemoteGitRepositoryEvidence,
-}
-
 impl RemoteProjectDescriptor {
     fn validate(&self) -> Result<(), RemoteProtocolError> {
-        self.git_evidence.validate()
+        if let Some(root) = self.git_evidence.repository_relative_workspace_root() {
+            validate_repository_relative_root(root)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_for_storage(&self) -> Result<(), RemoteProtocolError> {

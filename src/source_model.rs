@@ -61,6 +61,90 @@ macro_rules! impl_validated_deserialize {
     };
 }
 
+/// SHA-256 fingerprint of a normalized Git remote identity. Raw repository
+/// URLs, credentials, queries, and userinfo never cross this boundary.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct GitRepositoryFingerprint(String);
+
+impl GitRepositoryFingerprint {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self, SourceModelError> {
+        let Some(hex) = value.strip_prefix("git-sha256-v1-") else {
+            return Err(SourceModelError(
+                "Git repository fingerprint has the wrong prefix",
+            ));
+        };
+        if hex.len() != SHA256_HEX_LEN
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(SourceModelError(
+                "Git repository fingerprint must contain exactly 64 lowercase hexadecimal characters",
+            ));
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl_string_identity!(GitRepositoryFingerprint);
+impl_validated_deserialize!(GitRepositoryFingerprint);
+
+/// Explicit result of the source's bounded Git probe. Keeping unavailability
+/// distinct from an authoritative negative result lets the center preserve
+/// verified evidence across transient failures while still clearing stale
+/// merge suggestions when a workspace is no longer a repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum GitProjectEvidence {
+    #[default]
+    Unavailable,
+    ConfirmedNonRepository,
+    Repository {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<GitRepositoryFingerprint>,
+        repository_relative_workspace_root: String,
+    },
+}
+
+impl GitProjectEvidence {
+    pub fn fingerprint(&self) -> Option<&GitRepositoryFingerprint> {
+        match self {
+            Self::Repository { fingerprint, .. } => fingerprint.as_ref(),
+            Self::Unavailable | Self::ConfirmedNonRepository => None,
+        }
+    }
+
+    pub fn repository_relative_workspace_root(&self) -> Option<&str> {
+        match self {
+            Self::Repository {
+                repository_relative_workspace_root,
+                ..
+            } => Some(repository_relative_workspace_root),
+            Self::Unavailable | Self::ConfirmedNonRepository => None,
+        }
+    }
+}
+
+/// Sanitized, source-owned project metadata. This deliberately has no absolute
+/// path or repository URL field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectDescriptor {
+    pub observed_project_key: ObservedProjectKey,
+    pub display_label: ProjectDisplayLabel,
+    pub git_evidence: GitProjectEvidence,
+}
+
 /// A source-scoped fingerprint of a canonical project path.
 ///
 /// Only the SHA-256 digest is retained. The canonical path is never stored in
@@ -542,8 +626,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn observed_project_key_preserves_windows_utf16_and_exact_case() {
-        let mixed_case = Path::new(r"C:\Users\Alice\项目");
-        let lower_case = Path::new(r"C:\users\alice\项目");
+        let mixed_case = Path::new(r"C:\Users\Alice\椤圭洰");
+        let lower_case = Path::new(r"C:\users\alice\椤圭洰");
         let identity = identity('1');
         let first = ObservedProjectKey::from_canonical_path(&identity, mixed_case).unwrap();
         let repeated = ObservedProjectKey::from_canonical_path(&identity, mixed_case).unwrap();
@@ -622,7 +706,7 @@ mod tests {
             "thread id",
             "thread\nspoof",
             "thread\u{202e}spoof",
-            "é",
+            "茅",
         ] {
             assert!(invalid.parse::<ThreadId>().is_err(), "accepted {invalid:?}");
         }
@@ -699,8 +783,10 @@ mod tests {
 
     #[test]
     fn project_display_label_is_bounded_and_terminal_safe() {
-        let label = "用量监控 project".parse::<ProjectDisplayLabel>().unwrap();
-        assert_eq!(label.as_str(), "用量监控 project");
+        let label = "鐢ㄩ噺鐩戞帶 project"
+            .parse::<ProjectDisplayLabel>()
+            .unwrap();
+        assert_eq!(label.as_str(), "鐢ㄩ噺鐩戞帶 project");
         assert_eq!(
             serde_json::from_value::<ProjectDisplayLabel>(serde_json::to_value(&label).unwrap())
                 .unwrap(),

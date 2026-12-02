@@ -25,10 +25,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::atomic_file::replace_file;
 use crate::file_lock::{FileLock, LockMode, LockWait};
-use crate::remote_protocol::{
-    GitRepositoryFingerprint, RemoteGitRepositoryEvidence, RemoteProjectDescriptor,
-};
 use crate::source_identity::NodeId;
+use crate::source_model::{GitProjectEvidence, GitRepositoryFingerprint, ProjectDescriptor};
 use crate::source_model::{
     LogicalProjectId, ObservedProjectKey, ProjectDisplayLabel, ProjectInstanceId,
 };
@@ -103,7 +101,7 @@ impl Ord for SourceObservedProject {
 pub struct ProjectObservation {
     identity: SourceObservedProject,
     display_label: Option<ProjectDisplayLabel>,
-    git_evidence: RemoteGitRepositoryEvidence,
+    git_evidence: GitProjectEvidence,
 }
 
 impl ProjectObservation {
@@ -111,20 +109,27 @@ impl ProjectObservation {
         Self {
             identity,
             display_label: None,
-            git_evidence: RemoteGitRepositoryEvidence::Unavailable,
+            git_evidence: GitProjectEvidence::Unavailable,
         }
     }
 
     pub fn from_remote_descriptor(
         source_id: NodeId,
-        descriptor: &RemoteProjectDescriptor,
+        descriptor: &ProjectDescriptor,
+    ) -> io::Result<Self> {
+        Self::from_descriptor(source_id, descriptor.clone())
+    }
+
+    pub(crate) fn from_descriptor(
+        source_id: NodeId,
+        descriptor: ProjectDescriptor,
     ) -> io::Result<Self> {
         Self::new(SourceObservedProject::new(
             source_id,
-            descriptor.observed_project_key.clone(),
+            descriptor.observed_project_key,
         ))
-        .with_display_label(Some(descriptor.display_label.clone()))
-        .with_git_evidence_state(descriptor.git_evidence.clone())
+        .with_display_label(Some(descriptor.display_label))
+        .with_git_evidence_state(descriptor.git_evidence)
     }
 
     pub fn identity(&self) -> &SourceObservedProject {
@@ -159,9 +164,9 @@ impl ProjectObservation {
             git_repository_fingerprint,
             repository_relative_workspace_root,
         ) {
-            (None, None) => RemoteGitRepositoryEvidence::Unavailable,
+            (None, None) => GitProjectEvidence::Unavailable,
             (fingerprint, Some(repository_relative_workspace_root)) => {
-                RemoteGitRepositoryEvidence::Repository {
+                GitProjectEvidence::Repository {
                     fingerprint,
                     repository_relative_workspace_root,
                 }
@@ -175,10 +180,7 @@ impl ProjectObservation {
         self.with_git_evidence_state(git_evidence)
     }
 
-    pub fn with_git_evidence_state(
-        mut self,
-        git_evidence: RemoteGitRepositoryEvidence,
-    ) -> io::Result<Self> {
+    pub fn with_git_evidence_state(mut self, git_evidence: GitProjectEvidence) -> io::Result<Self> {
         validate_git_evidence(&git_evidence)?;
         self.git_evidence = git_evidence;
         Ok(self)
@@ -191,7 +193,7 @@ struct StoredObservation {
     identity: SourceObservedProject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display_label: Option<ProjectDisplayLabel>,
-    git_evidence: RemoteGitRepositoryEvidence,
+    git_evidence: GitProjectEvidence,
 }
 
 impl StoredObservation {
@@ -214,10 +216,7 @@ impl StoredObservation {
         // Only an explicitly unavailable probe preserves prior evidence.
         // ConfirmedNonRepository clears both fields, while Repository with no
         // fingerprint keeps its root and clears a previously observed origin.
-        if matches!(
-            replacement.git_evidence,
-            RemoteGitRepositoryEvidence::Unavailable
-        ) {
+        if matches!(replacement.git_evidence, GitProjectEvidence::Unavailable) {
             replacement.git_evidence = self.git_evidence.clone();
         }
         if self == &replacement {
@@ -377,7 +376,7 @@ impl ProjectMappings {
                 // cannot distinguish a repository root from missing monorepo
                 // evidence. Keep it for display/search, but do not suggest a
                 // merge until the wire model can represent that distinction.
-                if let RemoteGitRepositoryEvidence::Repository {
+                if let GitProjectEvidence::Repository {
                     fingerprint: Some(fingerprint),
                     repository_relative_workspace_root,
                 } = &observation.git_evidence
@@ -1624,7 +1623,7 @@ fn validate_repository_relative_root(value: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_git_evidence(value: &RemoteGitRepositoryEvidence) -> io::Result<()> {
+fn validate_git_evidence(value: &GitProjectEvidence) -> io::Result<()> {
     validate_repository_relative_root(value.repository_relative_workspace_root())
 }
 
@@ -2521,7 +2520,7 @@ mod tests {
         let invalid = ProjectObservation {
             identity: identity(NODE_ONE, 'd'),
             display_label: Some("invalid".parse().unwrap()),
-            git_evidence: RemoteGitRepositoryEvidence::Repository {
+            git_evidence: GitProjectEvidence::Repository {
                 fingerprint: None,
                 repository_relative_workspace_root: "../workspace".to_string(),
             },
@@ -3083,7 +3082,7 @@ mod tests {
             .resolve_or_create(
                 no_origin.mappings().revision(),
                 observation(NODE_ONE, 'a', "alpha")
-                    .with_git_evidence_state(RemoteGitRepositoryEvidence::ConfirmedNonRepository)
+                    .with_git_evidence_state(GitProjectEvidence::ConfirmedNonRepository)
                     .unwrap(),
             )
             .unwrap();

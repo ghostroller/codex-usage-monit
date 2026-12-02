@@ -424,9 +424,9 @@ impl HistoryRuntime {
         let observations = descriptors
             .into_iter()
             .map(|descriptor| {
-                ProjectObservation::from_remote_descriptor(
+                ProjectObservation::from_descriptor(
                     self.source_identity.node_id().clone(),
-                    &descriptor,
+                    descriptor,
                 )
             })
             .collect::<io::Result<Vec<_>>>()?;

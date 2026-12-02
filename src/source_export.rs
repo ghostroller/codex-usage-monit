@@ -35,22 +35,24 @@ use crate::api_cost::ApiCostAccumulator;
 use crate::domain::{
     AgentInteraction, ApiCostAmount, TaskRecord, TokenUsage, TurnRecord, UsageCall,
 };
-use crate::git_repository::{GitProjectEvidence, GitProjectEvidenceResolver};
+use crate::git_repository::GitProjectEvidenceResolver;
 use crate::history::{
     HistoryObservation, LocalHalfHourBucket, LocalProjectUsageGroup, LocalUsageGroup,
 };
 use crate::remote_agent::current_revisions;
 use crate::remote_protocol::{
-    RemoteApiCostAmount, RemoteGitRepositoryEvidence, RemoteLiveSnapshot, RemoteLiveTask,
-    RemoteLiveTurn, RemoteModelUsageGroup, RemoteProjectDescriptor, RemoteProjectUsageGroup,
-    RemoteSessionDigest, RemoteSessionDigestFingerprint, RemoteSessionUsageMetrics,
-    RemoteTokenUsage, RemoteU128, RemoteUsageBucket, RemoteUsageEventFact,
+    RemoteApiCostAmount, RemoteLiveSnapshot, RemoteLiveTask, RemoteLiveTurn, RemoteModelUsageGroup,
+    RemoteProjectUsageGroup, RemoteSessionDigest, RemoteSessionDigestFingerprint,
+    RemoteSessionUsageMetrics, RemoteTokenUsage, RemoteU128, RemoteUsageBucket,
+    RemoteUsageEventFact,
 };
 use crate::source_history::{
     RedactionProfile, SessionDigestFingerprint, SessionUsageMetrics, UsageEventId,
 };
 use crate::source_identity::SourceIdentity;
-use crate::source_model::{ObservedProjectKey, ProjectDisplayLabel, ThreadId};
+use crate::source_model::{
+    GitProjectEvidence, ObservedProjectKey, ProjectDescriptor, ProjectDisplayLabel, ThreadId,
+};
 use crate::time::UtcTimestamp;
 
 /// Result of replacing legacy project identities in one observation.
@@ -70,7 +72,7 @@ pub struct SourceProjectNormalizationReport {
 /// is deliberately absent here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MaterializedSourceObservation {
-    pub project_descriptors: Vec<RemoteProjectDescriptor>,
+    pub project_descriptors: Vec<ProjectDescriptor>,
     pub buckets: Vec<RemoteUsageBucket>,
     pub session_digests: Vec<RemoteSessionDigest>,
     pub project_normalization: SourceProjectNormalizationReport,
@@ -81,7 +83,7 @@ pub struct MaterializedSourceObservation {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MaterializedLiveSnapshot {
     pub snapshot: RemoteLiveSnapshot,
-    pub project_descriptors: Vec<RemoteProjectDescriptor>,
+    pub project_descriptors: Vec<ProjectDescriptor>,
     pub dropped_tasks: usize,
     pub dropped_turns: usize,
 }
@@ -644,7 +646,7 @@ pub(crate) fn local_project_descriptors_with_resolver(
     tasks: &[TaskRecord],
     observation: &HistoryObservation,
     git: &mut GitProjectEvidenceResolver,
-) -> Vec<RemoteProjectDescriptor> {
+) -> Vec<ProjectDescriptor> {
     let mut descriptors = BTreeMap::<ObservedProjectKey, ProjectDisplayLabel>::new();
     for group in observation
         .half_hour_buckets
@@ -727,7 +729,7 @@ fn project_descriptors_with_git_evidence_using(
     descriptors: BTreeMap<ObservedProjectKey, ProjectDisplayLabel>,
     descriptor_paths: BTreeMap<ObservedProjectKey, ResolvedProjectPath>,
     git: &mut GitProjectEvidenceResolver,
-) -> Vec<RemoteProjectDescriptor> {
+) -> Vec<ProjectDescriptor> {
     descriptors
         .into_iter()
         .map(|(observed_project_key, display_label)| {
@@ -737,20 +739,7 @@ fn project_descriptors_with_git_evidence_using(
                     GitProjectEvidence::Unavailable
                 }
             };
-            let git_evidence = match git_evidence {
-                GitProjectEvidence::Unavailable => RemoteGitRepositoryEvidence::Unavailable,
-                GitProjectEvidence::ConfirmedNonRepository => {
-                    RemoteGitRepositoryEvidence::ConfirmedNonRepository
-                }
-                GitProjectEvidence::Repository {
-                    fingerprint,
-                    repository_relative_workspace_root,
-                } => RemoteGitRepositoryEvidence::Repository {
-                    fingerprint,
-                    repository_relative_workspace_root,
-                },
-            };
-            RemoteProjectDescriptor {
+            ProjectDescriptor {
                 observed_project_key,
                 display_label,
                 git_evidence,
