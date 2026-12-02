@@ -41,6 +41,14 @@ checks. Local and hosted jobs call these same entry points. A filtered run is
 intentionally narrower and must be reported
 as such. The manual real-user-history benchmark remains opt-in.
 
+To measure SQLite history prefix queries, point `CODEX_USAGE_MONIT_SQLITE_BENCHMARK_SNAPSHOT`
+at an offline SQLite backup and run `cargo test --locked --lib real_snapshot_prefix_measurement -- --ignored --nocapture`.
+On Windows the benchmark also accepts a checkpointed database that it can briefly open
+with writes and replacement excluded. It rejects WAL and rollback-journal sidecars,
+copies the database into read-only memory, and closes the original before timing.
+It reports anonymized row counts, query plans, VM steps and warm in-memory timings
+for paired catalog, ingest and fact-capacity queries.
+
 For platform-sensitive changes, run the affected platform locally during
 iteration and complete the relevant local suites at the checkpoint. A purely
 documentation change needs link and instruction checks, not three full Rust
@@ -241,27 +249,35 @@ select the actual caller/callee check names from a successful manual run; do not
 require an obsolete push-only check. Merge queues and organization-required
 workflows need a separate `merge_group`/ruleset design before enabling them.
 
-## Measure managed CLI startup on Linux
+## Measure managed CLI startup
 
-Build a release binary and run the sampler with Python 3.11 or newer, a C
-compiler and Linux procfs. It creates a temporary application home, installs
-that binary there and checks that the registered launcher selects the same
-executable before timing `-V`.
+Build a native release binary and run the sampler with Python 3.9 or newer.
+It installs copies in a temporary application home, verifies their SHA-256
+and checks the registered launcher's selected executable before timing `-V`.
 
 ```sh
 cargo build --release --locked --bin codex-usage-monit
 python3 scripts/measure-managed-startup.py target/release/codex-usage-monit > startup-warm.json
-python3 scripts/measure-managed-startup.py target/release/codex-usage-monit --cache evict-executables > startup-evicted.json
 ```
 
-Each run alternates the launch order for 31 pairs. Use `--repetitions N` to
-change the sample count. The JSON includes the source build ID, binary SHA-256,
-raw observations and p50/p95 for elapsed time, logical bytes read, bytes fetched
-from storage and peak resident memory in KiB. The native sampler uses
-`CLOCK_MONOTONIC`, `wait4` and `/proc/self/io`. Eviction requests apply only to
-the temporary launcher and its selected executable. Lower storage caches may
-remain warm. Windows waits for a child where Unix uses `exec`, so Windows
-process-tree measurements require a native sampler.
+On Windows use `python scripts/measure-managed-startup.py target/release/codex-usage-monit.exe`
+in a Visual Studio developer shell or with MinGW-w64 `cc` on PATH. Linux needs
+`cc` and procfs. macOS uses Python's native `posix_spawn` and `wait4`.
+
+Each route runs three times to warm caches. Measurement then alternates which
+route runs first for 31 pairs. Set `--repetitions N` to change the sample
+count. The JSON includes target, build ID, SHA-256, file size, raw observations
+and each route's p50 and p95 for wall time in milliseconds and native counters.
+
+| Platform | I/O | Peak memory |
+| --- | --- | --- |
+| Linux | Logical bytes read and bytes fetched from storage, from `/proc/self/io` after reaping the child | `wait4` maximum resident set, in KiB |
+| macOS | `wait4` block input operations across the direct process or both images of the managed `exec`. A warm file can yield zero block input operations. | `wait4` maximum resident set, converted to KiB |
+| Windows | Job read transfer bytes and read operations across the tree. Each measured job verifies its process count, one for direct or two for managed. | Peak simultaneous job commit, in KiB |
+
+Linux also accepts `--cache evict-executables` to request eviction of the two
+temporary executable files before each sample. Lower storage caches may remain
+warm. Compare direct and managed within each platform using its stated units.
 
 ## References
 
