@@ -7683,8 +7683,18 @@ fn api_cost_rows_mark_incomplete_local_coverage_as_a_lower_bound() {
     assert!(incomplete.contains("$0.0000+"));
     assert!(incomplete.contains("$0.2000+"));
 
-    let analysis = app.snapshot.window_analyses.last_mut().unwrap();
+    let mut snapshot = app.snapshot.clone();
+    let analysis = snapshot.window_analyses.last_mut().unwrap();
     analysis.partial_reasons = vec!["local_scan_disabled".to_string()];
+    app.replace(
+        CollectionResult {
+            snapshot,
+            account: app.account.clone(),
+            history_observation: Default::default(),
+            local_session_digests: Default::default(),
+        },
+        false,
+    );
     terminal.draw(|frame| render(frame, &mut app)).unwrap();
     let disabled = terminal
         .backend()
