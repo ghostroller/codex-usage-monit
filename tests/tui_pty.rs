@@ -535,8 +535,12 @@ fn native_tui_renders_durable_health_bandwidth_and_mappings_after_each_unlock() 
     session.wait_for("initial Overview", |screen| {
         label_is_bold(screen, "Overview")
     });
-    session.resize(160, 42);
     session.send(b"3");
+    session.wait_for(
+        "keyboard switch to Other while stores are locked",
+        |screen| label_is_bold(screen, "Other"),
+    );
+    session.resize(160, 42);
     session.wait_for("health and bandwidth pending while locked", |screen| {
         let text = screen.contents();
         label_is_bold(screen, "Other")
@@ -563,6 +567,26 @@ fn native_tui_renders_durable_health_bandwidth_and_mappings_after_each_unlock() 
     session.wait_for("saved mapping after unlocking mappings", |screen| {
         screen.contents().contains("recovered-mapping")
     });
+    session.send(b"q");
+    session.wait_for_exit();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resize_and_navigation_key_are_both_processed_without_additional_input() {
+    let mut session = PtySession::spawn();
+    session.wait_for("initial Overview", |screen| {
+        label_is_bold(screen, "Overview")
+    });
+    for _ in 0..4 {
+        for (columns, rows, key, tab) in [(160, 42, b'3', "Other"), (120, 24, b'1', "Overview")] {
+            // Both events can reach the same kernel poll. Sending an extra
+            // key here would wake a stranded key and hide the regression.
+            session.resize(columns, rows);
+            session.send(&[key]);
+            session.wait_for(tab, |screen| label_is_bold(screen, tab));
+        }
+    }
     session.send(b"q");
     session.wait_for_exit();
 }

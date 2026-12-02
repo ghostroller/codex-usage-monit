@@ -138,13 +138,18 @@ pub(super) fn wait_for_terminal_event(
         if monitor.wait(timeout)? == TerminalEventWait::Disconnected {
             return Ok(TerminalEventWait::Disconnected);
         }
-        // Check the terminal again immediately before entering crossterm. Use
-        // a zero timeout there: the blocking wait above owns pacing, while the
-        // second hangup check closes the race that created detached busy loops.
+        // Recheck for hangup immediately before entering the input reader.
         if monitor.wait(Duration::ZERO)? == TerminalEventWait::Disconnected {
             return Ok(TerminalEventWait::Disconnected);
         }
-        event::poll(Duration::ZERO).map(|ready| {
+        // Crossterm's Linux level-triggered reader skips even its buffered
+        // keys on zero. Its poll syscall takes whole milliseconds, so this
+        // positive sub-millisecond budget probes without sleeping again.
+        #[cfg(target_os = "linux")]
+        let probe = Duration::from_micros(100);
+        #[cfg(not(target_os = "linux"))]
+        let probe = Duration::ZERO;
+        event::poll(probe).map(|ready| {
             if ready {
                 TerminalEventWait::Ready
             } else {
