@@ -1,9 +1,7 @@
 //! SQLite transaction and file-safety boundary for source-aware history.
 //!
 //! Payloads are individual validated business records, never legacy shards.
-//! A thread-local connection scope lets the existing typed facade participate
-//! in one read snapshot or one multi-family transaction without owning a
-//! process-wide connection or extending a write transaction across SSH.
+//! Callers pass the open connection to each family participating in a snapshot.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -15,8 +13,8 @@ use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
@@ -34,10 +32,9 @@ const APPLICATION_ID: i64 = 0x4355_4d48;
 const SCHEMA_VERSION: i64 = 2;
 const BUSY_WAIT: Duration = Duration::from_millis(250);
 const MAX_VALUE_BYTES: usize = 128 * 1024 * 1024;
-static SAVEPOINT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 thread_local! {
-    static SCOPES: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
+    // Prevent recursive root transactions without storing a connection.
+    static ACTIVE_DATABASES: RefCell<Vec<(PathBuf, PathBuf)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -48,7 +45,7 @@ thread_local! {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DatabaseIoStats {
-    pub reused_scopes: usize,
+    pub rejected_reentries: usize,
     pub calls: usize,
     pub connection_opens: usize,
     pub write_connection_opens: usize,
@@ -85,12 +82,6 @@ fn record_io_measurement(path: &Path, update: impl FnOnce(&mut DatabaseIoStats))
             measurement.stats.set(stats);
         }
     });
-}
-
-struct Scope {
-    path: PathBuf,
-    opened: Rc<OpenedDatabase>,
-    writable: bool,
 }
 
 // Unix must never open another fd for an active SQLite inode: closing that
@@ -153,7 +144,37 @@ impl HistoryDatabase {
     }
 
     pub(crate) fn is_transaction_active(&self) -> bool {
-        SCOPES.with(|scopes| scopes.borrow().iter().any(|scope| scope.path == self.path))
+        ACTIVE_DATABASES.with(|paths| {
+            let paths = paths.borrow();
+            if paths.is_empty() {
+                return false;
+            }
+            if paths
+                .iter()
+                .any(|(requested, canonical)| requested == &self.path || canonical == &self.path)
+            {
+                return true;
+            }
+            fs::canonicalize(&self.state_root).is_ok_and(|root| {
+                let path = root
+                    .join("history-v2")
+                    .join(self.profile.as_str())
+                    .join(DATABASE_FILE);
+                paths.iter().any(|(_, canonical)| canonical == &path)
+            })
+        })
+    }
+
+    fn reject_reentry(&self) -> io::Result<()> {
+        if self.is_transaction_active() {
+            #[cfg(test)]
+            record_io_measurement(&self.path, |stats| stats.rejected_reentries += 1);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "history database transaction already active on this thread",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn exists(&self) -> io::Result<bool> {
@@ -209,28 +230,16 @@ impl HistoryDatabase {
     ) -> io::Result<T> {
         #[cfg(test)]
         record_io_measurement(&self.path, |stats| stats.calls += 1);
-        self.transact(false, false, operation)
+        self.transact(false, false, |opened| operation(&opened.connection))
     }
 
     /// Returns no value for an absent database without creating its namespace.
-    /// An existing scope can replace the preliminary existence check only when
-    /// it validates these same paths. Noncanonical roots retain that check of
-    /// their original paths; every actual read still validates the open objects.
     pub(crate) fn read_if_exists<T>(
         &self,
         operation: impl FnOnce(&Connection) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
-        let validates_same_paths = SCOPES.with(|scopes| {
-            scopes
-                .borrow()
-                .iter()
-                .rev()
-                .find(|scope| scope.path == self.path)
-                .is_some_and(|scope| {
-                    scope.opened.state_root == self.state_root && scope.opened.path == self.path
-                })
-        });
-        if !validates_same_paths && !self.exists()? {
+        if !self.exists()? {
+            self.reject_reentry()?;
             return Ok(None);
         }
         self.read(operation).map(Some)
@@ -240,7 +249,7 @@ impl HistoryDatabase {
         &self,
         operation: impl FnOnce(&Connection) -> io::Result<T>,
     ) -> io::Result<T> {
-        self.transact(true, false, operation)
+        self.transact(true, false, |opened| operation(&opened.connection))
     }
 
     /// Config-fenced publication must not wait behind an unrelated writer.
@@ -248,56 +257,17 @@ impl HistoryDatabase {
         &self,
         operation: impl FnOnce(&Connection) -> io::Result<T>,
     ) -> io::Result<T> {
-        self.transact(true, true, operation)
+        self.transact(true, true, |opened| operation(&opened.connection))
     }
 
     fn transact<T>(
         &self,
         writable: bool,
         nowait: bool,
-        operation: impl FnOnce(&Connection) -> io::Result<T>,
+        operation: impl FnOnce(&OpenedDatabase) -> io::Result<T>,
     ) -> io::Result<T> {
-        let scoped = SCOPES.with(|scopes| {
-            scopes
-                .borrow()
-                .iter()
-                .rev()
-                .find(|scope| scope.path == self.path)
-                .map(|scope| (Rc::clone(&scope.opened), scope.writable))
-        });
-        if let Some((opened, scope_writable)) = scoped {
-            #[cfg(test)]
-            record_io_measurement(&self.path, |stats| stats.reused_scopes += 1);
-            opened.validate()?;
-            if writable && !scope_writable {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "cannot write inside a history read snapshot",
-                ));
-            }
-            if !writable {
-                return operation(&opened.connection);
-            }
-            let name = format!(
-                "history_{}",
-                SAVEPOINT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            );
-            opened
-                .connection
-                .execute_batch(&format!("SAVEPOINT {name}"))
-                .map_err(sql_error)?;
-            let mut transaction = TransactionGuard {
-                connection: &opened.connection,
-                savepoint: Some(name),
-                completed: false,
-            };
-            let value = operation(&opened.connection)?;
-            opened.validate()?;
-            transaction.commit()?;
-            return Ok(value);
-        }
-
-        let opened = Rc::new(self.open(writable, nowait)?);
+        self.reject_reentry()?;
+        let opened = self.open(writable, nowait)?;
         #[cfg(test)]
         record_io_measurement(&self.path, |stats| {
             if writable {
@@ -320,23 +290,18 @@ impl HistoryDatabase {
             .map_err(sql_error)?;
         let mut transaction = TransactionGuard {
             connection: &opened.connection,
-            savepoint: None,
             completed: false,
         };
         // BEGIN may be the first operation that opens WAL/SHM. Bind those
         // objects before application code is allowed to use this snapshot.
         opened.validate()?;
-        SCOPES.with(|scopes| {
-            scopes.borrow_mut().push(Scope {
-                path: self.path.clone(),
-                opened: Rc::clone(&opened),
-                writable,
-            })
+        ACTIVE_DATABASES.with(|paths| {
+            paths
+                .borrow_mut()
+                .push((self.path.clone(), opened.path.clone()))
         });
-        let _scope = ScopeGuard {
-            path: self.path.clone(),
-        };
-        let value = operation(&opened.connection)?;
+        let _active = ActiveDatabaseGuard;
+        let value = operation(&opened)?;
         opened.validate()?;
         transaction.commit()?;
         Ok(value)
@@ -579,32 +544,24 @@ fn create_closed_database_file(path: &Path) -> io::Result<()> {
     }
 }
 
-struct ScopeGuard {
-    path: PathBuf,
-}
+struct ActiveDatabaseGuard;
 
-impl Drop for ScopeGuard {
+impl Drop for ActiveDatabaseGuard {
     fn drop(&mut self) {
-        SCOPES.with(|scopes| {
-            let popped = scopes.borrow_mut().pop();
-            debug_assert!(popped.is_some_and(|scope| scope.path == self.path));
+        ACTIVE_DATABASES.with(|paths| {
+            paths.borrow_mut().pop();
         });
     }
 }
 
 struct TransactionGuard<'a> {
     connection: &'a Connection,
-    savepoint: Option<String>,
     completed: bool,
 }
 
 impl TransactionGuard<'_> {
     fn commit(&mut self) -> io::Result<()> {
-        let command = self.savepoint.as_ref().map_or_else(
-            || "COMMIT".to_owned(),
-            |name| format!("RELEASE SAVEPOINT {name}"),
-        );
-        self.connection.execute_batch(&command).map_err(sql_error)?;
+        self.connection.execute_batch("COMMIT").map_err(sql_error)?;
         self.completed = true;
         Ok(())
     }
@@ -613,11 +570,7 @@ impl TransactionGuard<'_> {
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            let command = self.savepoint.as_ref().map_or_else(
-                || "ROLLBACK".to_owned(),
-                |name| format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"),
-            );
-            let _ = self.connection.execute_batch(&command);
+            let _ = self.connection.execute_batch("ROLLBACK");
         }
     }
 }
@@ -1041,7 +994,6 @@ fn initialize_schema(connection: &Connection, database: &HistoryDatabase) -> io:
         .map_err(sql_error)?;
     let mut guard = TransactionGuard {
         connection,
-        savepoint: None,
         completed: false,
     };
     let objects = schema_objects();
@@ -1199,7 +1151,20 @@ pub(crate) fn set_state<T: Serialize + ?Sized>(
     key: &str,
     value: &T,
 ) -> io::Result<()> {
-    connection.execute("INSERT INTO history_state(state_key,payload) VALUES (?1,?2) ON CONFLICT(state_key) DO UPDATE SET payload=excluded.payload", params![key, encode(value)?]).map_err(sql_error)?;
+    set_encoded_state(connection, key, &encode(value)?)
+}
+
+pub(crate) fn set_encoded_state(
+    connection: &Connection,
+    key: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if bytes.len() > MAX_VALUE_BYTES {
+        return Err(invalid_data(
+            "history database value exceeds its byte limit",
+        ));
+    }
+    connection.execute("INSERT INTO history_state(state_key,payload) VALUES (?1,?2) ON CONFLICT(state_key) DO UPDATE SET payload=excluded.payload", params![key, bytes]).map_err(sql_error)?;
     Ok(())
 }
 
@@ -1431,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn read_if_exists_facade_reuses_only_the_same_canonical_paths() {
+    fn explicit_snapshot_and_standalone_facade_accept_both_root_spellings() {
         let directory = tempfile::tempdir().unwrap();
         let initial = database(directory.path());
         initial.write(|_| Ok(())).unwrap();
@@ -1442,17 +1407,15 @@ mod tests {
             .write(|connection| canonical_store.advance_facts_projection_revision(connection))
             .unwrap();
 
-        for (root, expected_existence_checks) in [
-            (canonical_root, 0),
-            (initial.state_root.join("..").join("state"), 1),
-        ] {
+        for root in [canonical_root, initial.state_root.join("..").join("state")] {
             let database = HistoryDatabase::new(&root, &initial.profile);
             let store = SourceHistoryStore::new(root, initial.profile.clone());
-            let (revision, stats) =
-                database.measure_io(|| database.read(|_| store.load_facts_projection_revision()));
+            let (revision, stats) = database.measure_io(|| {
+                store.read_snapshot(|reader| reader.load_facts_projection_revision())
+            });
             assert_eq!(revision.unwrap(), 1);
-            assert_eq!(stats.existence_checks, expected_existence_checks);
-            assert_eq!(stats.calls, 2);
+            assert_eq!(stats.existence_checks, 0);
+            assert_eq!(stats.calls, 1);
             assert_eq!(stats.connection_opens, 1);
             assert_eq!(stats.write_connection_opens, 0);
 
@@ -1463,6 +1426,27 @@ mod tests {
             assert_eq!(stats.existence_checks, 1);
             assert_eq!(stats.connection_opens, 1);
         }
+    }
+
+    #[test]
+    fn same_profile_reentry_is_rejected_through_an_alias_and_guard_survives_unwind() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = database(directory.path());
+        db.write(|_| Ok(())).unwrap();
+        let alias = HistoryDatabase::new(&db.state_root.join("..").join("state"), &db.profile);
+        let interrupted = std::panic::catch_unwind(|| {
+            db.read(|_| -> io::Result<()> {
+                assert!(alias.is_transaction_active());
+                assert_eq!(
+                    alias.write(|_| Ok(())).unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                panic!("interrupt root snapshot");
+            })
+        });
+        assert!(interrupted.is_err());
+        assert!(!alias.is_transaction_active());
+        alias.write(|_| Ok(())).unwrap();
     }
 
     #[test]
@@ -1477,7 +1461,7 @@ mod tests {
         let (_, stats) = measured.measure_io(|| {
             measured
                 .read(|_| {
-                    measured.read(|_| Ok(()))?;
+                    assert!(measured.read(|_| Ok(())).is_err());
                     other.read(|_| Ok(()))
                 })
                 .unwrap();
@@ -1494,14 +1478,19 @@ mod tests {
             }));
             assert!(interrupted.is_err());
             measured.read(|_| Ok(())).unwrap();
-            measured.write(|_| measured.write(|_| Ok(()))).unwrap();
+            measured
+                .write(|_| {
+                    assert!(measured.write(|_| Ok(())).is_err());
+                    Ok(())
+                })
+                .unwrap();
             assert!(measured.exists().unwrap());
             assert!(other.exists().unwrap());
         });
         assert_eq!(
             stats,
             DatabaseIoStats {
-                reused_scopes: 2, // The nested read and the nested write share their outer connections.
+                rejected_reentries: 2,
                 calls: 3,
                 connection_opens: 2,
                 write_connection_opens: 1,
@@ -1545,7 +1534,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_multi_family_transaction_rolls_back_and_nested_failure_is_isolated() {
+    fn failed_multi_family_transaction_rolls_back_and_accidental_reentry_cannot_write() {
         let directory = tempfile::tempdir().unwrap();
         let database = database(directory.path());
         database
@@ -1554,7 +1543,7 @@ mod tests {
         let error = database
             .write(|connection| {
                 set_state(connection, "quota", &2u64)?;
-                database.write(|nested| set_state(nested, "bucket", &2u64))?;
+                set_state(connection, "bucket", &2u64)?;
                 Err::<(), _>(io::Error::other("interrupted"))
             })
             .unwrap_err();
@@ -1576,7 +1565,7 @@ mod tests {
                     set_state(nested, "bucket", &3u64)?;
                     Err::<(), _>(io::Error::other("nested interruption"))
                 });
-                assert!(nested.is_err());
+                assert_eq!(nested.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
                 assert_eq!(state::<u64>(connection, "bucket")?, None);
                 set_state(connection, "quota", &3u64)
             })
@@ -1652,7 +1641,8 @@ mod tests {
             .write(|connection| set_state(connection, "quota", &1u64))
             .unwrap();
         database
-            .write(|connection| {
+            .transact(true, false, |opened| {
+                let connection = &opened.connection;
                 set_state(connection, "quota", &2u64)?;
                 let sibling = database.clone();
                 std::thread::spawn(move || {
@@ -1666,10 +1656,8 @@ mod tests {
                 // Repeated fd/HANDLE inspections must not close SQLite's
                 // descriptors or release the writer's POSIX inode locks.
                 for _ in 0..8 {
-                    database.read(|connection| {
-                        assert_eq!(state::<u64>(connection, "quota")?, Some(2));
-                        Ok(())
-                    })?;
+                    opened.validate()?;
+                    assert_eq!(state::<u64>(connection, "quota")?, Some(2));
                 }
                 let child = std::process::Command::new(std::env::current_exe()?)
                     .args([
@@ -1742,7 +1730,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn opened_wal_and_shm_replacement_or_loss_refuses_nested_use_and_rolls_back() {
+    fn opened_wal_and_shm_replacement_or_loss_fails_validation_and_rolls_back() {
         use std::os::unix::fs::PermissionsExt;
 
         for suffix in ["-wal", "-shm"] {
@@ -1752,7 +1740,8 @@ mod tests {
                 database
                     .write(|connection| set_state(connection, "committed", &true))
                     .unwrap();
-                let result = database.write(|connection| {
+                let result = database.transact(true, false, |opened| {
+                    let connection = &opened.connection;
                     set_state(connection, "uncommitted", &true)?;
                     let side = side_file_path(database.path(), suffix);
                     let displaced = side_file_path(database.path(), &format!("{suffix}.displaced"));
@@ -1765,7 +1754,7 @@ mod tests {
                     // Restore before SQLite closes its borrowed objects. The
                     // application fence must reject the changed path while
                     // the original WAL fd / SHM mmap is still open.
-                    let fenced = database.read(|_| Ok(()));
+                    let fenced = opened.validate();
                     if replace {
                         fs::remove_file(&side)?;
                     }
@@ -1791,9 +1780,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = database(directory.path());
         database
-            .write(|connection| {
-                set_state(connection, "committed", &true)?;
-                database.read(|_| Ok(()))?;
+            .transact(true, false, |opened| {
+                set_state(&opened.connection, "committed", &true)?;
+                opened.validate()?;
                 for suffix in ["-wal", "-shm"] {
                     let side = side_file_path(database.path(), suffix);
                     assert!(side.exists());
@@ -1841,17 +1830,12 @@ mod tests {
                 &fs::canonicalize(&database.state_root).unwrap(),
                 &database.profile,
             );
-            let store =
-                SourceHistoryStore::new(database.state_root.clone(), database.profile.clone());
             let alias = database.profile_root.join("untrusted-alias");
             let result = database.write(|connection| {
                 set_state(connection, "uncommitted", &true)?;
                 let path = side_file_path(database.path(), suffix);
                 fs::hard_link(path, &alias)?;
-                let (fenced, stats) =
-                    database.measure_io(|| store.load_facts_projection_revision());
-                assert_eq!(stats.existence_checks, 0);
-                fenced
+                Ok(())
             });
             let error = result.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -1916,7 +1900,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_if_exists_facade_refuses_database_loss_or_replacement_in_an_active_scope() {
+    fn bound_connection_refuses_database_loss_or_replacement() {
         use std::os::unix::fs::PermissionsExt;
 
         for replace in [false, true] {
@@ -1929,18 +1913,16 @@ mod tests {
                 &fs::canonicalize(&initial.state_root).unwrap(),
                 &initial.profile,
             );
-            let store =
-                SourceHistoryStore::new(database.state_root.clone(), database.profile.clone());
             let displaced = database.profile_root.join("displaced.sqlite3");
-            let result = database.write(|connection| {
+            let result = database.transact(true, false, |opened| {
+                let connection = &opened.connection;
                 set_state(connection, "uncommitted", &true)?;
                 fs::rename(database.path(), &displaced)?;
                 if replace {
                     fs::write(database.path(), [])?;
                     fs::set_permissions(database.path(), fs::Permissions::from_mode(0o600))?;
                 }
-                let (fenced, stats) =
-                    database.measure_io(|| store.load_facts_projection_revision());
+                let (fenced, stats) = database.measure_io(|| opened.validate());
                 // Restore the bound inode before SQLite rolls back and closes.
                 if replace {
                     fs::remove_file(database.path())?;

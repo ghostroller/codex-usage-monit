@@ -1253,7 +1253,9 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         records: &[SourceSessionDigestRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        self.record_source_session_digest_changes_unfenced(source_id, redaction_profile, records)
+        self.sqlite_database().write(|connection| {
+            self.sqlite_record_source_digests(connection, source_id, redaction_profile, records)
+        })
     }
 
     #[cfg(test)]
@@ -1276,31 +1278,20 @@ impl SourceHistoryStore {
         self.activate_staged_fact_batch_unfenced(source_id, redaction_profile, batch_id)
     }
 
-    pub(super) fn record_source_session_digest_changes_unfenced(
+    pub(super) fn sqlite_record_source_digests(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
-        redaction_profile: RedactionProfile,
+        redaction: RedactionProfile,
         records: &[SourceSessionDigestRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        self.sqlite_database().write(|_| {
-            self.load_source_metadata(source_id)?;
-            self.record_source_session_digest_changes_in_directory_unfenced(
-                source_id,
-                redaction_profile,
-                &self.source_digests_directory(source_id, redaction_profile),
-                records,
-            )
-        })
-    }
-
-    pub(super) fn record_source_session_digest_changes_in_directory_unfenced(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        directory: &Path,
-        records: &[SourceSessionDigestRecord],
-    ) -> io::Result<SourceHistoryWriteReport> {
-        self.sqlite_record_digest_changes(source_id, redaction_profile, directory, records)
+        self.sqlite_source_metadata(connection, source_id, None)?;
+        self.sqlite_record_digest_changes(
+            connection,
+            source_id,
+            &self.source_digests_directory(source_id, redaction),
+            records,
+        )
     }
 
     pub fn load_source_session_digest_records_since(
@@ -1326,50 +1317,24 @@ impl SourceHistoryStore {
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<SourceSessionDigestRecordsData> {
         budget.charge_source()?;
-        self.with_source_metadata_shared(source_id, |source| {
-            let records = if source.kind() == SourceKind::Ssh {
-                self.with_active_remote_history_generation(
+        self.read_snapshot(|reader| {
+            let source = self.sqlite_source_metadata(reader.connection, source_id, None)?;
+            let records = match reader.active_usage_directory(&source, redaction_profile)? {
+                Some(directory) => self.sqlite_digest_records(
+                    reader.connection,
                     source_id,
-                    redaction_profile,
-                    |generation_directory| {
-                        let Some(generation_directory) = generation_directory else {
-                            return Ok(Vec::new());
-                        };
-                        self.load_source_session_digest_records_from_directory_with_budget(
-                            source_id,
-                            redaction_profile,
-                            since,
-                            &generation_directory.join(DIGESTS_DIRECTORY),
-                            budget,
-                        )
-                    },
-                )?
-            } else {
-                self.load_source_session_digest_records_from_directory_with_budget(
-                    source_id,
-                    redaction_profile,
                     since,
-                    &self.source_digests_directory(source_id, redaction_profile),
+                    &directory.join(DIGESTS_DIRECTORY),
                     budget,
-                )?
+                )?,
+                None => Vec::new(),
             };
             Ok(SourceSessionDigestRecordsData {
-                source: source.clone(),
+                source,
                 redaction_profile,
                 records,
             })
         })
-    }
-
-    pub(super) fn load_source_session_digest_records_from_directory_with_budget(
-        &self,
-        source_id: &NodeId,
-        _redaction_profile: RedactionProfile,
-        since: UtcTimestamp,
-        directory: &Path,
-        budget: &mut SourceHistoryReadBudget,
-    ) -> io::Result<Vec<SourceSessionDigestRecord>> {
-        self.sqlite_load_digest_records(source_id, since, directory, budget)
     }
 
     pub(super) fn stage_complete_fact_batch_unfenced(
@@ -3655,7 +3620,7 @@ mod tests {
         });
         assert!(activation.unwrap().activated);
         assert_eq!(
-            io.reused_scopes, 0,
+            io.rejected_reentries, 0,
             "fact activation must pass explicit SQL connections"
         );
         assert_eq!(
@@ -4400,15 +4365,23 @@ mod tests {
         .unwrap();
         let mut budget =
             crate::source_history::sqlite_gc::Budget::with_limits(8, MAX_SHARD_FILE_BYTES);
-        let prepared = prepare_gc_evidence_unit(
-            &sql,
-            &source_id(),
-            RedactionProfile::Redacted,
-            at(8, 1, 0),
-            at(9, 5, 0),
-            &mut budget,
-        )
-        .unwrap();
+        let (prepared, io) = sql.sqlite_database().measure_io(|| {
+            sql.read_snapshot(|reader| {
+                prepare_gc_evidence_unit(
+                    reader,
+                    &source_id(),
+                    RedactionProfile::Redacted,
+                    at(8, 1, 0),
+                    at(9, 5, 0),
+                    &mut budget,
+                )
+            })
+        });
+        assert_eq!(io.calls, 1);
+        assert_eq!(io.connection_opens, 1);
+        assert_eq!(io.write_connection_opens, 0);
+        assert_eq!(io.rejected_reentries, 0);
+        let prepared = prepared.unwrap();
         let preview_owner = HistoryOwnershipStore::new(
             sql.state_root().to_path_buf(),
             sql.profile_id().clone(),
@@ -4601,15 +4574,18 @@ mod tests {
         for _ in 0..32 {
             let mut budget =
                 crate::source_history::sqlite_gc::Budget::with_limits(4096, MAX_SHARD_FILE_BYTES);
-            let prepared = prepare_gc_evidence_unit(
-                &sql,
-                &source_id(),
-                RedactionProfile::Redacted,
-                at(8, 1, 0),
-                at(9, 5, 0),
-                &mut budget,
-            )
-            .unwrap();
+            let prepared = sql
+                .read_snapshot(|reader| {
+                    prepare_gc_evidence_unit(
+                        reader,
+                        &source_id(),
+                        RedactionProfile::Redacted,
+                        at(8, 1, 0),
+                        at(9, 5, 0),
+                        &mut budget,
+                    )
+                })
+                .unwrap();
             let report = database
                 .write(|connection| prepared.publish(&sql, &database, connection))
                 .unwrap();

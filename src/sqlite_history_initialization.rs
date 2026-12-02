@@ -129,7 +129,7 @@ fn activate_sqlite_history_with_hook(
         let retained_key = "database/retained-state-completed";
         match database::state::<bool>(connection, retained_key)? {
             None => {
-                crate::sqlite_retained_state::retain_required_state(store)?;
+                crate::sqlite_retained_state::retain_required_state(store, connection)?;
                 database::set_state(connection, retained_key, &true)?;
             }
             Some(true) => {}
@@ -279,25 +279,30 @@ pub(crate) fn validate_receipt(
     database: &HistoryDatabase,
     manifest: &HistoryOwnershipManifest,
 ) -> io::Result<()> {
-    database.read(|connection| {
-        let receipt = database::state::<SqliteInitializationReceipt>(
-            connection,
-            &receipt_key(manifest.redaction_profile()),
-        )?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "SQLite history activation receipt is missing; no legacy fallback is allowed",
-            )
-        })?;
-        if !receipt_matches(&receipt, manifest) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "SQLite history activation receipt does not match ownership",
-            ));
-        }
-        Ok(())
-    })
+    database.read(|connection| validate_receipt_on(connection, manifest))
+}
+
+pub(crate) fn validate_receipt_on(
+    connection: &rusqlite::Connection,
+    manifest: &HistoryOwnershipManifest,
+) -> io::Result<()> {
+    let receipt = database::state::<SqliteInitializationReceipt>(
+        connection,
+        &receipt_key(manifest.redaction_profile()),
+    )?
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SQLite history activation receipt is missing; no legacy fallback is allowed",
+        )
+    })?;
+    if !receipt_matches(&receipt, manifest) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SQLite history activation receipt does not match ownership",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

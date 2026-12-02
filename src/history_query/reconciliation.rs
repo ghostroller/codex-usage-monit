@@ -18,7 +18,8 @@ use crate::logical_replica::{
 };
 use crate::project_mapping::ProjectMappingProjection;
 use crate::source_history::{
-    ActiveFactSet, SourceHistoryReadBudget, SourceHistoryStore, SourceSessionDigest, UsageEventFact,
+    ActiveFactSet, SourceHistoryReadBudget, SourceHistoryReader, SourceSessionDigest,
+    UsageEventFact,
 };
 use crate::source_identity::NodeId;
 use crate::source_model::ThreadId;
@@ -784,7 +785,7 @@ pub(super) fn build_source_bucket_indices(
 }
 
 pub(super) fn resolve_logical_replicas(
-    store: &SourceHistoryStore,
+    store: &SourceHistoryReader<'_>,
     slices: &mut [SourceSlice],
     evidence: &mut [SourceReplicaEvidence],
     project_mapping: &ProjectMappingProjection,

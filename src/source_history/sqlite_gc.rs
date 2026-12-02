@@ -369,8 +369,9 @@ fn collect_prepared_unit(
     let clock_key = database.namespace(&store.profile_directory().join(RETENTION_CLOCK_FILE))?;
     // Preparation metadata shares one read snapshot. Scanning and publication
     // keep their separate boundaries, including the commit-time state CAS.
-    let (sources, expected, expected_clock) = database.read(|connection| {
-        let sources = store.list_source_metadata()?;
+    let (sources, expected, expected_clock) = store.read_snapshot(|reader| {
+        let connection = reader.connection;
+        let sources = reader.list_source_metadata()?;
         let expected =
             sqlite_state_bounded::<Progress>(connection, key, MAX_METADATA_FILE_BYTES, None)?;
         let expected_clock = sqlite_state_bounded::<RetentionClockEnvelope>(
@@ -593,14 +594,16 @@ fn collect_prepared_unit(
             .min_by(|left, right| left.0.cmp(&right.0));
         if let Some((label, source, redaction)) = next {
             progress.working_source = Some(label.clone());
-            evidence = Some(session_evidence::prepare_gc_evidence_unit(
-                store,
-                source.source_id(),
-                redaction,
-                progress.cutoff,
-                progress.trusted_at,
-                budget,
-            )?);
+            evidence = Some(store.read_snapshot(|reader| {
+                session_evidence::prepare_gc_evidence_unit(
+                    reader,
+                    source.source_id(),
+                    redaction,
+                    progress.cutoff,
+                    progress.trusted_at,
+                    budget,
+                )
+            })?);
             source_context = Some((label, source, redaction));
         }
     }
@@ -728,6 +731,9 @@ mod tests {
                 .quota_points,
             vec![point],
         );
+        assert_eq!(io.rejected_reentries, 0);
+        assert_eq!(io.calls, 2);
+        assert_eq!(io.write_connection_opens, 1);
         assert_eq!(
             io.connection_opens, 2,
             "one preparation snapshot plus one initial retention-anchor scan",

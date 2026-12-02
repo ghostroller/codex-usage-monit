@@ -5,8 +5,8 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    HistoryProfileId, RedactionProfile, SourceHistoryStore, SourceHistoryWriter, SourceKind,
-    SourceMetadata, encode_pretty_bounded, invalid_data,
+    HistoryProfileId, RedactionProfile, SourceHistoryReader, SourceHistoryStore,
+    SourceHistoryWriter, SourceKind, SourceMetadata, encode_pretty_bounded, invalid_data,
 };
 use crate::remote_protocol::{
     ProtocolRevisions, RemoteLiveSnapshot, RemoteLiveState, RemoteProjectDescriptor,
@@ -140,8 +140,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
         warning_codes: &[String],
     ) -> io::Result<()> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.record_remote_live_state_unfenced(
+        self.transaction_fenced(|store, connection| {
+            store.record_remote_live_state_on(
+                connection,
                 source_generation,
                 revisions,
                 redaction_profile,
@@ -183,43 +184,51 @@ impl SourceHistoryStore {
         &self,
         source_id: &NodeId,
     ) -> io::Result<Option<SourceRemoteLiveSnapshot>> {
-        self.with_source_metadata_shared(source_id, |metadata| {
-            if metadata.kind() != SourceKind::Ssh {
-                return Ok(None);
-            }
-            let profile = metadata.aggregate_redaction_profile();
-            let path = self.remote_live_path(source_id, profile);
-            let database = self.sqlite_database();
-            let stored = database.read(|connection| {
-                super::database::state(connection, &database.namespace(&path)?)
-            })?;
-            let Some(stored): Option<StoredRemoteLiveSnapshot> = stored else {
-                return Ok(None);
-            };
-            stored.validate(&self.profile_id, source_id, profile)?;
-            Ok(Some(stored.into_public(metadata.clone())))
+        self.read_snapshot(|reader| {
+            let metadata = self.sqlite_source_metadata(reader.connection, source_id, None)?;
+            self.remote_live_state_on(reader.connection, metadata)
         })
     }
 
-    pub fn load_included_remote_live_states(&self) -> io::Result<Vec<SourceRemoteLiveSnapshot>> {
-        let mut states = Vec::new();
-        for metadata in self.list_source_metadata()? {
-            if metadata.kind() != SourceKind::Ssh || !metadata.include_in_aggregates() {
-                continue;
-            }
-            if let Some(state) = self.load_remote_live_state(metadata.source_id())?
-                && state.source.include_in_aggregates()
-            {
-                states.push(state);
-            }
+    fn remote_live_state_on(
+        &self,
+        connection: &rusqlite::Connection,
+        metadata: SourceMetadata,
+    ) -> io::Result<Option<SourceRemoteLiveSnapshot>> {
+        if metadata.kind() != SourceKind::Ssh {
+            return Ok(None);
         }
-        states.sort_by(|left, right| {
-            left.source
-                .source_id()
-                .as_str()
-                .cmp(right.source.source_id().as_str())
-        });
-        Ok(states)
+        let source_id = metadata.source_id();
+        let profile = metadata.aggregate_redaction_profile();
+        let path = self.remote_live_path(source_id, profile);
+        let key = self.sqlite_database().namespace(&path)?;
+        let Some(stored): Option<StoredRemoteLiveSnapshot> =
+            super::database::state(connection, &key)?
+        else {
+            return Ok(None);
+        };
+        stored.validate(&self.profile_id, source_id, profile)?;
+        Ok(Some(stored.into_public(metadata)))
+    }
+
+    pub fn load_included_remote_live_states(&self) -> io::Result<Vec<SourceRemoteLiveSnapshot>> {
+        self.sqlite_database()
+            .read_if_exists(|connection| {
+                let reader = SourceHistoryReader {
+                    store: self,
+                    connection,
+                };
+                let mut states = Vec::new();
+                for metadata in reader.list_source_metadata()? {
+                    if metadata.include_in_aggregates()
+                        && let Some(state) = self.remote_live_state_on(connection, metadata)?
+                    {
+                        states.push(state);
+                    }
+                }
+                Ok(states)
+            })
+            .map(Option::unwrap_or_default)
     }
 
     pub(super) fn remote_live_path(
@@ -233,8 +242,9 @@ impl SourceHistoryStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_remote_live_state_unfenced(
+    pub(crate) fn record_remote_live_state_on(
         &self,
+        connection: &rusqlite::Connection,
         source_generation: &SourceGeneration,
         revisions: &ProtocolRevisions,
         redaction_profile: RedactionProfile,
@@ -338,30 +348,63 @@ impl SourceHistoryStore {
         let path = self.remote_live_path(source_id, redaction_profile);
         let database = self.sqlite_database();
 
-        database.write(|connection| {
-            let metadata = self.load_source_metadata(source_id)?;
-            if metadata.kind() != SourceKind::Ssh
-                || metadata.aggregate_redaction_profile() != redaction_profile
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "remote live publication raced a source profile change",
-                ));
-            }
-            let key = database.namespace(&path)?;
-            let existing: Option<StoredRemoteLiveSnapshot> =
-                super::database::state(connection, &key)?;
-            let stored = merge(existing.clone())?;
-            encode_pretty_bounded(&stored, REMOTE_LIVE_MAX_BYTES)?;
-            if existing.as_ref() != Some(&stored) {
-                super::database::set_state(connection, &key, &stored)?;
-                self.advance_remote_history_projection_revision(
-                    connection,
-                    source_id,
-                    redaction_profile,
-                )?;
-            }
-            Ok(())
+        let metadata = self.sqlite_source_metadata(connection, source_id, None)?;
+        if metadata.kind() != SourceKind::Ssh
+            || metadata.aggregate_redaction_profile() != redaction_profile
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "remote live publication raced a source profile change",
+            ));
+        }
+        let key = database.namespace(&path)?;
+        let existing: Option<StoredRemoteLiveSnapshot> = super::database::state(connection, &key)?;
+        let stored = merge(existing.clone())?;
+        encode_pretty_bounded(&stored, REMOTE_LIVE_MAX_BYTES)?;
+        if existing.as_ref() != Some(&stored) {
+            super::database::set_state(connection, &key, &stored)?;
+            self.advance_remote_history_projection_revision(
+                connection,
+                source_id,
+                redaction_profile,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_remote_live_state_unfenced(
+        &self,
+        source_generation: &SourceGeneration,
+        revisions: &ProtocolRevisions,
+        redaction_profile: RedactionProfile,
+        journal_generation: NonZeroU64,
+        allow_journal_replacement: bool,
+        live: &RemoteLiveState,
+        project_descriptors: &[RemoteProjectDescriptor],
+        remote_observed_at: UtcTimestamp,
+        received_at: UtcTimestamp,
+        range_complete: bool,
+        partial_reasons: &[String],
+        warning_codes: &[String],
+    ) -> io::Result<()> {
+        self.sqlite_database().write(|connection| {
+            self.record_remote_live_state_on(
+                connection,
+                source_generation,
+                revisions,
+                redaction_profile,
+                journal_generation,
+                allow_journal_replacement,
+                live,
+                project_descriptors,
+                remote_observed_at,
+                received_at,
+                range_complete,
+                partial_reasons,
+                warning_codes,
+            )
         })
     }
 }

@@ -194,10 +194,10 @@ pub(super) fn ensure_sql_fact_cap_for_test(
 }
 
 impl SourceHistoryStore {
-    pub(super) fn sqlite_record_digest_changes(
+    pub(in crate::source_history) fn sqlite_record_digest_changes(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
-        redaction: RedactionProfile,
         directory: &Path,
         records: &[SourceSessionDigestRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
@@ -206,54 +206,50 @@ impl SourceHistoryStore {
         if additions.is_empty() {
             return Ok(SourceHistoryWriteReport::default());
         }
-        database.write(|connection| {
-            let namespace = database.namespace(directory)?;
-            let mut report = SourceHistoryWriteReport::default();
-            for (_, additions) in additions {
-                let mut changed = false;
-                for incoming in additions {
-                    let key = sqlite_record_key(&(incoming.thread_id(), incoming.range_start()))?;
-                    let mut existing =
-                        sqlite_record::<SourceSessionDigestRecord>(connection, &namespace, &key)?
-                            .into_iter()
-                            .collect::<Vec<_>>();
-                    group_digest_records_by_day(source_id, &existing)?;
-                    if existing.iter().any(|record| {
-                        record.thread_id() != incoming.thread_id()
-                            || record.range_start() != incoming.range_start()
-                    }) {
-                        return Err(invalid_data(
-                            "session digest database key does not match its record",
-                        ));
-                    }
-                    let mut index = digest_record_index(&existing)?;
-                    if apply_digest_record(&mut existing, &mut index, incoming)? {
-                        let record = &existing[0];
-                        database::put_record(
-                            connection,
-                            &namespace,
-                            &key,
-                            record.retention_through().timestamp_millis(),
-                            record,
-                        )?;
-                        changed = true;
-                    }
+        let namespace = database.namespace(directory)?;
+        let mut report = SourceHistoryWriteReport::default();
+        for (_, additions) in additions {
+            let mut changed = false;
+            for incoming in additions {
+                let key = sqlite_record_key(&(incoming.thread_id(), incoming.range_start()))?;
+                let mut existing =
+                    sqlite_record::<SourceSessionDigestRecord>(connection, &namespace, &key)?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                group_digest_records_by_day(source_id, &existing)?;
+                if existing.iter().any(|record| {
+                    record.thread_id() != incoming.thread_id()
+                        || record.range_start() != incoming.range_start()
+                }) {
+                    return Err(invalid_data(
+                        "session digest database key does not match its record",
+                    ));
                 }
-                if changed {
-                    report.shards_written += 1;
-                } else {
-                    report.shards_skipped += 1;
+                let mut index = digest_record_index(&existing)?;
+                if apply_digest_record(&mut existing, &mut index, incoming)? {
+                    let record = &existing[0];
+                    database::put_record(
+                        connection,
+                        &namespace,
+                        &key,
+                        record.retention_through().timestamp_millis(),
+                        record,
+                    )?;
+                    changed = true;
                 }
             }
-            // The namespace carries the privacy profile; digests themselves
-            // retain source-scoped opaque project identities in both profiles.
-            let _ = redaction;
-            Ok(report)
-        })
+            if changed {
+                report.shards_written += 1;
+            } else {
+                report.shards_skipped += 1;
+            }
+        }
+        Ok(report)
     }
 
-    pub(super) fn sqlite_load_digest_records(
+    pub(in crate::source_history) fn sqlite_digest_records(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         since: UtcTimestamp,
         directory: &Path,
@@ -261,27 +257,23 @@ impl SourceHistoryStore {
     ) -> io::Result<Vec<SourceSessionDigestRecord>> {
         let database = self.sqlite_database();
 
-        database
-            .read_if_exists(|connection| {
-                let namespace = database.namespace(directory)?;
-                let values = database::records::<SourceSessionDigestRecord>(
-                    connection,
-                    &namespace,
-                    since.timestamp_millis(),
-                    budget,
-                )?;
-                group_digest_records_by_day(source_id, &values)?;
-                let mut records = Vec::new();
-                let mut index = HashMap::new();
-                for record in values {
-                    if digest_record_intersects_since(&record, since) {
-                        apply_digest_record(&mut records, &mut index, record)?;
-                    }
-                }
-                sort_digest_records(&mut records);
-                Ok(records)
-            })
-            .map(|value| value.unwrap_or_default())
+        let namespace = database.namespace(directory)?;
+        let values = database::records::<SourceSessionDigestRecord>(
+            connection,
+            &namespace,
+            since.timestamp_millis(),
+            budget,
+        )?;
+        group_digest_records_by_day(source_id, &values)?;
+        let mut records = Vec::new();
+        let mut index = HashMap::new();
+        for record in values {
+            if digest_record_intersects_since(&record, since) {
+                apply_digest_record(&mut records, &mut index, record)?;
+            }
+        }
+        sort_digest_records(&mut records);
+        Ok(records)
     }
 
     pub(super) fn sqlite_read_fact_manifest(
@@ -363,39 +355,45 @@ impl SourceHistoryStore {
         thread_id: &ThreadId,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Option<ActiveFactSet>> {
-        let database = self.sqlite_database();
-        database.read(|connection| {
-            let source = self.sqlite_source_metadata(connection, source_id, Some(budget))?;
-            let replica = SessionReplicaKey::new(source_id.clone(), thread_id.clone());
-            let shard_key = ThreadShardKey::from_replica(&replica);
-            let Some(manifest) = self.sqlite_read_fact_manifest(
-                connection,
-                source_id,
-                redaction,
-                &replica,
-                &shard_key,
-                Some(budget),
-            )?
-            else {
-                return Ok(None);
-            };
-            validate_fact_remote_binding(
-                source.kind(),
-                source_id,
-                manifest.remote_binding.as_ref(),
-            )?;
-            let records = self
-                .sqlite_read_fact_generation(connection, source_id, redaction, &manifest, budget)?;
-            Ok(Some(ActiveFactSet {
-                replica,
-                redaction_profile: redaction,
-                version: manifest.version(),
-                cursor: manifest.cursor,
-                remote_binding: manifest.remote_binding.clone(),
-                activated_at: manifest.activated_at,
-                records,
-            }))
+        self.sqlite_database().read(|connection| {
+            self.sqlite_load_active_fact_set_on(connection, source_id, redaction, thread_id, budget)
         })
+    }
+
+    pub(in crate::source_history) fn sqlite_load_active_fact_set_on(
+        &self,
+        connection: &rusqlite::Connection,
+        source_id: &NodeId,
+        redaction: RedactionProfile,
+        thread_id: &ThreadId,
+        budget: &mut SourceHistoryReadBudget,
+    ) -> io::Result<Option<ActiveFactSet>> {
+        let source = self.sqlite_source_metadata(connection, source_id, Some(budget))?;
+        let replica = SessionReplicaKey::new(source_id.clone(), thread_id.clone());
+        let shard_key = ThreadShardKey::from_replica(&replica);
+        let Some(manifest) = self.sqlite_read_fact_manifest(
+            connection,
+            source_id,
+            redaction,
+            &replica,
+            &shard_key,
+            Some(budget),
+        )?
+        else {
+            return Ok(None);
+        };
+        validate_fact_remote_binding(source.kind(), source_id, manifest.remote_binding.as_ref())?;
+        let records =
+            self.sqlite_read_fact_generation(connection, source_id, redaction, &manifest, budget)?;
+        Ok(Some(ActiveFactSet {
+            replica,
+            redaction_profile: redaction,
+            version: manifest.version(),
+            cursor: manifest.cursor,
+            remote_binding: manifest.remote_binding.clone(),
+            activated_at: manifest.activated_at,
+            records,
+        }))
     }
 
     pub(super) fn sqlite_stage_fact_batch(
@@ -879,8 +877,16 @@ pub(super) fn garbage_collect_session_evidence(
     for _ in 0..10_000 {
         let mut budget =
             crate::source_history::sqlite_gc::Budget::with_limits(4096, MAX_SHARD_FILE_BYTES);
-        let prepared =
-            prepare_gc_evidence_unit(store, source_id, redaction, cutoff, trusted_at, &mut budget)?;
+        let prepared = store.read_snapshot(|reader| {
+            prepare_gc_evidence_unit(
+                reader,
+                source_id,
+                redaction,
+                cutoff,
+                trusted_at,
+                &mut budget,
+            )
+        })?;
         let report = database.write(|connection| prepared.publish(store, &database, connection))?;
         pruned += report.pruned;
         changed |= report.visible_changed;

@@ -185,11 +185,12 @@ pub(crate) fn plan_local_quota_records(
     };
     // Deliberately read only the locally recorded SQLite account. A merged
     // source projection would echo imported remote observations.
-    let account = database.read(|_| {
-        crate::sqlite_history_initialization::validate_receipt(&database, &manifest)?;
-        let account = runtime
-            .source_history()
-            .load_account_since(observed_at - crate::time::Duration::days(35))?;
+    let account = runtime.source_history().read_snapshot(|reader| {
+        crate::sqlite_history_initialization::validate_receipt_on(reader.connection, &manifest)?;
+        let account = reader.load_account_since_with_budget(
+            observed_at - crate::time::Duration::days(35),
+            &mut crate::source_history::SourceHistoryReadBudget::for_query(),
+        )?;
         if runtime.ownership().load_manifest()?
             != OwnershipManifestStatus::Initialized(manifest.clone())
         {

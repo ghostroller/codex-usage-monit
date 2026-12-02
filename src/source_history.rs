@@ -30,6 +30,8 @@ mod session_evidence;
 mod sqlite_gc;
 pub use session_evidence::*;
 pub(crate) mod database;
+mod query_reader;
+pub(crate) use query_reader::SourceHistoryReader;
 mod remote_generation;
 pub use remote_generation::*;
 mod remote_live;
@@ -710,12 +712,12 @@ impl SourceHistoryWriter<'_, '_, '_> {
     /// reservation can remain a separately committed, nonreusable allocation.
     fn transaction_fenced<T>(
         &self,
-        operation: impl FnOnce(&SourceHistoryStore) -> io::Result<T>,
+        operation: impl FnOnce(&SourceHistoryStore, &rusqlite::Connection) -> io::Result<T>,
     ) -> io::Result<T> {
         let database = self.store.sqlite_database();
         self.validate()?;
-        database.write(|_| {
-            let result = operation(self.store);
+        database.write(|connection| {
+            let result = operation(self.store, connection);
             let fence = self.validate();
             match (result, fence) {
                 (_, Err(error)) => Err(error),
@@ -725,7 +727,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
     }
 
     pub fn save_source_metadata(&self, metadata: &SourceMetadata) -> io::Result<()> {
-        self.transaction_fenced(|store| store.save_source_metadata_unfenced(metadata))
+        self.transaction_fenced(|store, connection| {
+            store.sqlite_save_source_metadata(connection, metadata)
+        })
     }
 
     pub fn update_source_metadata<F>(
@@ -736,7 +740,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
     where
         F: FnOnce(&mut SourceMetadata) -> io::Result<()>,
     {
-        self.transaction_fenced(|store| store.update_source_metadata_unfenced(source_id, update))
+        self.transaction_fenced(|store, connection| {
+            store.sqlite_update_source_metadata(connection, source_id, update)
+        })
     }
 
     pub fn garbage_collect(&self, observed_at: UtcTimestamp) -> io::Result<SourceHistoryGcReport> {
@@ -769,8 +775,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
         let database = self.store.sqlite_database();
 
         let minimum_interval = gc_minimum_interval_duration(minimum_interval)?;
-        let due = self.transaction_fenced(|store| {
+        let due = self.transaction_fenced(|store, connection| {
             store.sqlite_schedule_gc_if_due(
+                connection,
                 &database,
                 observed_at,
                 minimum_interval,
@@ -796,7 +803,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         points: &[QuotaPoint],
     ) -> io::Result<SourceHistoryWriteReport> {
-        self.transaction_fenced(|store| store.record_account_points_unfenced(points))
+        self.transaction_fenced(|store, connection| {
+            store.sqlite_record_account_points(connection, points)
+        })
     }
 
     pub fn record_source_bucket_changes(
@@ -806,8 +815,8 @@ impl SourceHistoryWriter<'_, '_, '_> {
         records: &[SourceBucketRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.record_source_bucket_changes_unfenced(source_id, redaction_profile, records)
+        self.transaction_fenced(|store, connection| {
+            store.sqlite_record_source_buckets(connection, source_id, redaction_profile, records)
         })
     }
 
@@ -818,8 +827,8 @@ impl SourceHistoryWriter<'_, '_, '_> {
         records: &[SourceWeeklyRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.record_source_weekly_changes_unfenced(source_id, redaction_profile, records)
+        self.transaction_fenced(|store, connection| {
+            store.sqlite_record_weekly_changes(connection, source_id, redaction_profile, records)
         })
     }
 
@@ -830,12 +839,8 @@ impl SourceHistoryWriter<'_, '_, '_> {
         records: &[SourceSessionDigestRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.record_source_session_digest_changes_unfenced(
-                source_id,
-                redaction_profile,
-                records,
-            )
+        self.transaction_fenced(|store, connection| {
+            store.sqlite_record_source_digests(connection, source_id, redaction_profile, records)
         })
     }
 
@@ -941,16 +946,17 @@ impl SourceHistoryWriter<'_, '_, '_> {
 impl SourceHistoryStore {
     /// Facts and their validated proof can change a logical-replica query
     /// without publishing another local observation or remote aggregate page.
+    #[cfg(test)]
     pub(crate) fn load_facts_projection_revision(&self) -> io::Result<u64> {
-        let database = self.sqlite_database();
-
-        database
+        self.sqlite_database()
             .read_if_exists(|connection| {
-                let key = database
-                    .namespace(&self.profile_directory().join(FACTS_QUERY_PUBLICATION_FILE))?;
-                Ok(database::state::<u64>(connection, &key)?.unwrap_or(0))
+                SourceHistoryReader {
+                    store: self,
+                    connection,
+                }
+                .load_facts_projection_revision()
             })
-            .map(|value| value.unwrap_or_default())
+            .map(Option::unwrap_or_default)
     }
 
     /// Called in the same transaction that changes query-visible facts/proof.
@@ -970,19 +976,17 @@ impl SourceHistoryStore {
 
     /// Changes only when a GC transaction actually removes persisted history.
     /// Unlike observation and remote-page stamps this also covers independent GC.
+    #[cfg(test)]
     pub(crate) fn load_history_gc_projection_revision(&self) -> io::Result<u64> {
-        let database = self.sqlite_database();
-
-        database
+        self.sqlite_database()
             .read_if_exists(|connection| {
-                let key = database.namespace(
-                    &self
-                        .profile_directory()
-                        .join(GARBAGE_COLLECTION_PUBLICATION_FILE),
-                )?;
-                Ok(database::state::<u64>(connection, &key)?.unwrap_or(0))
+                SourceHistoryReader {
+                    store: self,
+                    connection,
+                }
+                .load_history_gc_projection_revision()
             })
-            .map(|value| value.unwrap_or_default())
+            .map(Option::unwrap_or_default)
     }
 
     /// Binds the SQLite location without opening, creating or migrating the database.
@@ -1021,7 +1025,8 @@ impl SourceHistoryStore {
     // cannot compile against these unfenced conveniences.
     #[cfg(test)]
     pub(crate) fn save_source_metadata(&self, metadata: &SourceMetadata) -> io::Result<()> {
-        self.save_source_metadata_unfenced(metadata)
+        self.sqlite_database()
+            .write(|connection| self.sqlite_save_source_metadata(connection, metadata))
     }
 
     #[cfg(test)]
@@ -1033,7 +1038,8 @@ impl SourceHistoryStore {
     where
         F: FnOnce(&mut SourceMetadata) -> io::Result<()>,
     {
-        self.update_source_metadata_unfenced(source_id, update)
+        self.sqlite_database()
+            .write(|connection| self.sqlite_update_source_metadata(connection, source_id, update))
     }
 
     #[cfg(test)]
@@ -1055,12 +1061,15 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
     ) -> io::Result<Option<SourceHistoryGcReport>> {
         let database = self.sqlite_database();
-        if self.sqlite_schedule_gc_if_due(
-            &database,
-            observed_at,
-            gc_minimum_interval_duration(minimum_interval)?,
-            redaction_profile,
-        )? {
+        if database.write(|connection| {
+            self.sqlite_schedule_gc_if_due(
+                connection,
+                &database,
+                observed_at,
+                gc_minimum_interval_duration(minimum_interval)?,
+                redaction_profile,
+            )
+        })? {
             self.garbage_collect_unfenced(observed_at, std::slice::from_ref(&redaction_profile))
                 .map(Some)
         } else {
@@ -1073,7 +1082,14 @@ impl SourceHistoryStore {
         &self,
         points: &[QuotaPoint],
     ) -> io::Result<SourceHistoryWriteReport> {
-        self.record_account_points_unfenced(points)
+        for point in points {
+            validate_account_quota_point(point)?;
+        }
+        if points.is_empty() {
+            return Ok(SourceHistoryWriteReport::default());
+        }
+        self.sqlite_database()
+            .write(|connection| self.sqlite_record_account_points(connection, points))
     }
 
     #[cfg(test)]
@@ -1083,7 +1099,9 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         records: &[SourceBucketRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        self.record_source_bucket_changes_unfenced(source_id, redaction_profile, records)
+        self.sqlite_database().write(|connection| {
+            self.sqlite_record_source_buckets(connection, source_id, redaction_profile, records)
+        })
     }
 
     #[cfg(test)]
@@ -1093,7 +1111,9 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         records: &[SourceWeeklyRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        self.record_source_weekly_changes_unfenced(source_id, redaction_profile, records)
+        self.sqlite_database().write(|connection| {
+            self.sqlite_record_weekly_changes(connection, source_id, redaction_profile, records)
+        })
     }
 
     pub fn layout_root(&self) -> PathBuf {
@@ -1156,93 +1176,82 @@ impl SourceHistoryStore {
     /// idempotent, but replacing mutable fields through this whole-record API
     /// is rejected so two stale readers cannot silently overwrite each other.
     /// Use the fenced writer's update API for later changes.
-    fn save_source_metadata_unfenced(&self, metadata: &SourceMetadata) -> io::Result<()> {
+    fn sqlite_save_source_metadata(
+        &self,
+        connection: &rusqlite::Connection,
+        metadata: &SourceMetadata,
+    ) -> io::Result<()> {
         metadata.validate()?;
         let database = self.sqlite_database();
-
-        database.write(|connection| {
-            let directory = self.source_directory(metadata.source_id());
-            source_purge::reject_source_metadata_update_during_purge(
-                self,
-                &directory,
-                metadata.source_id(),
-            )?;
-            let key = database.namespace(&directory.join(SOURCE_METADATA_FILE))?;
-            if let Some(envelope) = sqlite_state_bounded::<SourceMetadataEnvelope>(
-                connection,
-                &key,
-                MAX_METADATA_FILE_BYTES,
-                None,
-            )? {
-                let existing =
-                    self.validate_sqlite_source_metadata(envelope, metadata.source_id())?;
-                if existing.kind != metadata.kind {
-                    return Err(invalid_data(
-                        "source kind cannot change for an existing source identity",
-                    ));
-                }
-                if existing == *metadata {
-                    return Ok(());
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "source metadata already exists; use update_source_metadata",
+        let directory = self.source_directory(metadata.source_id());
+        source_purge::reject_source_metadata_update_during_purge(
+            self,
+            connection,
+            metadata.source_id(),
+        )?;
+        let key = database.namespace(&directory.join(SOURCE_METADATA_FILE))?;
+        if let Some(envelope) = sqlite_state_bounded::<SourceMetadataEnvelope>(
+            connection,
+            &key,
+            MAX_METADATA_FILE_BYTES,
+            None,
+        )? {
+            let existing = self.validate_sqlite_source_metadata(envelope, metadata.source_id())?;
+            if existing.kind != metadata.kind {
+                return Err(invalid_data(
+                    "source kind cannot change for an existing source identity",
                 ));
             }
-            let envelope = SourceMetadataEnvelope::new(self.profile_id.clone(), metadata.clone());
-            encode_pretty_bounded(&envelope, MAX_METADATA_FILE_BYTES)?;
-            database::set_state(connection, &key, &envelope)
-        })
+            if existing == *metadata {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "source metadata already exists; use update_source_metadata",
+            ));
+        }
+        let envelope = SourceMetadataEnvelope::new(self.profile_id.clone(), metadata.clone());
+        encode_pretty_bounded(&envelope, MAX_METADATA_FILE_BYTES)?;
+        database::set_state(connection, &key, &envelope)
     }
 
-    /// Atomically reads, mutates, validates, and publishes one source
-    /// descriptor while holding its stable lock-file inode. This is the safe
-    /// API for independent UI/CLI updates to label, inclusion, or detach state.
-    fn update_source_metadata_unfenced<F>(
+    /// Updates one descriptor in the caller's write transaction, preserving concurrent policy changes.
+    fn sqlite_update_source_metadata<F>(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         update: F,
     ) -> io::Result<SourceMetadata>
     where
         F: FnOnce(&mut SourceMetadata) -> io::Result<()>,
     {
-        let database = self.sqlite_database();
-
-        database.write(|connection| {
-            let directory = self.source_directory(source_id);
-            source_purge::reject_source_metadata_update_during_purge(self, &directory, source_id)?;
-            let key = database.namespace(&directory.join(SOURCE_METADATA_FILE))?;
-            let envelope = sqlite_state_bounded::<SourceMetadataEnvelope>(
-                connection,
-                &key,
-                MAX_METADATA_FILE_BYTES,
-                None,
-            )?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "source metadata is missing"))?;
-            let mut metadata = self.validate_sqlite_source_metadata(envelope, source_id)?;
-            let previous = metadata.clone();
-            update(&mut metadata)?;
-            metadata.validate()?;
-            if metadata.source_id != previous.source_id || metadata.kind != previous.kind {
-                return Err(invalid_data(
-                    "source identity and kind are immutable metadata fields",
-                ));
-            }
-            if metadata != previous {
-                let envelope =
-                    SourceMetadataEnvelope::new(self.profile_id.clone(), metadata.clone());
-                encode_pretty_bounded(&envelope, MAX_METADATA_FILE_BYTES)?;
-                database::set_state(connection, &key, &envelope)?;
-            }
-            Ok(metadata)
-        })
+        source_purge::reject_source_metadata_update_during_purge(self, connection, source_id)?;
+        let mut metadata = self.sqlite_source_metadata(connection, source_id, None)?;
+        let previous = metadata.clone();
+        update(&mut metadata)?;
+        metadata.validate()?;
+        if metadata.source_id != previous.source_id || metadata.kind != previous.kind {
+            return Err(invalid_data(
+                "source identity and kind are immutable metadata fields",
+            ));
+        }
+        if metadata != previous {
+            let envelope = SourceMetadataEnvelope::new(self.profile_id.clone(), metadata.clone());
+            encode_pretty_bounded(&envelope, MAX_METADATA_FILE_BYTES)?;
+            let key = self
+                .sqlite_database()
+                .namespace(&self.source_directory(source_id).join(SOURCE_METADATA_FILE))?;
+            database::set_state(connection, &key, &envelope)?;
+        }
+        Ok(metadata)
     }
 
     pub fn load_source_metadata(&self, source_id: &NodeId) -> io::Result<SourceMetadata> {
-        self.with_source_metadata_shared(source_id, |metadata| Ok(metadata.clone()))
+        self.sqlite_database()
+            .read(|connection| self.sqlite_source_metadata(connection, source_id, None))
     }
 
-    fn sqlite_source_metadata(
+    pub(crate) fn sqlite_source_metadata(
         &self,
         connection: &rusqlite::Connection,
         source_id: &NodeId,
@@ -1261,61 +1270,19 @@ impl SourceHistoryStore {
         self.validate_sqlite_source_metadata(envelope, source_id)
     }
 
-    /// Holds the stable source lock across a metadata-dependent read.
-    ///
-    /// Privacy namespace retirement takes the same lock exclusively before it
-    /// publishes a new aggregate profile and moves the old profile out of the
-    /// live namespace. Keeping this guard for the complete read prevents a
-    /// query that already selected the old profile from losing its files
-    /// halfway through the operation.
-    pub(super) fn with_source_metadata_shared<T>(
-        &self,
-        source_id: &NodeId,
-        operation: impl FnOnce(&SourceMetadata) -> io::Result<T>,
-    ) -> io::Result<T> {
-        self.sqlite_database().read(|connection| {
-            operation(&self.sqlite_source_metadata(connection, source_id, None)?)
-        })
-    }
-
     /// Enumerates only registered, strictly validated source descriptors.
     /// A malformed `node-*` entry or a valid node ID with the wrong file type
     /// fails closed; unrelated files/directories are ignored.
     pub fn list_source_metadata(&self) -> io::Result<Vec<SourceMetadata>> {
-        let database = self.sqlite_database();
-
-        database.read_if_exists(|connection| {
-                let prefix = format!("{}/", database.namespace(&self.sources_directory())?);
-                let mut sources = Vec::new();
-                let mut statement = connection.prepare("SELECT state_key,payload FROM history_state WHERE state_key>=?1 AND state_key<?2 AND substr(state_key,-12)='/source.json' ORDER BY state_key").map_err(database::sql_error)?;
-                let mut rows = statement.query(rusqlite::params![&prefix, database::prefix_end(&prefix)]).map_err(database::sql_error)?;
-                while let Some(row) = rows.next().map_err(database::sql_error)? {
-                    let key = row.get_ref(0).map_err(database::sql_error)?.as_str().map_err(|error| invalid_data(error.to_string()))?;
-                    let Some(relative) = key
-                        .strip_prefix(&prefix)
-                        .and_then(|value| value.strip_suffix("/source.json"))
-                    else {
-                        continue;
-                    };
-                    if relative.contains('/') {
-                        continue;
-                    }
-                    let source_id = relative
-                        .parse::<NodeId>()
-                        .map_err(|error| invalid_data(error.to_string()))?;
-                    if sources.len() >= MAX_HISTORY_QUERY_SOURCES {
-                        return Err(history_query_budget_exceeded("sources"));
-                    }
-                    let bytes = row.get_ref(1).map_err(database::sql_error)?.as_blob().map_err(|error| invalid_data(error.to_string()))?;
-                    if bytes.len() as u64 > MAX_METADATA_FILE_BYTES { return Err(invalid_data("source metadata exceeds its size budget")); }
-                    let envelope: SourceMetadataEnvelope = serde_json::from_slice(bytes).map_err(|error| invalid_data(error.to_string()))?;
-                    sources.push(self.validate_sqlite_source_metadata(envelope, &source_id)?);
+        self.sqlite_database()
+            .read_if_exists(|connection| {
+                SourceHistoryReader {
+                    store: self,
+                    connection,
                 }
-                sources.sort_by(|left, right| {
-                    left.source_id().as_str().cmp(right.source_id().as_str())
-                });
-                Ok(sources)
-            }).map(|value| value.unwrap_or_default())
+                .list_source_metadata()
+            })
+            .map(Option::unwrap_or_default)
     }
 
     /// Loads each included source into a separate result. Detached sources
@@ -1394,57 +1361,20 @@ impl SourceHistoryStore {
         ))
     }
 
-    pub(crate) fn record_account_points_unfenced(
+    fn sqlite_record_source_buckets(
         &self,
-        points: &[QuotaPoint],
-    ) -> io::Result<SourceHistoryWriteReport> {
-        let database = self.sqlite_database();
-
-        self.sqlite_record_account_points(&database, points)
-    }
-
-    fn record_source_bucket_changes_unfenced(
-        &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
-        redaction_profile: RedactionProfile,
+        redaction: RedactionProfile,
         records: &[SourceBucketRecord],
     ) -> io::Result<SourceHistoryWriteReport> {
-        // An explicit source descriptor is the durable authority for source
-        // policy. Refuse to create orphan usage records.
-        let database = self.sqlite_database();
-
-        database.write(|_| {
-            self.load_source_metadata(source_id)?;
-            self.record_source_bucket_changes_in_directory_unfenced(
-                source_id,
-                redaction_profile,
-                &self.source_buckets_directory(source_id, redaction_profile),
-                records,
-            )
-        })
-    }
-
-    pub(super) fn record_source_bucket_changes_in_directory_unfenced(
-        &self,
-        _source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        directory: &Path,
-        records: &[SourceBucketRecord],
-    ) -> io::Result<SourceHistoryWriteReport> {
-        let database = self.sqlite_database();
-
-        self.sqlite_record_bucket_changes(&database, redaction_profile, directory, records)
-    }
-
-    fn record_source_weekly_changes_unfenced(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        records: &[SourceWeeklyRecord],
-    ) -> io::Result<SourceHistoryWriteReport> {
-        let database = self.sqlite_database();
-
-        self.sqlite_record_weekly_changes(&database, source_id, redaction_profile, records)
+        self.sqlite_source_metadata(connection, source_id, None)?;
+        self.sqlite_record_bucket_changes(
+            connection,
+            redaction,
+            &self.source_buckets_directory(source_id, redaction),
+            records,
+        )
     }
 
     pub fn load_account_since(&self, since: UtcTimestamp) -> io::Result<AccountHistoryData> {
@@ -1457,36 +1387,42 @@ impl SourceHistoryStore {
         since: UtcTimestamp,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<AccountHistoryData> {
-        let database = self.sqlite_database();
+        self.sqlite_database()
+            .read_if_exists(|connection| self.sqlite_account_since(connection, since, budget))
+            .map(|v| v.unwrap_or_default())
+    }
 
-        database
-            .read_if_exists(|connection| {
-                let namespace = database.namespace(&self.account_directory())?;
-                let values = database::records::<QuotaPoint>(
-                    connection,
-                    &namespace,
-                    since.timestamp_millis(),
-                    budget,
-                )?;
-                let mut points = Vec::new();
-                let mut index = HashMap::new();
-                for point in values {
-                    validate_account_quota_point(&point)?;
-                    if point.observed_at >= since {
-                        apply_account_quota_point(&mut points, &mut index, point)?;
-                    }
-                }
-                points.sort_by(|left, right| {
-                    left.observed_at
-                        .cmp(&right.observed_at)
-                        .then_with(|| left.duration_mins.cmp(&right.duration_mins))
-                        .then_with(|| left.resets_at.cmp(&right.resets_at))
-                });
-                Ok(AccountHistoryData {
-                    quota_points: points,
-                })
-            })
-            .map(|value| value.unwrap_or_default())
+    fn sqlite_account_since(
+        &self,
+        connection: &rusqlite::Connection,
+        since: UtcTimestamp,
+        budget: &mut SourceHistoryReadBudget,
+    ) -> io::Result<AccountHistoryData> {
+        let database = self.sqlite_database();
+        let namespace = database.namespace(&self.account_directory())?;
+        let values = database::records::<QuotaPoint>(
+            connection,
+            &namespace,
+            since.timestamp_millis(),
+            budget,
+        )?;
+        let mut points = Vec::new();
+        let mut index = HashMap::new();
+        for point in values {
+            validate_account_quota_point(&point)?;
+            if point.observed_at >= since {
+                apply_account_quota_point(&mut points, &mut index, point)?;
+            }
+        }
+        points.sort_by(|left, right| {
+            left.observed_at
+                .cmp(&right.observed_at)
+                .then_with(|| left.duration_mins.cmp(&right.duration_mins))
+                .then_with(|| left.resets_at.cmp(&right.resets_at))
+        });
+        Ok(AccountHistoryData {
+            quota_points: points,
+        })
     }
 
     /// Loads exactly one source and redaction namespace. This deliberately
@@ -1524,117 +1460,72 @@ impl SourceHistoryStore {
         since: UtcTimestamp,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<SourceHistoryRecordsData> {
-        self.with_source_metadata_shared(source_id, |source| {
-            let records = if source.kind() == SourceKind::Ssh {
-                self.with_active_remote_history_generation(
-                    source_id,
-                    redaction_profile,
-                    |generation_directory| {
-                        let Some(generation_directory) = generation_directory else {
-                            return Ok(Vec::new());
-                        };
-                        self.load_source_bucket_records_from_directory_with_budget(
-                            source_id,
-                            redaction_profile,
-                            since,
-                            &generation_directory.join(BUCKETS_DIRECTORY),
-                            budget,
-                        )
-                    },
-                )?
-            } else {
-                self.load_source_bucket_records_from_directory_with_budget(
-                    source_id,
-                    redaction_profile,
-                    since,
-                    &self.source_buckets_directory(source_id, redaction_profile),
-                    budget,
-                )?
-            };
-            Ok(SourceHistoryRecordsData {
-                source: source.clone(),
-                redaction_profile,
-                records,
-                weekly_records: self.load_source_weekly_records_since_with_budget(
-                    source_id,
-                    redaction_profile,
-                    since,
-                    budget,
-                )?,
-            })
+        self.read_snapshot(|reader| {
+            reader.source_records_since(source_id, redaction_profile, since, budget)
         })
     }
 
-    pub(super) fn load_source_bucket_records_from_directory_with_budget(
+    fn sqlite_bucket_records(
         &self,
-        _source_id: &NodeId,
+        connection: &rusqlite::Connection,
         redaction_profile: RedactionProfile,
         since: UtcTimestamp,
         directory: &Path,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<SourceBucketRecord>> {
         let database = self.sqlite_database();
-
-        database
-            .read_if_exists(|connection| {
-                let namespace = database.namespace(directory)?;
-                let floor = since
-                    .checked_sub_signed(Duration::seconds(SOURCE_BUCKET_SECONDS))
-                    .unwrap_or(UtcTimestamp::MIN);
-                let values = database::records::<SourceBucketRecord>(
-                    connection,
-                    &namespace,
-                    floor.timestamp_millis(),
-                    budget,
-                )?;
-                let mut records = Vec::new();
-                let mut index = HashMap::new();
-                for record in values {
-                    record.validate()?;
-                    if source_record_intersects_since(&record, since) {
-                        apply_source_bucket_record(&mut records, &mut index, record)?;
-                    }
-                }
-                if redaction_profile == RedactionProfile::Redacted {
-                    redact_source_records(&mut records);
-                }
-                records.sort_by_key(|record| record.starts_at);
-                Ok(records)
-            })
-            .map(|value| value.unwrap_or_default())
+        let namespace = database.namespace(directory)?;
+        let floor = since
+            .checked_sub_signed(Duration::seconds(SOURCE_BUCKET_SECONDS))
+            .unwrap_or(UtcTimestamp::MIN);
+        let values = database::records::<SourceBucketRecord>(
+            connection,
+            &namespace,
+            floor.timestamp_millis(),
+            budget,
+        )?;
+        let mut records = Vec::new();
+        let mut index = HashMap::new();
+        for record in values {
+            record.validate()?;
+            if source_record_intersects_since(&record, since) {
+                apply_source_bucket_record(&mut records, &mut index, record)?;
+            }
+        }
+        if redaction_profile == RedactionProfile::Redacted {
+            redact_source_records(&mut records);
+        }
+        records.sort_by_key(|record| record.starts_at);
+        Ok(records)
     }
 
-    fn load_source_weekly_records_since_with_budget(
+    fn sqlite_weekly_records(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         redaction_profile: RedactionProfile,
         since: UtcTimestamp,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<SourceWeeklyRecord>> {
         let database = self.sqlite_database();
-
-        database
-            .read_if_exists(|connection| {
-                let namespace = database
-                    .namespace(&self.source_weekly_directory(source_id, redaction_profile))?;
-                let values = database::records::<SourceWeeklyRecord>(
-                    connection,
-                    &namespace,
-                    since.timestamp_millis(),
-                    budget,
-                )?;
-                let mut records = Vec::new();
-                let mut index = HashMap::new();
-                for record in values {
-                    record.validate()?;
-                    if record.observed_at >= since {
-                        apply_source_weekly_record(&mut records, &mut index, record)?;
-                    }
-                }
-                records.sort_by_key(|record| (record.observed_at, record.resets_at));
-                Ok(records)
-            })
-            .map(|value| value.unwrap_or_default())
+        let namespace =
+            database.namespace(&self.source_weekly_directory(source_id, redaction_profile))?;
+        let values = database::records::<SourceWeeklyRecord>(
+            connection,
+            &namespace,
+            since.timestamp_millis(),
+            budget,
+        )?;
+        let mut records = Vec::new();
+        let mut index = HashMap::new();
+        for record in values {
+            record.validate()?;
+            if record.observed_at >= since {
+                apply_source_weekly_record(&mut records, &mut index, record)?;
+            }
+        }
+        records.sort_by_key(|record| (record.observed_at, record.resets_at));
+        Ok(records)
     }
 
     /// Projects source-scoped revision records into live buckets. Tombstones
@@ -1694,41 +1585,37 @@ impl SourceHistoryStore {
 impl SourceHistoryStore {
     fn sqlite_schedule_gc_if_due(
         &self,
+        connection: &rusqlite::Connection,
         database: &database::HistoryDatabase,
         observed_at: UtcTimestamp,
         minimum_interval: Duration,
         redaction_profile: RedactionProfile,
     ) -> io::Result<bool> {
-        database.write(|connection| {
-            if sqlite_gc::has_pending(connection, database, self, redaction_profile)? {
-                return Ok(true);
+        if sqlite_gc::has_pending(connection, database, self, redaction_profile)? {
+            return Ok(true);
+        }
+        let key = database.namespace(
+            &self
+                .profile_directory()
+                .join(redaction_profile.directory_name())
+                .join(GARBAGE_COLLECTION_SCHEDULE_FILE),
+        )?;
+        if let Some(schedule) = sqlite_state_bounded::<GarbageCollectionSchedule>(
+            connection,
+            &key,
+            MAX_METADATA_FILE_BYTES,
+            None,
+        )? {
+            schedule.validate(&self.profile_id, redaction_profile)?;
+            let elapsed = observed_at.signed_duration_since(schedule.last_attempted_at);
+            if elapsed >= Duration::zero() && elapsed < minimum_interval {
+                return Ok(false);
             }
-            let key = database.namespace(
-                &self
-                    .profile_directory()
-                    .join(redaction_profile.directory_name())
-                    .join(GARBAGE_COLLECTION_SCHEDULE_FILE),
-            )?;
-            if let Some(schedule) = sqlite_state_bounded::<GarbageCollectionSchedule>(
-                connection,
-                &key,
-                MAX_METADATA_FILE_BYTES,
-                None,
-            )? {
-                schedule.validate(&self.profile_id, redaction_profile)?;
-                let elapsed = observed_at.signed_duration_since(schedule.last_attempted_at);
-                if elapsed >= Duration::zero() && elapsed < minimum_interval {
-                    return Ok(false);
-                }
-            }
-            let schedule = GarbageCollectionSchedule::new(
-                self.profile_id.clone(),
-                redaction_profile,
-                observed_at,
-            );
-            database::set_state(connection, &key, &schedule)?;
-            Ok(true)
-        })
+        }
+        let schedule =
+            GarbageCollectionSchedule::new(self.profile_id.clone(), redaction_profile, observed_at);
+        database::set_state(connection, &key, &schedule)?;
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -1739,6 +1626,59 @@ impl SourceHistoryStore {
         redactions: &[RedactionProfile],
     ) -> io::Result<SourceHistoryGcReport> {
         sqlite_gc::collect_unit(self, observed_at, redactions, || Ok(()))
+    }
+}
+
+impl SourceHistoryReader<'_> {
+    fn active_usage_directory(
+        &self,
+        source: &SourceMetadata,
+        redaction: RedactionProfile,
+    ) -> io::Result<Option<PathBuf>> {
+        match source.kind() {
+            SourceKind::Local => Ok(Some(
+                self.store
+                    .source_directory(source.source_id())
+                    .join(redaction.directory_name()),
+            )),
+            SourceKind::Ssh => Ok(self
+                .active_remote_generation(source.source_id(), redaction)?
+                .map(|(_, directory)| directory)),
+        }
+    }
+
+    fn source_records_since(
+        &self,
+        source_id: &NodeId,
+        redaction: RedactionProfile,
+        since: UtcTimestamp,
+        budget: &mut SourceHistoryReadBudget,
+    ) -> io::Result<SourceHistoryRecordsData> {
+        let source = self
+            .store
+            .sqlite_source_metadata(self.connection, source_id, None)?;
+        let records = match self.active_usage_directory(&source, redaction)? {
+            Some(directory) => self.store.sqlite_bucket_records(
+                self.connection,
+                redaction,
+                since,
+                &directory.join(BUCKETS_DIRECTORY),
+                budget,
+            )?,
+            None => Vec::new(),
+        };
+        Ok(SourceHistoryRecordsData {
+            source,
+            redaction_profile: redaction,
+            records,
+            weekly_records: self.store.sqlite_weekly_records(
+                self.connection,
+                source_id,
+                redaction,
+                since,
+                budget,
+            )?,
+        })
     }
 }
 
@@ -1874,9 +1814,9 @@ impl SourceHistoryStore {
         Ok(envelope.source)
     }
 
-    fn sqlite_record_account_points(
+    pub(crate) fn sqlite_record_account_points(
         &self,
-        database: &database::HistoryDatabase,
+        connection: &rusqlite::Connection,
         points: &[QuotaPoint],
     ) -> io::Result<SourceHistoryWriteReport> {
         for point in points {
@@ -1885,72 +1825,67 @@ impl SourceHistoryStore {
         if points.is_empty() {
             return Ok(SourceHistoryWriteReport::default());
         }
-        database.write(|connection| {
-            let namespace = database.namespace(&self.account_directory())?;
-            let mut days = BTreeMap::<UtcDay, bool>::new();
-            for point in points {
-                let slot = point
-                    .observed_at
-                    .timestamp()
-                    .div_euclid(ACCOUNT_QUOTA_SAMPLE_SECONDS)
-                    * ACCOUNT_QUOTA_SAMPLE_SECONDS;
-                let mut budget = SourceHistoryReadBudget::for_query();
-                let mut existing = sqlite_records_between::<QuotaPoint>(
-                    connection,
-                    &namespace,
-                    slot.saturating_mul(1000),
-                    (slot + ACCOUNT_QUOTA_SAMPLE_SECONDS).saturating_mul(1000),
-                    &mut budget,
-                )?;
-                for value in &existing {
-                    validate_account_quota_point(value)?;
-                }
-                existing.sort_by(|left, right| {
-                    left.observed_at
-                        .cmp(&right.observed_at)
-                        .then_with(|| left.duration_mins.cmp(&right.duration_mins))
-                        .then_with(|| left.resets_at.cmp(&right.resets_at))
-                });
-                let previous = existing.clone();
-                let mut index = account_quota_point_index(&existing)?;
-                let changed = apply_account_quota_point(&mut existing, &mut index, point.clone())?;
-                *days.entry(point.observed_at.utc_date()).or_default() |= changed;
-                if changed {
-                    for old in &previous {
-                        if !existing
-                            .iter()
-                            .any(|value| sqlite_quota_key(value).ok() == sqlite_quota_key(old).ok())
-                        {
-                            database::delete_record(
-                                connection,
-                                &namespace,
-                                &sqlite_quota_key(old)?,
-                            )?;
-                        }
+        let database = self.sqlite_database();
+        let namespace = database.namespace(&self.account_directory())?;
+        let mut days = BTreeMap::<UtcDay, bool>::new();
+        for point in points {
+            let slot = point
+                .observed_at
+                .timestamp()
+                .div_euclid(ACCOUNT_QUOTA_SAMPLE_SECONDS)
+                * ACCOUNT_QUOTA_SAMPLE_SECONDS;
+            let mut budget = SourceHistoryReadBudget::for_query();
+            let mut existing = sqlite_records_between::<QuotaPoint>(
+                connection,
+                &namespace,
+                slot.saturating_mul(1000),
+                (slot + ACCOUNT_QUOTA_SAMPLE_SECONDS).saturating_mul(1000),
+                &mut budget,
+            )?;
+            for value in &existing {
+                validate_account_quota_point(value)?;
+            }
+            existing.sort_by(|left, right| {
+                left.observed_at
+                    .cmp(&right.observed_at)
+                    .then_with(|| left.duration_mins.cmp(&right.duration_mins))
+                    .then_with(|| left.resets_at.cmp(&right.resets_at))
+            });
+            let previous = existing.clone();
+            let mut index = account_quota_point_index(&existing)?;
+            let changed = apply_account_quota_point(&mut existing, &mut index, point.clone())?;
+            *days.entry(point.observed_at.utc_date()).or_default() |= changed;
+            if changed {
+                for old in &previous {
+                    if !existing
+                        .iter()
+                        .any(|value| sqlite_quota_key(value).ok() == sqlite_quota_key(old).ok())
+                    {
+                        database::delete_record(connection, &namespace, &sqlite_quota_key(old)?)?;
                     }
-                    for value in existing {
-                        if !previous.iter().any(|old| old == &value) {
-                            database::put_record(
-                                connection,
-                                &namespace,
-                                &sqlite_quota_key(&value)?,
-                                value.observed_at.timestamp_millis(),
-                                &value,
-                            )?;
-                        }
+                }
+                for value in existing {
+                    if !previous.iter().any(|old| old == &value) {
+                        database::put_record(
+                            connection,
+                            &namespace,
+                            &sqlite_quota_key(&value)?,
+                            value.observed_at.timestamp_millis(),
+                            &value,
+                        )?;
                     }
                 }
             }
-            Ok(SourceHistoryWriteReport {
-                shards_written: days.values().filter(|changed| **changed).count(),
-                shards_skipped: days.values().filter(|changed| !**changed).count(),
-            })
+        }
+        Ok(SourceHistoryWriteReport {
+            shards_written: days.values().filter(|changed| **changed).count(),
+            shards_skipped: days.values().filter(|changed| !**changed).count(),
         })
     }
 
     fn sqlite_record_bucket_changes(
         &self,
-        database: &database::HistoryDatabase,
+        connection: &rusqlite::Connection,
         redaction_profile: RedactionProfile,
         directory: &Path,
         records: &[SourceBucketRecord],
@@ -1959,51 +1894,50 @@ impl SourceHistoryStore {
         if additions.is_empty() {
             return Ok(SourceHistoryWriteReport::default());
         }
-        database.write(|connection| {
-            let namespace = database.namespace(directory)?;
-            let mut report = SourceHistoryWriteReport::default();
-            for (_, additions) in additions {
-                let mut changed = false;
-                for incoming in additions {
-                    let key = sqlite_record_key(&incoming.starts_at)?;
-                    let mut existing =
-                        sqlite_record::<SourceBucketRecord>(connection, &namespace, &key)?
-                            .into_iter()
-                            .collect::<Vec<_>>();
-                    for record in &existing {
-                        record.validate()?;
-                        if record.starts_at != incoming.starts_at {
-                            return Err(invalid_data(
-                                "source bucket database key does not match its record",
-                            ));
-                        }
-                    }
-                    let mut index = source_bucket_record_index(&existing)?;
-                    if apply_source_bucket_record(&mut existing, &mut index, incoming)? {
-                        let value = &existing[0];
-                        database::put_record(
-                            connection,
-                            &namespace,
-                            &key,
-                            value.starts_at.timestamp_millis(),
-                            value,
-                        )?;
-                        changed = true;
+        let database = self.sqlite_database();
+        let namespace = database.namespace(directory)?;
+        let mut report = SourceHistoryWriteReport::default();
+        for (_, additions) in additions {
+            let mut changed = false;
+            for incoming in additions {
+                let key = sqlite_record_key(&incoming.starts_at)?;
+                let mut existing =
+                    sqlite_record::<SourceBucketRecord>(connection, &namespace, &key)?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                for record in &existing {
+                    record.validate()?;
+                    if record.starts_at != incoming.starts_at {
+                        return Err(invalid_data(
+                            "source bucket database key does not match its record",
+                        ));
                     }
                 }
-                if changed {
-                    report.shards_written += 1;
-                } else {
-                    report.shards_skipped += 1;
+                let mut index = source_bucket_record_index(&existing)?;
+                if apply_source_bucket_record(&mut existing, &mut index, incoming)? {
+                    let value = &existing[0];
+                    database::put_record(
+                        connection,
+                        &namespace,
+                        &key,
+                        value.starts_at.timestamp_millis(),
+                        value,
+                    )?;
+                    changed = true;
                 }
             }
-            Ok(report)
-        })
+            if changed {
+                report.shards_written += 1;
+            } else {
+                report.shards_skipped += 1;
+            }
+        }
+        Ok(report)
     }
 
     fn sqlite_record_weekly_changes(
         &self,
-        database: &database::HistoryDatabase,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         redaction_profile: RedactionProfile,
         records: &[SourceWeeklyRecord],
@@ -2012,50 +1946,49 @@ impl SourceHistoryStore {
         if additions.is_empty() {
             return Ok(SourceHistoryWriteReport::default());
         }
-        database.write(|connection| {
-            self.load_source_metadata(source_id)?;
-            let namespace =
-                database.namespace(&self.source_weekly_directory(source_id, redaction_profile))?;
-            let mut report = SourceHistoryWriteReport::default();
-            for (_, additions) in additions {
-                let mut changed = false;
-                for incoming in additions {
-                    let key = sqlite_record_key(&(incoming.observed_at, incoming.resets_at))?;
-                    let mut existing =
-                        sqlite_record::<SourceWeeklyRecord>(connection, &namespace, &key)?
-                            .into_iter()
-                            .collect::<Vec<_>>();
-                    for record in &existing {
-                        record.validate()?;
-                        if (record.observed_at, record.resets_at)
-                            != (incoming.observed_at, incoming.resets_at)
-                        {
-                            return Err(invalid_data(
-                                "source weekly database key does not match its record",
-                            ));
-                        }
-                    }
-                    let mut index = source_weekly_record_index(&existing)?;
-                    if apply_source_weekly_record(&mut existing, &mut index, incoming)? {
-                        let value = &existing[0];
-                        database::put_record(
-                            connection,
-                            &namespace,
-                            &key,
-                            value.observed_at.timestamp_millis(),
-                            value,
-                        )?;
-                        changed = true;
+        let database = self.sqlite_database();
+        self.sqlite_source_metadata(connection, source_id, None)?;
+        let namespace =
+            database.namespace(&self.source_weekly_directory(source_id, redaction_profile))?;
+        let mut report = SourceHistoryWriteReport::default();
+        for (_, additions) in additions {
+            let mut changed = false;
+            for incoming in additions {
+                let key = sqlite_record_key(&(incoming.observed_at, incoming.resets_at))?;
+                let mut existing =
+                    sqlite_record::<SourceWeeklyRecord>(connection, &namespace, &key)?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                for record in &existing {
+                    record.validate()?;
+                    if (record.observed_at, record.resets_at)
+                        != (incoming.observed_at, incoming.resets_at)
+                    {
+                        return Err(invalid_data(
+                            "source weekly database key does not match its record",
+                        ));
                     }
                 }
-                if changed {
-                    report.shards_written += 1;
-                } else {
-                    report.shards_skipped += 1;
+                let mut index = source_weekly_record_index(&existing)?;
+                if apply_source_weekly_record(&mut existing, &mut index, incoming)? {
+                    let value = &existing[0];
+                    database::put_record(
+                        connection,
+                        &namespace,
+                        &key,
+                        value.observed_at.timestamp_millis(),
+                        value,
+                    )?;
+                    changed = true;
                 }
             }
-            Ok(report)
-        })
+            if changed {
+                report.shards_written += 1;
+            } else {
+                report.shards_skipped += 1;
+            }
+        }
+        Ok(report)
     }
 }
 
@@ -5421,12 +5354,11 @@ mod tests {
                 &[upsert_record(1, bucket(start, 10))],
             )
             .unwrap();
-        let database = store.sqlite_database();
-        database
-            .read(|_| {
+        store
+            .read_snapshot(|reader| {
                 assert_eq!(
                     store
-                        .load_source_metadata(source.source_id())?
+                        .sqlite_source_metadata(reader.connection, source.source_id(), None)?
                         .display_label(),
                     "before"
                 );
@@ -5434,11 +5366,12 @@ mod tests {
                 let writer = store.clone();
                 let source_id = source.source_id().clone();
                 let worker = std::thread::spawn(move || {
-                    let result = writer.sqlite_database().write(|_| {
-                        writer.update_source_metadata_unfenced(&source_id, |source| {
+                    let result = writer.sqlite_database().write(|connection| {
+                        writer.sqlite_update_source_metadata(connection, &source_id, |source| {
                             source.set_display_label("after")
                         })?;
-                        writer.record_source_bucket_changes_unfenced(
+                        writer.sqlite_record_source_buckets(
+                            connection,
                             &source_id,
                             RedactionProfile::Redacted,
                             &[upsert_record(2, bucket(start, 20))],
@@ -5449,10 +5382,13 @@ mod tests {
                 });
                 done_rx.recv_timeout(StdDuration::from_secs(10)).unwrap()?;
                 worker.join().unwrap();
-                let snapshot = store.load_source_records_since(
+                let mut budget = SourceHistoryReadBudget::for_query();
+                budget.charge_source()?;
+                let snapshot = reader.source_records_since(
                     source.source_id(),
                     RedactionProfile::Redacted,
                     start,
+                    &mut budget,
                 )?;
                 assert_eq!(snapshot.source.display_label(), "before");
                 assert_eq!(snapshot.records[0].revision(), 1);
@@ -5608,13 +5544,14 @@ mod tests {
         // The schedule permits bounded continuation before the ordinary 6h
         // interval, without resetting a row budget for each namespace.
         assert!(
-            reopened
-                .sqlite_schedule_gc_if_due(
+            database
+                .write(|connection| reopened.sqlite_schedule_gc_if_due(
+                    connection,
                     &database,
                     now + Duration::minutes(1),
                     Duration::hours(6),
                     RedactionProfile::Redacted
-                )
+                ))
                 .unwrap()
         );
         let second = sqlite_gc::collect_unit_with_budget(

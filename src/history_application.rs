@@ -854,21 +854,18 @@ pub(crate) fn history_projection_revision(
     ) {
         return Ok(None);
     }
-    let database = runtime.source_history().sqlite_database();
     // All SQL stamps and source policy belong to one short read snapshot.
-    // Facade reads retain their path/permission checks but share this open
-    // connection instead of opening a database for every individual stamp.
     // SQL inputs cannot change within this snapshot, so read them only once.
     // Ownership and project mappings live outside SQL: read both before and
     // after, validating the activation receipt against each manifest. Nothing
     // writes or collects while this snapshot is held, and it ends before the
     // caller's usage query, cache delivery or next observation commit.
-    database.read(|_| {
-        let Some(before) = history_projection_external_inputs(runtime)? else {
+    runtime.source_history().read_snapshot(|reader| {
+        let Some(before) = history_projection_external_inputs(runtime, reader)? else {
             return Ok(None);
         };
-        let revision = history_projection_sql_revision(runtime, selection, &before)?;
-        let Some(after) = history_projection_external_inputs(runtime)? else {
+        let revision = history_projection_sql_revision(runtime, reader, selection, &before)?;
+        let Some(after) = history_projection_external_inputs(runtime, reader)? else {
             return Ok(None);
         };
         Ok((before == after).then_some(revision))
@@ -889,6 +886,7 @@ struct HistoryProjectionExternalInputs {
 
 fn history_projection_external_inputs(
     runtime: &HistoryRuntime,
+    reader: &crate::source_history::SourceHistoryReader<'_>,
 ) -> io::Result<Option<HistoryProjectionExternalInputs>> {
     let ownership = runtime.ownership().load_manifest()?;
     if !matches!(
@@ -899,8 +897,7 @@ fn history_projection_external_inputs(
         return Ok(None);
     }
     if let OwnershipManifestStatus::Initialized(manifest) = &ownership {
-        let database = runtime.source_history().sqlite_database();
-        crate::sqlite_history_initialization::validate_receipt(&database, manifest)?;
+        crate::sqlite_history_initialization::validate_receipt_on(reader.connection, manifest)?;
     }
     let project_mapping_revision = match runtime.project_mapping_store().load() {
         Ok(mappings) => mappings.revision(),
@@ -915,15 +912,14 @@ fn history_projection_external_inputs(
 
 fn history_projection_sql_revision(
     runtime: &HistoryRuntime,
+    reader: &crate::source_history::SourceHistoryReader<'_>,
     selection: &HistorySourceSelection,
     external_inputs: &HistoryProjectionExternalInputs,
 ) -> io::Result<HistoryProjectionRevision> {
-    let local_observation_revision = runtime
-        .source_history()
-        .load_local_observation_projection_revision(
-            runtime.source_identity(),
-            runtime.redaction_profile(),
-        )?;
+    let local_observation_revision = reader.load_local_observation_projection_revision(
+        runtime.source_identity(),
+        runtime.redaction_profile(),
+    )?;
     #[cfg(test)]
     PROJECTION_REVISION_READ_HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().take() {
@@ -937,14 +933,11 @@ fn history_projection_sql_revision(
         RedactionProfile::Redacted => RedactionProfile::PreviewEnabled,
         RedactionProfile::PreviewEnabled => RedactionProfile::Redacted,
     };
-    let other_local_observation_revision = runtime
-        .source_history()
-        .load_local_observation_projection_revision(runtime.source_identity(), redaction)?;
-    let garbage_collection_revision = runtime
-        .source_history()
-        .load_history_gc_projection_revision()?;
-    let facts_revision = runtime.source_history().load_facts_projection_revision()?;
-    let mut metadata = runtime.source_history().list_source_metadata()?;
+    let other_local_observation_revision =
+        reader.load_local_observation_projection_revision(runtime.source_identity(), redaction)?;
+    let garbage_collection_revision = reader.load_history_gc_projection_revision()?;
+    let facts_revision = reader.load_facts_projection_revision()?;
+    let mut metadata = reader.list_source_metadata()?;
     metadata.sort_by(|left, right| left.source_id().as_str().cmp(right.source_id().as_str()));
     let selected = metadata.into_iter().filter(|source| {
         let usage_selected = match selection {
@@ -965,16 +958,14 @@ fn history_projection_sql_revision(
                     && source.aggregate_redaction_profile() == RedactionProfile::PreviewEnabled);
             let (active, publication_revision) = if remote_selected {
                 (
-                    runtime.source_history().active_remote_history_ref(
+                    reader.active_remote_history_ref(
                         source.source_id(),
                         source.aggregate_redaction_profile(),
                     )?,
-                    runtime
-                        .source_history()
-                        .load_remote_history_projection_revision(
-                            source.source_id(),
-                            source.aggregate_redaction_profile(),
-                        )?,
+                    reader.load_remote_history_projection_revision(
+                        source.source_id(),
+                        source.aggregate_redaction_profile(),
+                    )?,
                 )
             } else {
                 (None, 0)
@@ -1072,12 +1063,13 @@ mod tests {
         assert_eq!(revision.sources[0].1, None);
         assert_eq!(revision.sources[0].2, 0);
         assert_eq!(reads.connection_opens, 1, "{reads:?}");
-        // One outer read, both receipt fences, and five SQL input reads.
-        // Count actual database calls so another full probe cannot hide behind
-        // the same connection; elapsed time is not part of this contract.
-        assert!(
-            reads.calls <= 8,
-            "projection revision exceeded its read budget: {reads:?}"
+        assert_eq!(
+            reads.calls, 1,
+            "both receipt fences and the stamps must use the query connection: {reads:?}"
+        );
+        assert_eq!(
+            reads.rejected_reentries, 0,
+            "the revision probe must not reenter database.read: {reads:?}"
         );
         assert_eq!(
             reads.existence_checks, 0,
