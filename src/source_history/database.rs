@@ -1192,8 +1192,8 @@ pub(super) fn prefix_end(prefix: &str) -> Option<String> {
     None
 }
 
-const STATES_BY_PREFIX: &str = "SELECT state_key,payload FROM history_state WHERE state_key>=?1 AND state_key<COALESCE(?2,X'') ORDER BY state_key";
-const STATE_KEYS_BY_PREFIX: &str = "SELECT state_key FROM history_state WHERE state_key>=?1 AND state_key<COALESCE(?2,X'') ORDER BY state_key";
+pub(super) const STATES_BY_PREFIX: &str = "SELECT state_key,payload FROM history_state WHERE state_key>=?1 AND state_key<COALESCE(?2,X'') ORDER BY state_key";
+pub(super) const STATE_KEYS_BY_PREFIX: &str = "SELECT state_key FROM history_state WHERE state_key>=?1 AND state_key<COALESCE(?2,X'') ORDER BY state_key";
 
 pub(crate) fn states<T: DeserializeOwned>(
     connection: &Connection,

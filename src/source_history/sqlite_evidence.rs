@@ -8,6 +8,10 @@ use super::*;
 mod gc;
 pub(crate) use gc::prepare_gc_evidence_unit;
 
+#[cfg(test)]
+#[path = "prefix_measurement.rs"]
+mod prefix_measurement;
+
 // Keys are relative to the selected profile database. These identifiers were
 // validated by the domain types and use the original persisted spelling.
 fn source_namespace(source_id: &NodeId, redaction: RedactionProfile) -> String {
@@ -66,6 +70,9 @@ fn record_days(records: &[UsageEventFactRecord]) -> Vec<UtcDay> {
         .into_iter()
         .collect()
 }
+
+const FACT_RECORD_USAGE: &str = "SELECT COALESCE(sum(length(payload)),0),count(DISTINCT namespace) FROM history_records WHERE namespace>=?1 AND namespace<?2 AND namespace<>?3";
+const FACT_STATE_USAGE: &str = "SELECT COALESCE(sum(length(payload)),0),count(*) FROM history_state WHERE state_key>=?1 AND state_key<?2 AND (substr(state_key,length(?1)+1,15)='fact-manifests/' OR substr(state_key,length(?1)+1,13)='fact-staging/')";
 
 fn validate_proof(
     replica: &SessionReplicaKey,
@@ -148,12 +155,25 @@ fn ensure_sql_fact_cap_with_limit(
     // Bound generation namespaces and state descriptors as well as bytes;
     // per-generation event limits are enforced separately.
     let gc_exempt = gc::exempt_namespace(store, database, connection, source_id, redaction)?;
-    let (record_bytes, generation_count): (i64, i64) = connection.query_row(
-        "SELECT COALESCE(sum(length(payload)),0),count(DISTINCT namespace) FROM history_records WHERE namespace>=?1 AND namespace<?3 AND substr(namespace,length(?1)+1,6)='facts/' AND namespace<>?2", rusqlite::params![&root, gc_exempt.as_deref().unwrap_or(""), database::prefix_end(&root)], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(database::sql_error)?;
-    let (state_bytes, state_count): (i64, i64) = connection.query_row(
-        "SELECT COALESCE(sum(length(payload)),0),count(*) FROM history_state WHERE state_key>=?1 AND state_key<?2 AND (substr(state_key,length(?1)+1,15)='fact-manifests/' OR substr(state_key,length(?1)+1,13)='fact-staging/')", rusqlite::params![&root, database::prefix_end(&root)], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(database::sql_error)?;
+    let facts = format!("{root}{FACTS_DIRECTORY}/");
+    let (record_bytes, generation_count): (i64, i64) = connection
+        .query_row(
+            FACT_RECORD_USAGE,
+            rusqlite::params![
+                &facts,
+                database::prefix_end(&facts),
+                gc_exempt.as_deref().unwrap_or("")
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database::sql_error)?;
+    let (state_bytes, state_count): (i64, i64) = connection
+        .query_row(
+            FACT_STATE_USAGE,
+            rusqlite::params![&root, database::prefix_end(&root)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database::sql_error)?;
     let allowance = gc::bookkeeping_allowance(store, database, connection, source_id, redaction)?;
     let usage = FactNamespaceUsage {
         bytes: u64::try_from(

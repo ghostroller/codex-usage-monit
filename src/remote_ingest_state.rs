@@ -399,6 +399,18 @@ pub struct RemoteDeltaIngestStateStore {
     binding_namespace: String,
 }
 
+/// A validated cursor bound to its original persistent namespace before publication.
+struct PreparedIngestState {
+    key: String,
+    payload: Vec<u8>,
+}
+
+impl PreparedIngestState {
+    fn publish(self, connection: &rusqlite::Connection) -> io::Result<()> {
+        database::set_encoded_state(connection, &self.key, &self.payload)
+    }
+}
+
 /// Result of one bounded center-ingest privacy retirement pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemoteIngestProfileRetirementStatus {
@@ -634,11 +646,7 @@ impl RemoteDeltaIngestStateStore {
     }
 
     fn sqlite_state_key(&self) -> String {
-        format!(
-            "{}{}/state",
-            self.sqlite_source_prefix(),
-            self.binding_namespace
-        )
+        sqlite_ingest_state_key(&self.binding, &self.binding_namespace)
     }
 
     fn sqlite_anchor_key(&self) -> String {
@@ -735,7 +743,10 @@ impl RemoteDeltaIngestStateStore {
         })
     }
 
-    fn encode_state(&self, state: &StoredRemoteDeltaIngestState) -> io::Result<Vec<u8>> {
+    fn prepare_state(
+        &self,
+        state: &StoredRemoteDeltaIngestState,
+    ) -> io::Result<PreparedIngestState> {
         state.validate(&self.binding)?;
         let encoded = serde_json::to_vec(state).map_err(|error| invalid_data(error.to_string()))?;
         if encoded.len() as u64 > MAX_INGEST_STATE_BYTES {
@@ -743,7 +754,56 @@ impl RemoteDeltaIngestStateStore {
                 "remote SQL ingest state exceeds its size bound",
             ));
         }
-        Ok(encoded)
+        Ok(PreparedIngestState {
+            key: self.sqlite_state_key(),
+            payload: encoded,
+        })
+    }
+
+    fn load_protected_history_generations(
+        &self,
+    ) -> io::Result<BTreeSet<SourceHistoryRemoteGenerationId>> {
+        let db = self.history_store.sqlite_database();
+        db.read(|connection| {
+            let states = database::states::<StoredRemoteDeltaIngestState>(
+                connection,
+                &self.sqlite_source_prefix(),
+            )?;
+            if states.len() > MAX_BINDING_NAMESPACES_PER_SOURCE {
+                return Err(invalid_data(
+                    "remote SQL ingest binding namespace count exceeds its bound",
+                ));
+            }
+            let mut protected = BTreeSet::new();
+            for (key, state) in states {
+                state.validate(&state.binding)?;
+                let expected_key = sqlite_ingest_state_key(
+                    &state.binding,
+                    &binding_namespace_component(&state.binding)?,
+                );
+                if key != expected_key {
+                    return Err(invalid_data(
+                        "remote SQL ingest state key does not match its binding",
+                    ));
+                }
+                collect_state_history_generations(&state, &mut protected)?;
+            }
+            Ok(protected)
+        })
+    }
+
+    fn remove_durable_retirement(
+        &self,
+        connection: &rusqlite::Connection,
+        candidate: &RemoteHistoryGenerationId,
+    ) -> io::Result<()> {
+        // A prepared page is session-local. Only mutate the cursor that actually committed.
+        let mut durable: StoredRemoteDeltaIngestState =
+            database::state(connection, &self.sqlite_state_key())?
+                .ok_or_else(|| invalid_data("remote ingest state disappeared before cleanup"))?;
+        durable.validate(&self.binding)?;
+        durable.retired_generations.retain(|item| item != candidate);
+        self.prepare_state(&durable)?.publish(connection)
     }
 }
 
@@ -949,8 +1009,7 @@ impl RemoteDeltaIngestSession<'_> {
             if let Some(retired) = &retired_staging {
                 queue_retired_generation(&mut next, retired);
             }
-            let encoded = self.store.encode_state(&next)?;
-            database::set_encoded_state(connection, &self.store.sqlite_state_key(), &encoded)?;
+            self.store.prepare_state(&next)?.publish(connection)?;
             self.validate_fence()?;
             writer.validate()?;
             Ok(next)
@@ -1217,38 +1276,7 @@ impl RemoteDeltaIngestSession<'_> {
     fn protected_history_generations(
         &self,
     ) -> io::Result<BTreeSet<SourceHistoryRemoteGenerationId>> {
-        let db = self.store.history_store.sqlite_database();
-        db.read(|connection| {
-            let states = database::states::<StoredRemoteDeltaIngestState>(
-                connection,
-                &self.store.sqlite_source_prefix(),
-            )?;
-            if states.len() > MAX_BINDING_NAMESPACES_PER_SOURCE {
-                return Err(invalid_data(
-                    "remote SQL ingest binding namespace count exceeds its bound",
-                ));
-            }
-            let mut protected = BTreeSet::new();
-            for (key, state) in states {
-                state.validate(&state.binding)?;
-                let expected_key = format!(
-                    "{}{}/state",
-                    sqlite_ingest_source_prefix(
-                        &state.binding.profile_id,
-                        state.binding.redaction_profile,
-                        &state.binding.source.node_id
-                    ),
-                    binding_namespace_component(&state.binding)?
-                );
-                if key != expected_key {
-                    return Err(invalid_data(
-                        "remote SQL ingest state key does not match its binding",
-                    ));
-                }
-                collect_state_history_generations(&state, &mut protected)?;
-            }
-            Ok(protected)
-        })
+        self.store.load_protected_history_generations()
     }
 
     fn validate_fence(&self) -> io::Result<()> {
@@ -1406,7 +1434,7 @@ pub fn apply_and_commit_remote_delta_page(
     session.validate_history_writer(writer)?;
     session.validate_pending_page(page)?;
     let next = session.state_after_page(&page.id)?;
-    let encoded = session.store.encode_state(&next)?;
+    let prepared = session.store.prepare_state(&next)?;
     session
         .store
         .history_store
@@ -1414,7 +1442,7 @@ pub fn apply_and_commit_remote_delta_page(
         .write_nowait(|connection| {
             apply_remote_delta_records(session, connection, page, activated_at)?;
             apply_remote_live_state(session, connection)?;
-            database::set_encoded_state(connection, &session.store.sqlite_state_key(), &encoded)?;
+            prepared.publish(connection)?;
             session.validate_fence()?;
             writer.validate()
         })?;
@@ -1445,7 +1473,7 @@ pub fn activate_remote_delta_bootstrap(
         .map(source_history_active_ref)
         .transpose()?;
     let next = session.state_after_bootstrap_activation(&activation)?;
-    let encoded = session.store.encode_state(&next)?;
+    let prepared = session.store.prepare_state(&next)?;
     let store = &session.store.history_store;
     store.sqlite_database().write_nowait(|connection| {
         store.activate_remote_history_generation_on(
@@ -1457,7 +1485,7 @@ pub fn activate_remote_delta_bootstrap(
             &candidate_binding,
             activated_at,
         )?;
-        database::set_encoded_state(connection, &session.store.sqlite_state_key(), &encoded)?;
+        prepared.publish(connection)?;
         session.validate_fence()?;
         writer.validate()
     })?;
@@ -1512,17 +1540,9 @@ fn cleanup_retired_generation_after_commit(
                     | RemoteHistoryGenerationGcOutcome::NotFound
             );
             if retired {
-                // A prepared page exists only in this session until it is applied.
-                // Remove the retirement from the durable cursor without publishing that page.
-                let key = session.store.sqlite_state_key();
-                let mut durable: StoredRemoteDeltaIngestState = database::state(connection, &key)?
-                    .ok_or_else(|| {
-                        invalid_data("remote ingest state disappeared before cleanup")
-                    })?;
-                durable.validate(&session.store.binding)?;
-                durable.retired_generations.retain(|item| item != candidate);
-                let encoded = session.store.encode_state(&durable)?;
-                database::set_encoded_state(connection, &key, &encoded)?;
+                session
+                    .store
+                    .remove_durable_retirement(connection, candidate)?;
             }
             session.validate_fence()?;
             writer.validate()?;
@@ -1995,14 +2015,9 @@ fn sqlite_remove_ingest_namespace(
     let removed = !states.is_empty() || !anchors.is_empty();
     for (key, state) in states {
         state.validate(&state.binding)?;
-        let expected = format!(
-            "{}{}/state",
-            sqlite_ingest_source_prefix(
-                &state.binding.profile_id,
-                state.binding.redaction_profile,
-                &state.binding.source.node_id
-            ),
-            binding_namespace_component(&state.binding)?
+        let expected = sqlite_ingest_state_key(
+            &state.binding,
+            &binding_namespace_component(&state.binding)?,
         );
         if key != expected {
             return Err(invalid_data("remote SQL ingest state namespace mismatch"));
@@ -2024,6 +2039,17 @@ fn sqlite_remove_ingest_namespace(
         database::delete_state(connection, &key)?;
     }
     Ok(removed)
+}
+
+fn sqlite_ingest_state_key(binding: &RemoteDeltaIngestBinding, binding_namespace: &str) -> String {
+    format!(
+        "{}{binding_namespace}/state",
+        sqlite_ingest_source_prefix(
+            &binding.profile_id,
+            binding.redaction_profile,
+            &binding.source.node_id
+        )
+    )
 }
 
 fn sqlite_ingest_source_prefix(
@@ -3185,6 +3211,27 @@ mod tests {
                     io::ErrorKind::WouldBlock
                 );
                 initialization.start_bootstrap(writer).unwrap();
+                let legacy_key = format!(
+                    "remote-ingest/{}/{}/{}/{}/state",
+                    binding.profile_id.as_str(),
+                    binding.redaction_profile.directory_name(),
+                    binding.source.node_id.as_str(),
+                    ingest.binding_namespace
+                );
+                let stored: Vec<u8> = ingest
+                    .history_store
+                    .sqlite_database()
+                    .read(|connection| {
+                        connection
+                            .query_row(
+                                "SELECT payload FROM history_state WHERE state_key=?1",
+                                [&legacy_key],
+                                |row| row.get(0),
+                            )
+                            .map_err(database::sql_error)
+                    })
+                    .unwrap();
+                assert_eq!(stored, serde_json::to_vec(&initialization.state).unwrap());
                 assert_eq!(
                     initialization.next_request_position().unwrap(),
                     RemoteDeltaNextRequestPosition {
