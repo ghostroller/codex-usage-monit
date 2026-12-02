@@ -26,59 +26,78 @@ pub(crate) struct RecorderHealth {
     pub(crate) error: Option<String>,
 }
 
-pub(crate) struct InteractiveHistoryDelivery {
-    pub(crate) history: Option<(TuiHistoryProjection, RecorderHealth)>,
+pub(crate) struct RemoteOverlays {
     pub(crate) remote_live: Result<Vec<crate::source_history::SourceRemoteLiveSnapshot>, String>,
     pub(crate) remote_overview_history:
         Result<crate::remote_overview::RemoteOverviewHistory, String>,
 }
 
 impl TuiHistoryStore {
+    fn collect_remote_overlays(
+        &mut self,
+        now: UtcTimestamp,
+        projection: Option<&TuiHistoryProjection>,
+    ) -> RemoteOverlays {
+        let remote_live = self.load_remote_live_states();
+        let unified_seed = projection
+            .filter(|projection| {
+                matches!(projection.selection, HistorySourceSelection::AllIncluded)
+            })
+            .map(|projection| &projection.history);
+        let remote_overview_history = self.load_remote_overview_history(unified_seed, now);
+        RemoteOverlays {
+            remote_live,
+            remote_overview_history,
+        }
+    }
+
+    /// Stages an observed local collection and reads both overlays in the same query request.
+    pub(crate) fn collect_observed_delivery(
+        &mut self,
+        result: &crate::snapshot::CollectionResult,
+        observation: &HistoryObservation,
+        perf: &PerfLog,
+        selection: &HistorySourceSelection,
+    ) -> (TuiHistoryProjection, RecorderHealth, RemoteOverlays) {
+        let now = result.snapshot.as_of;
+        self.with_query_request(now, |store| {
+            let (projection, recorder) = stage_and_load_history_selected(
+                store,
+                observation,
+                &result.snapshot.tasks,
+                &result.local_session_digests,
+                now,
+                perf,
+                false,
+                selection,
+            );
+            let overlays = store.collect_remote_overlays(now, Some(&projection));
+            (projection, recorder, overlays)
+        })
+    }
+
     pub(crate) fn collect_delivery(
         &mut self,
         result: Option<&crate::snapshot::CollectionResult>,
         config: &crate::config::CollectConfig,
         selection: &HistorySourceSelection,
-    ) -> InteractiveHistoryDelivery {
-        let query_now = result.map_or_else(UtcTimestamp::now, |result| result.snapshot.as_of);
-        self.with_query_request(query_now, |history_store| {
-            let history = match result {
-                Some(result) => {
-                    let history_observation =
-                        crate::history_application::report_history_observation(
-                            result,
-                            config.offline,
-                        );
-                    Some(stage_and_load_history_selected(
-                        history_store,
-                        history_observation.as_ref(),
-                        &result.snapshot.tasks,
-                        &result.local_session_digests,
-                        result.snapshot.as_of,
-                        &config.perf_log,
-                        false,
-                        selection,
-                    ))
-                }
-                None => flush_or_reload_history_if_due(
-                    history_store,
-                    query_now,
-                    &config.perf_log,
-                    selection,
-                ),
-            };
-            let remote_live = history_store.load_remote_live_states();
-            let unified_seed = history.as_ref().and_then(|(projection, _)| {
-                matches!(projection.selection, HistorySourceSelection::AllIncluded)
-                    .then_some(&projection.history)
-            });
-            let remote_overview_history =
-                history_store.load_remote_overview_history(unified_seed, query_now);
-            InteractiveHistoryDelivery {
-                history,
-                remote_live,
-                remote_overview_history,
-            }
+    ) -> (
+        Option<(TuiHistoryProjection, RecorderHealth)>,
+        RemoteOverlays,
+    ) {
+        if let Some(result) = result {
+            let observation =
+                crate::history_application::report_history_observation(result, config.offline);
+            let (projection, recorder, overlays) =
+                self.collect_observed_delivery(result, &observation, &config.perf_log, selection);
+            return (Some((projection, recorder)), overlays);
+        }
+        let now = UtcTimestamp::now();
+        self.with_query_request(now, |store| {
+            let history = flush_or_reload_history_if_due(store, now, &config.perf_log, selection);
+            let overlays = store
+                .collect_remote_overlays(now, history.as_ref().map(|(projection, _)| projection));
+            (history, overlays)
         })
     }
 

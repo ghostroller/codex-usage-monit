@@ -39,7 +39,8 @@ mod entity_detail;
 mod geometry;
 mod prepared_views;
 mod session_management;
-use prepared_views::{PreparedOverview, PreparedTrends, PreparedTurns};
+mod summary_projects;
+use prepared_views::{OverviewWindow, PreparedOverview, PreparedTrends, PreparedTurns};
 mod settings_io;
 use settings_io::{MappingChange, SettingsAction, SettingsConfirmation, SettingsIo};
 mod stacked_area;
@@ -49,7 +50,8 @@ mod text;
 use entity_detail::{EntityDetailHitbox, EntityDetailPopup, render_entity_detail};
 use geometry::{reveal_offset, scale_rounded, scroll_offset, scrollbar_geometry};
 use session_management::{SessionDeleteHitbox, SessionManagementState, render_session_delete};
-use stacked_area::{StackedArea, StackedAreaSeries, StackedAreaState, date_index_at_column};
+use stacked_area::date_index_at_column;
+use summary_projects::{SummaryProjectView, SummaryProjectViewSettings};
 #[cfg(all(test, unix))]
 use terminal::poll_terminal_fd;
 use terminal::{
@@ -86,12 +88,12 @@ use crate::history::{HistoryData, HistoryObservation, LOCAL_BUCKET_MINUTES};
 use crate::history_application::acquire_runtime_profile_lease;
 use crate::history_application::interactive::refresh::{
     RecorderHealth, flush_staged_history_on_exit, history_source_scope_label,
-    stage_and_load_history_selected,
 };
 #[cfg(test)]
 use crate::history_application::interactive::refresh::{
     TuiHistoryCacheEffect, TuiHistoryStageMode, flush_or_reload_history_if_due,
-    stage_and_load_history, stage_and_load_history_selected_with_mode, tui_history_cache_effect,
+    stage_and_load_history, stage_and_load_history_selected,
+    stage_and_load_history_selected_with_mode, tui_history_cache_effect,
 };
 use crate::history_application::interactive::{
     DeferredTuiHistoryPreparation, TuiHistoryProjection, TuiHistorySourceState, TuiHistoryStore,
@@ -929,7 +931,11 @@ impl SummaryMetricUiExt for SummaryMetric {
 }
 
 fn window_analysis(snapshot: &Snapshot, scope: WindowScope) -> Option<&WindowAnalysis> {
-    snapshot.window_analyses.iter().find(|analysis| {
+    window_analysis_position(snapshot, scope).map(|position| &snapshot.window_analyses[position])
+}
+
+fn window_analysis_position(snapshot: &Snapshot, scope: WindowScope) -> Option<usize> {
+    snapshot.window_analyses.iter().position(|analysis| {
         analysis.duration_mins == scope.duration_mins()
             && analysis
                 .attribution
@@ -1134,15 +1140,19 @@ fn task_usage_for_scope_with_api_long_context(
     }
 
     if scope == WindowScope::FiveHours && has_legacy_codex_window(snapshot) {
-        WindowUsage {
-            token_usage: task.window_token_usage,
-            local_token_share_percent: task.local_token_share_percent,
-            estimated_quota_percent: task.estimated_quota_percent,
-            quota_confidence: task.quota_confidence,
-            api_equivalent_cost: task.api_equivalent_cost.unwrap_or_default(),
-        }
+        legacy_task_usage(task)
     } else {
         WindowUsage::default()
+    }
+}
+
+fn legacy_task_usage(task: &TaskRecord) -> WindowUsage {
+    WindowUsage {
+        token_usage: task.window_token_usage,
+        local_token_share_percent: task.local_token_share_percent,
+        estimated_quota_percent: task.estimated_quota_percent,
+        quota_confidence: task.quota_confidence,
+        api_equivalent_cost: task.api_equivalent_cost.unwrap_or_default(),
     }
 }
 
@@ -1166,35 +1176,19 @@ fn turn_usage_for_scope_with_api_long_context(
     }
 
     if scope == WindowScope::FiveHours && has_legacy_codex_window(snapshot) {
-        WindowUsage {
-            token_usage: turn.window_token_usage,
-            local_token_share_percent: turn.local_token_share_percent,
-            estimated_quota_percent: turn.estimated_quota_percent,
-            quota_confidence: turn.quota_confidence,
-            api_equivalent_cost: turn.api_equivalent_cost.unwrap_or_default(),
-        }
+        legacy_turn_usage(turn)
     } else {
         WindowUsage::default()
     }
 }
 
-fn task_record_usage(
-    snapshot: &Snapshot,
-    scope: WindowScope,
-    task: &TaskRecord,
-    window_only: bool,
-    api_long_context: bool,
-) -> WindowUsage {
-    if window_only {
-        task_usage_for_scope_with_api_long_context(snapshot, scope, task, api_long_context)
-    } else {
-        WindowUsage {
-            token_usage: task.token_usage,
-            local_token_share_percent: task.local_token_share_percent,
-            estimated_quota_percent: task.estimated_quota_percent,
-            quota_confidence: task.quota_confidence,
-            api_equivalent_cost: Default::default(),
-        }
+fn legacy_turn_usage(turn: &TurnRecord) -> WindowUsage {
+    WindowUsage {
+        token_usage: turn.window_token_usage,
+        local_token_share_percent: turn.local_token_share_percent,
+        estimated_quota_percent: turn.estimated_quota_percent,
+        quota_confidence: turn.quota_confidence,
+        api_equivalent_cost: turn.api_equivalent_cost.unwrap_or_default(),
     }
 }
 
@@ -1205,103 +1199,57 @@ fn aggregate_task_row_usage(
     row: &TaskListRow,
     window_only: bool,
 ) -> WindowUsage {
-    aggregate_task_row_usage_with_api_long_context(snapshot, scope, row, window_only, false)
+    let window = OverviewWindow::new(snapshot, scope, false);
+    rollup_task_row(
+        snapshot,
+        row,
+        window_only && window.has_analysis(),
+        |index| {
+            if window_only {
+                window.task_usage(snapshot, index)
+            } else {
+                let task = &snapshot.tasks[index];
+                WindowUsage {
+                    token_usage: task.token_usage,
+                    local_token_share_percent: task.local_token_share_percent,
+                    estimated_quota_percent: task.estimated_quota_percent,
+                    quota_confidence: task.quota_confidence,
+                    api_equivalent_cost: Default::default(),
+                }
+            }
+        },
+    )
 }
 
-fn aggregate_task_row_usage_with_api_long_context(
-    snapshot: &Snapshot,
-    scope: WindowScope,
-    row: &TaskListRow,
-    window_only: bool,
-    api_long_context: bool,
-) -> WindowUsage {
-    if row.kind == TaskRowKind::DeletedRoot {
-        let mut result = WindowUsage::default();
-        let mut confidence = None;
-        for &index in &row.hidden_descendants {
-            let leaf = TaskListRow {
-                kind: TaskRowKind::DeletedSession,
-                index,
-                prefix: String::new(),
-                depth: 1,
-                has_children: false,
-                collapsed: false,
-                hidden_descendants: Vec::new(),
-            };
-            let usage = aggregate_task_row_usage_with_api_long_context(
-                snapshot,
-                scope,
-                &leaf,
-                window_only,
-                api_long_context,
-            );
-            result.token_usage.add_assign(usage.token_usage);
-            result.local_token_share_percent += usage.local_token_share_percent;
-            result.estimated_quota_percent += usage.estimated_quota_percent;
-            result
-                .api_equivalent_cost
-                .add_assign(usage.api_equivalent_cost);
-            if quota_estimate_participates(&usage) {
-                confidence = Some(confidence.map_or(usage.quota_confidence, |current| {
-                    weakest_quota_confidence(current, usage.quota_confidence)
-                }));
-            }
-        }
-        result.quota_confidence = confidence.unwrap_or(Confidence::Unknown);
-        return result;
-    }
-    let Some(task) = snapshot.tasks.get(row.index) else {
-        return WindowUsage::default();
-    };
-    if window_only
-        && !row.hidden_descendants.is_empty()
-        && window_analysis_with_api_long_context(snapshot, scope, api_long_context).is_some()
-    {
-        let mut aggregate = WindowUsage::default();
-        let mut quota_confidence = None;
-        let mut counted_threads = HashSet::new();
-        for index in std::iter::once(row.index).chain(row.hidden_descendants.iter().copied()) {
-            let Some(task) = snapshot.tasks.get(index) else {
-                continue;
-            };
-            if !counted_threads.insert(task.thread_id.as_str()) {
-                continue;
-            }
-            // Resolve each row independently: persisted window analysis is
-            // authoritative when present, while remote live rows that have
-            // not yet been projected into it retain their cumulative-token
-            // fallback. A thread contributes through exactly one path.
-            let usage =
-                task_usage_for_scope_with_api_long_context(snapshot, scope, task, api_long_context);
-            aggregate.token_usage.add_assign(usage.token_usage);
-            aggregate.local_token_share_percent += usage.local_token_share_percent;
-            aggregate.estimated_quota_percent += usage.estimated_quota_percent;
-            aggregate
-                .api_equivalent_cost
-                .add_assign(usage.api_equivalent_cost);
-            if quota_estimate_participates(&usage) {
-                quota_confidence = Some(match quota_confidence {
-                    None => usage.quota_confidence,
-                    Some(current) => weakest_quota_confidence(current, usage.quota_confidence),
-                });
-            }
-        }
-        aggregate.quota_confidence = quota_confidence.unwrap_or(Confidence::Unknown);
-        return aggregate;
-    }
+#[cfg(test)]
+thread_local! {
+    static ROLLED_UP_TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-    let mut aggregate = task_record_usage(snapshot, scope, task, window_only, api_long_context);
-    if row.hidden_descendants.is_empty() {
-        return aggregate;
-    }
-    let parent_confidence = aggregate.quota_confidence;
-    let mut quota_confidence =
-        quota_estimate_participates(&aggregate).then_some(aggregate.quota_confidence);
-    for index in row.hidden_descendants.iter().copied() {
-        let Some(descendant) = snapshot.tasks.get(index) else {
+fn rollup_task_row(
+    snapshot: &Snapshot,
+    row: &TaskListRow,
+    scoped_analysis: bool,
+    usage_at: impl Fn(usize) -> WindowUsage,
+) -> WindowUsage {
+    let mut aggregate = WindowUsage::default();
+    let mut confidence = None;
+    let mut counted_threads = HashSet::new();
+    // A collapsed analysis counts each logical thread once. The deleted-session
+    // group and legacy snapshots sum their original session records directly.
+    for index in std::iter::once(row.index).chain(row.hidden_descendants.iter().copied()) {
+        let Some(task) = snapshot.tasks.get(index) else {
             continue;
         };
-        let usage = task_record_usage(snapshot, scope, descendant, window_only, api_long_context);
+        #[cfg(test)]
+        ROLLED_UP_TASKS.set(ROLLED_UP_TASKS.get() + 1);
+        if scoped_analysis
+            && row.kind != TaskRowKind::DeletedRoot
+            && !counted_threads.insert(task.thread_id.as_str())
+        {
+            continue;
+        }
+        let usage = usage_at(index);
         aggregate.token_usage.add_assign(usage.token_usage);
         aggregate.local_token_share_percent += usage.local_token_share_percent;
         aggregate.estimated_quota_percent += usage.estimated_quota_percent;
@@ -1309,13 +1257,12 @@ fn aggregate_task_row_usage_with_api_long_context(
             .api_equivalent_cost
             .add_assign(usage.api_equivalent_cost);
         if quota_estimate_participates(&usage) {
-            quota_confidence = Some(match quota_confidence {
-                None => usage.quota_confidence,
-                Some(current) => weakest_quota_confidence(current, usage.quota_confidence),
-            });
+            confidence = Some(confidence.map_or(usage.quota_confidence, |current| {
+                weakest_quota_confidence(current, usage.quota_confidence)
+            }));
         }
     }
-    aggregate.quota_confidence = quota_confidence.unwrap_or(parent_confidence);
+    aggregate.quota_confidence = confidence.unwrap_or(Confidence::Unknown);
     aggregate
 }
 
@@ -1707,6 +1654,7 @@ struct SummaryCache {
     query_local_date: Date,
     prepared: PreparedSummary,
     chart: SummaryChartData,
+    projects: SummaryProjectView,
     tree: std::cell::RefCell<Option<PreparedSummaryTree>>,
 }
 
@@ -2500,6 +2448,7 @@ struct App {
     #[cfg(test)]
     overview_projections: usize,
     prepared_overview: Option<Arc<PreparedOverview>>,
+    overview_window: Option<Arc<OverviewWindow>>,
     prepared_turns: Option<PreparedTurns>,
     prepared_trends: Option<PreparedTrends>,
     prepared_models: Option<Arc<PreparedModelRows>>,
@@ -2665,6 +2614,7 @@ impl App {
             #[cfg(test)]
             overview_projections: 0,
             prepared_overview: None,
+            overview_window: None,
             prepared_turns: None,
             prepared_trends: None,
             prepared_models: None,
@@ -5492,6 +5442,7 @@ impl App {
             )
         });
         self.prepared_models = None;
+        self.overview_window = None;
         self.snapshot = snapshot;
         if summary_inputs_unchanged {
             if let Some(cache) = self.summary_cache.as_mut()
@@ -6153,11 +6104,18 @@ impl App {
 
     fn can_toggle_summary_all_projects(&self) -> bool {
         self.summary_cache.as_ref().is_some_and(|cache| {
-            summary_chart_project_count(
-                &cache.prepared,
-                self.summary_metric,
-                self.api_long_context_multiplier,
-            ) > SUMMARY_STACKED_PROJECT_LIMIT
+            let count = if cache.projects.settings.metric == self.summary_metric
+                && cache.projects.settings.long_context == self.api_long_context_multiplier
+            {
+                cache.projects.count
+            } else {
+                summary_chart_project_count(
+                    &cache.prepared,
+                    self.summary_metric,
+                    self.api_long_context_multiplier,
+                )
+            };
+            count > SUMMARY_STACKED_PROJECT_LIMIT
         })
     }
 
@@ -9186,7 +9144,7 @@ fn collect_initial_refresh_with_snapshot(
 
     let history_observation = report_history_observation(&result, config.offline);
     let history_span = config.startup_trace.span("tui.initial_history");
-    let (projection, recorder_health, remote_live, remote_overview_history) = {
+    let (projection, recorder_health, overlays) = {
         let Ok(mut history_store) = history_store.lock() else {
             return refresh_worker_failure_completion(RefreshWorkerFailure::HistoryStatePoisoned);
         };
@@ -9194,30 +9152,15 @@ fn collect_initial_refresh_with_snapshot(
         if let Some(hook) = history_store.initial_history_load_hook.take() {
             hook();
         }
-        history_store.with_query_request(result.snapshot.as_of, |history_store| {
-            let (projection, recorder_health) = stage_and_load_history_selected(
-                history_store,
-                history_observation.as_ref(),
-                &result.snapshot.tasks,
-                &result.local_session_digests,
-                result.snapshot.as_of,
-                &config.perf_log,
-                false,
-                history_source_selection,
-            );
-            let remote_live = history_store.load_remote_live_states();
-            let unified_seed = matches!(projection.selection, HistorySourceSelection::AllIncluded)
-                .then_some(&projection.history);
-            let remote_overview_history =
-                history_store.load_remote_overview_history(unified_seed, result.snapshot.as_of);
-            (
-                projection,
-                recorder_health,
-                remote_live,
-                remote_overview_history,
-            )
-        })
+        history_store.collect_observed_delivery(
+            &result,
+            &history_observation,
+            &config.perf_log,
+            history_source_selection,
+        )
     };
+    let remote_live = overlays.remote_live;
+    let remote_overview_history = overlays.remote_overview_history;
     history_span.finish_with(|| {
         format!(
             "quota_points={} buckets={} weekly_points={} query_error={} remote_live_error={} remote_overview_error={}",
@@ -9659,7 +9602,7 @@ fn start_refresh_if_due(
                     Ok(result) => result,
                     Err(failure) => return refresh_worker_failure_completion(failure),
                 };
-                let delivery = {
+                let (history, overlays) = {
                     let Ok(mut history_store) = worker_history.lock() else {
                         return refresh_worker_failure_completion(
                             RefreshWorkerFailure::HistoryStatePoisoned,
@@ -9672,17 +9615,15 @@ fn start_refresh_if_due(
                     )
                 };
                 let (history, recorder_health) =
-                    delivery
-                        .history
-                        .map_or((None, None), |(projection, recorder_health)| {
-                            (
-                                Some(HistoryRefreshCompletion {
-                                    generation: history_source_generation,
-                                    projection,
-                                }),
-                                Some(recorder_health),
-                            )
-                        });
+                    history.map_or((None, None), |(projection, recorder_health)| {
+                        (
+                            Some(HistoryRefreshCompletion {
+                                generation: history_source_generation,
+                                projection,
+                            }),
+                            Some(recorder_health),
+                        )
+                    });
                 let deleted_sessions =
                     session_management::load_records(&worker_config, &worker_cache);
                 if let Some(failure) = poisoned_refresh_state(&worker_cache, &worker_history) {
@@ -9700,8 +9641,8 @@ fn start_refresh_if_due(
                 RefreshCompletion {
                     deleted_sessions: Some(deleted_sessions),
                     result,
-                    remote_live: Some(delivery.remote_live),
-                    remote_overview_history: Some(delivery.remote_overview_history),
+                    remote_live: Some(overlays.remote_live),
+                    remote_overview_history: Some(overlays.remote_overview_history),
                     history,
                     history_source_state: None,
                     recorder_health,
@@ -12241,10 +12182,10 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 [Constraint::Percentage(52), Constraint::Percentage(48)]
             })
             .split(task_area);
-        render_tasks(frame, body[0], app, true);
-        render_turns(frame, body[1], app, true);
+        render_tasks(frame, body[0], app);
+        render_turns(frame, body[1], app);
     } else {
-        render_tasks(frame, task_area, app, true);
+        render_tasks(frame, task_area, app);
     }
     if app_server_failed {
         render_app_server_failure_notice(frame, rows[row_index], &app.snapshot, app.theme);
@@ -13377,16 +13318,24 @@ fn ensure_summary_cache(app: &mut App, query_now: UtcTimestamp) {
             && summary_cache_window_matches(cache, &app.snapshot, app.summary_range, query_now)
     });
     if current {
-        if let Some(cache) = app.summary_cache.as_mut()
-            && cache.chart.grain != app.summary_grain
+        let settings = SummaryProjectViewSettings::current(app);
+        if let Some(mut cache) = app
+            .summary_cache
+            .take_if(|cache| cache.projects.settings != settings)
         {
-            cache.chart = prepare_summary_chart(&cache.prepared, app.summary_grain);
+            if cache.chart.grain != app.summary_grain {
+                cache.chart = prepare_summary_chart(&cache.prepared, app.summary_grain);
+            }
+            cache.projects = SummaryProjectView::prepare(app, &cache.prepared, &cache.chart);
+            app.summary_cache = Some(cache);
         }
         return;
     }
     let prepared = prepare_summary(app, query_now);
     let chart = prepare_summary_chart(&prepared, app.summary_grain);
+    let projects = SummaryProjectView::prepare(app, &prepared, &chart);
     app.summary_cache = Some(SummaryCache {
+        projects,
         range: app.summary_range,
         snapshot_as_of: app.snapshot.as_of,
         query_bucket,
@@ -14420,7 +14369,7 @@ fn render_summary_bars(
     area: Rect,
     app: &mut App,
     prepared: &PreparedSummary,
-    project_colors: &HashMap<String, Color>,
+    projects: &SummaryProjectView,
 ) {
     let title = format!(
         "Top projects · {}{}",
@@ -14437,15 +14386,7 @@ fn render_summary_bars(
         frame.render_widget(block, area);
         return;
     }
-    let projects = summary_project_order(
-        &prepared.usage,
-        app.summary_metric,
-        app.api_long_context_multiplier,
-    );
-    let projects = projects
-        .into_iter()
-        .take(usize::from(inner.height).min(8))
-        .collect::<Vec<_>>();
+    let projects = &projects.top[..usize::from(inner.height).min(projects.top.len())];
     let total_value = app
         .summary_metric
         .value(prepared.usage.totals, app.api_long_context_multiplier);
@@ -14463,7 +14404,6 @@ fn render_summary_bars(
         .summary_selected_id
         .as_deref()
         .and_then(|selected| selected.strip_prefix("project:"));
-    let display_labels = summary_project_display_labels(&prepared.usage);
     let metric_values = projects
         .iter()
         .map(|project| {
@@ -14503,19 +14443,12 @@ fn render_summary_bars(
                 prepared.usage.totals,
                 app.api_long_context_multiplier,
             );
-            let label = display_labels
-                .get(&project.key)
-                .map(String::as_str)
-                .unwrap_or(project.label.as_str());
-            let label = truncate_display_text(label, label_width);
+            let label = truncate_display_text(&project.label, label_width);
             let label_padding = label_width.saturating_sub(UnicodeWidthStr::width(label.as_str()));
             let metric_value = &metric_values[index];
             let metric_padding =
                 value_width.saturating_sub(UnicodeWidthStr::width(metric_value.as_str()));
-            let color = project_colors
-                .get(&project.key)
-                .copied()
-                .unwrap_or_else(|| summary_project_color(&project.key, app.theme));
+            let color = project.color;
             let selected = selected_project == Some(project.key.as_str());
             let label_style = summary_project_body_style(app.theme, color, selected);
             let mut spans = vec![
@@ -14633,33 +14566,19 @@ fn summary_chart_project_count(
         .count()
 }
 
-fn summary_project_series(
-    app: &App,
-    prepared: &PreparedSummary,
+fn ranked_project_series(
+    projects: &[&ProjectSummary],
     chart: &SummaryChartData,
+    display_labels: &HashMap<String, String>,
     project_colors: &HashMap<String, Color>,
+    show_all: bool,
+    theme: Theme,
 ) -> Vec<SummaryProjectSeries> {
-    let projects = summary_project_order(
-        &prepared.usage,
-        app.summary_metric,
-        app.api_long_context_multiplier,
-    )
-    .into_iter()
-    // A project with a zero total for the selected additive metric cannot
-    // contribute a visible value on any day. Keep it in the tree and ranking
-    // panels, but do not allocate and rasterize an all-zero chart series.
-    .filter(|project| {
-        app.summary_metric
-            .value(project.totals, app.api_long_context_multiplier)
-            > 0
-    })
-    .collect::<Vec<_>>();
-    let direct_count = if app.summary_show_all_projects {
+    let direct_count = if show_all {
         projects.len()
     } else {
         projects.len().min(SUMMARY_STACKED_PROJECT_LIMIT)
     };
-    let display_labels = summary_project_display_labels(&prepared.usage);
     let mut series = projects[..direct_count]
         .iter()
         .map(|project| SummaryProjectSeries {
@@ -14671,7 +14590,7 @@ fn summary_project_series(
             color: project_colors
                 .get(&project.key)
                 .copied()
-                .unwrap_or_else(|| summary_project_color(&project.key, app.theme)),
+                .unwrap_or_else(|| summary_project_color(&project.key, theme)),
             aggregate_values: None,
         })
         .collect::<Vec<_>>();
@@ -14692,7 +14611,7 @@ fn summary_project_series(
         series.push(SummaryProjectSeries {
             project_key: None,
             label: "Other".to_string(),
-            color: app.theme.palette().muted,
+            color: theme.palette().muted,
             aggregate_values: Some(other_days),
         });
     }
@@ -15049,30 +14968,12 @@ fn render_summary_daily(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &mut App,
-    prepared: &PreparedSummary,
     chart: &SummaryChartData,
-    project_colors: &HashMap<String, Color>,
+    projects: &mut SummaryProjectView,
 ) {
-    let states = chart
-        .buckets
-        .iter()
-        .map(|bucket| {
-            prepared.chart_bucket_state(
-                bucket,
-                chart.grain,
-                app.summary_metric,
-                app.api_long_context_multiplier,
-            )
-        })
-        .collect::<Vec<_>>();
-    let complete_buckets = states
-        .iter()
-        .filter(|state| **state == SummaryDailyState::Complete)
-        .count();
-    let partial_buckets = states
-        .iter()
-        .filter(|state| **state == SummaryDailyState::Partial)
-        .count();
+    let states = &projects.states;
+    let complete_buckets = projects.complete;
+    let partial_buckets = projects.partial;
     let known_buckets = complete_buckets.saturating_add(partial_buckets);
     let total_buckets = states.len();
     let missing_buckets = total_buckets.saturating_sub(known_buckets);
@@ -15081,11 +14982,7 @@ fn render_summary_daily(
         SummaryMetric::Estimated => "~EST CR.",
         SummaryMetric::ApiEquivalent => "API EQ.",
     };
-    let chart_project_count = summary_chart_project_count(
-        prepared,
-        app.summary_metric,
-        app.api_long_context_multiplier,
-    );
+    let chart_project_count = projects.count;
     let project_mode =
         if app.summary_show_all_projects || chart_project_count <= SUMMARY_STACKED_PROJECT_LIMIT {
             "all projects".to_string()
@@ -15096,12 +14993,7 @@ fn render_summary_daily(
         "Project mix · {metric} · {} local · {complete_buckets}C/{partial_buckets}P/{missing_buckets}M · {project_mode}",
         chart.grain.label()
     );
-    let lower_bound = summary_daily_is_lower_bound(
-        prepared,
-        chart,
-        app.summary_metric,
-        app.api_long_context_multiplier,
-    );
+    let lower_bound = projects.lower_bound;
     let block = panel(&title, app.theme);
     let inner = block.inner(area);
     if inner.is_empty() {
@@ -15110,14 +15002,8 @@ fn render_summary_daily(
     }
     frame.render_widget(block, area);
     let palette = app.theme.palette();
-    let series = summary_project_series(app, prepared, chart, project_colors);
-    let has_plotted_values = summary_project_series_has_values(
-        &series,
-        chart,
-        &states,
-        app.summary_metric,
-        app.api_long_context_multiplier,
-    );
+    let series = &projects.series;
+    let has_plotted_values = projects.has_values;
     let can_plot = known_buckets > 0 && !series.is_empty() && has_plotted_values;
     if !can_plot {
         app.summary_inspected_date = None;
@@ -15143,7 +15029,7 @@ fn render_summary_daily(
     let readout = readout_index.map(|index| {
         summary_daily_readout_line(
             chart,
-            &series,
+            series,
             selected_project,
             index,
             states[index],
@@ -15152,7 +15038,7 @@ fn render_summary_daily(
         )
     });
     let project_legend = (!series.is_empty())
-        .then(|| summary_project_legend_line(&series, selected_project, inner.width, app.theme));
+        .then(|| summary_project_legend_line(series, selected_project, inner.width, app.theme));
     let mut coverage_legend = Vec::new();
     if lower_bound {
         coverage_legend.push(Span::styled(
@@ -15184,7 +15070,7 @@ fn render_summary_daily(
                 palette.muted
             }),
         )];
-        let symbols = summary_daily_status_symbols(&states);
+        let symbols = summary_daily_status_symbols(states);
         status.extend(states.iter().zip(symbols.chars()).map(|(state, symbol)| {
             let style = match state {
                 SummaryDailyState::Complete => Style::default().fg(palette.accent),
@@ -15254,21 +15140,7 @@ fn render_summary_daily(
         );
         return;
     }
-    let maximum_value = chart
-        .buckets
-        .iter()
-        .zip(states.iter().copied())
-        .filter(|(_, state)| *state != SummaryDailyState::Missing)
-        .map(|(bucket, _)| {
-            app.summary_metric
-                .value(bucket.totals, app.api_long_context_multiplier) as f64
-        })
-        .fold(0.0_f64, f64::max);
-    let y_max = if maximum_value <= 0.0 {
-        1.0
-    } else {
-        nice_trend_maximum(maximum_value)
-    };
+    let y_max = projects.y_max;
     let x_max = chart.buckets.len().saturating_sub(1).max(1) as f64;
     let first = chart
         .buckets
@@ -15309,7 +15181,7 @@ fn render_summary_daily(
         if let (Some(index), Some(readout)) = (automatic_readout_index, annotations.first_mut()) {
             *readout = summary_daily_readout_line(
                 chart,
-                &series,
+                series,
                 selected_project,
                 index,
                 states[index],
@@ -15340,34 +15212,7 @@ fn render_summary_daily(
     let Some(geometry) = geometry else {
         return;
     };
-    let area_series = series
-        .iter()
-        .map(|candidate| {
-            StackedAreaSeries::new(
-                candidate.color,
-                (0..chart.buckets.len())
-                    .map(|index| {
-                        app.summary_metric.value(
-                            summary_project_metrics_at(candidate, chart, index),
-                            app.api_long_context_multiplier,
-                        )
-                    })
-                    .collect(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let area_states = states
-        .iter()
-        .map(|state| match state {
-            SummaryDailyState::Complete => StackedAreaState::Complete,
-            SummaryDailyState::Partial => StackedAreaState::Partial,
-            SummaryDailyState::Missing => StackedAreaState::Missing,
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        StackedArea::new(&area_series, &area_states, y_max, palette.background),
-        geometry.plot,
-    );
+    frame.render_widget(projects.plot(chart, geometry.plot), geometry.plot);
     if app.summary_daily_hitbox.is_some()
         && let Some(index) = explicit_inspection
         && let Some(column) = summary_date_column(geometry.plot, index, chart.buckets.len())
@@ -15392,28 +15237,11 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     {
         app.summary_selected_id = Some(rows[0].id.clone());
     }
-    let Some(cache) = app.summary_cache.take() else {
+    let Some(mut cache) = app.summary_cache.take() else {
         return;
     };
-    let chart_project_count = summary_chart_project_count(
-        &cache.prepared,
-        app.summary_metric,
-        app.api_long_context_multiplier,
-    );
-    let mut project_colors = std::mem::take(&mut app.summary_project_colors);
-    if project_colors.is_empty() {
-        extend_summary_project_colors_from_history(&mut project_colors, &app.history, app.theme);
-    }
-    extend_assigned_summary_project_colors(
-        &mut project_colors,
-        cache
-            .prepared
-            .usage
-            .projects
-            .iter()
-            .map(|project| project.key.as_str()),
-        app.theme,
-    );
+    let chart_project_count = cache.projects.count;
+    let project_colors = std::mem::take(&mut app.summary_project_colors);
     let controls_and_body =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
     let body = controls_and_body[1];
@@ -15435,7 +15263,7 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             &rows,
             &project_colors,
         );
-        render_summary_bars(frame, sections[1], app, &cache.prepared, &project_colors);
+        render_summary_bars(frame, sections[1], app, &cache.prepared, &cache.projects);
     } else if body.width < 110 || body.height < 28 {
         let sections = Layout::vertical([
             Constraint::Percentage(34),
@@ -15451,30 +15279,16 @@ fn render_summary(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             &rows,
             &project_colors,
         );
-        render_summary_bars(frame, sections[1], app, &cache.prepared, &project_colors);
-        render_summary_daily(
-            frame,
-            sections[2],
-            app,
-            &cache.prepared,
-            &cache.chart,
-            &project_colors,
-        );
+        render_summary_bars(frame, sections[1], app, &cache.prepared, &cache.projects);
+        render_summary_daily(frame, sections[2], app, &cache.chart, &mut cache.projects);
     } else {
         let sections =
             Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)]).split(body);
         let top = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(sections[0]);
         render_summary_tree(frame, top[0], app, &cache.prepared, &rows, &project_colors);
-        render_summary_bars(frame, top[1], app, &cache.prepared, &project_colors);
-        render_summary_daily(
-            frame,
-            sections[1],
-            app,
-            &cache.prepared,
-            &cache.chart,
-            &project_colors,
-        );
+        render_summary_bars(frame, top[1], app, &cache.prepared, &cache.projects);
+        render_summary_daily(frame, sections[1], app, &cache.chart, &mut cache.projects);
     }
     let can_inspect = app.summary_daily_hitbox.is_some();
     if !can_inspect {
@@ -18265,13 +18079,13 @@ fn task_table_constraints(columns: UiTableColumns, api_cost_width: u16) -> Vec<C
     constraints
 }
 
-fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: bool) {
+fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let Some(prepared) = app.prepared_overview.as_ref().cloned() else {
         return;
     };
     let filtered = &prepared.rows;
     let selected_position = prepared.positions.get(&app.selected_task).copied();
-    let (block, controls) = task_panel_block(area, app, window_only, &prepared);
+    let (block, controls) = task_panel_block(area, app, true, &prepared);
     app.task_controls_hitbox = Some(controls);
     let table_inner = block.inner(area);
     let visible_capacity = usize::from(table_inner.height.saturating_sub(1));
@@ -18297,12 +18111,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
     let palette = theme.palette();
     let tasks_focused = app.focus == Focus::Tasks;
     let tree_mode = app.task_list_mode == TaskListMode::Tree;
-    let cost_scope = if window_only {
-        app.window_scope
-    } else {
-        WindowScope::FiveHours
-    };
-    let api_cost_analysis = window_analysis(&app.snapshot, cost_scope);
+    let api_cost_analysis = window_analysis(&app.snapshot, app.window_scope);
     let api_cost_state = api_cost_window_state(api_cost_analysis);
     let api_cost_values = if app.table_columns.api_equivalent {
         filtered
@@ -18310,14 +18119,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
             .skip(offset)
             .take(visible_capacity)
             .map(|row| {
-                let cost = aggregate_task_row_usage_with_api_long_context(
-                    &app.snapshot,
-                    cost_scope,
-                    row,
-                    window_only,
-                    false,
-                )
-                .api_equivalent_cost;
+                let cost = prepared.row_usage(&app.snapshot, row).api_equivalent_cost;
                 format_scoped_api_cost_amount(api_cost_state, cost)
             })
             .collect::<Vec<_>>()
@@ -18388,13 +18190,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         .map(|(visible_position, row)| (app.snapshot.tasks.get(row.index), row, visible_position))
         .map(|(task, row, visible_position)| {
             if row.kind == TaskRowKind::DeletedRoot {
-                let usage = aggregate_task_row_usage_with_api_long_context(
-                    &app.snapshot,
-                    app.window_scope,
-                    row,
-                    window_only,
-                    app.api_long_context_multiplier,
-                );
+                let usage = prepared.row_usage(&app.snapshot, row);
                 let mut cells = Vec::new();
                 if visible_columns.tokens {
                     cells.push(Cell::from(format_tokens(usage.token_usage)));
@@ -18436,13 +18232,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
             let Some(task) = task else {
                 return Row::new(Vec::<Cell>::new());
             };
-            let usage = aggregate_task_row_usage_with_api_long_context(
-                &app.snapshot,
-                app.window_scope,
-                row,
-                window_only,
-                app.api_long_context_multiplier,
-            );
+            let usage = prepared.row_usage(&app.snapshot, row);
             let tokens = usage.token_usage;
             let local_share = usage.local_token_share_percent;
             let estimated_quota = usage.estimated_quota_percent;
@@ -18525,18 +18315,10 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         headers.push("TOKENS");
     }
     if visible_columns.token_share {
-        headers.push(if window_only {
-            app.window_scope.token_share_header()
-        } else {
-            WindowScope::FiveHours.token_share_header()
-        });
+        headers.push(app.window_scope.token_share_header());
     }
     if visible_columns.estimated_quota {
-        headers.push(if window_only {
-            app.window_scope.quota_header()
-        } else {
-            WindowScope::FiveHours.quota_header()
-        });
+        headers.push(app.window_scope.quota_header());
     }
     if visible_columns.api_equivalent {
         headers.push("API EQ.");
@@ -19284,7 +19066,7 @@ fn turn_table_constraints(
     constraints
 }
 
-fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: bool) {
+fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let detail_height = turn_detail_height(area.height);
     let (table_area, detail_area) = if detail_height == 0 {
         (area, None)
@@ -19296,6 +19078,9 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         (regions[0], Some(regions[1]))
     };
 
+    let Some(window) = app.overview_window.as_ref().cloned() else {
+        return;
+    };
     let Some(turns) = app
         .prepared_turns
         .as_ref()
@@ -19305,13 +19090,9 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
     };
     app.selected_turn = app.selected_turn.min(turns.len().saturating_sub(1));
 
-    let title_base = if window_only {
-        match app.window_scope {
-            WindowScope::FiveHours => "Turns · 5h cycle",
-            WindowScope::Week => "Turns · Week cycle",
-        }
-    } else {
-        "Turns"
+    let title_base = match app.window_scope {
+        WindowScope::FiveHours => "Turns · 5h cycle",
+        WindowScope::Week => "Turns · Week cycle",
     };
     let turns_focused = app.focus == Focus::Turns;
     let (table_block, turn_controls) = turn_panel_block(table_area, app, title_base);
@@ -19335,12 +19116,7 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         .selected_turn
         .checked_sub(offset)
         .filter(|index| *index < visible_capacity);
-    let cost_scope = if window_only {
-        app.window_scope
-    } else {
-        WindowScope::FiveHours
-    };
-    let api_cost_analysis = window_analysis(&app.snapshot, cost_scope);
+    let api_cost_analysis = window_analysis(&app.snapshot, app.window_scope);
     let api_cost_state = api_cost_window_state(api_cost_analysis);
     let api_cost_values = if app.table_columns.api_equivalent {
         turns
@@ -19348,14 +19124,7 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
             .skip(offset)
             .take(visible_capacity)
             .map(|&index| {
-                let turn = &app.snapshot.turns[index];
-                let cost = turn_usage_for_scope_with_api_long_context(
-                    &app.snapshot,
-                    cost_scope,
-                    turn,
-                    false,
-                )
-                .api_equivalent_cost;
+                let cost = window.turn_usage(&app.snapshot, index).api_equivalent_cost;
                 format_scoped_api_cost_amount(api_cost_state, cost)
             })
             .collect::<Vec<_>>()
@@ -19385,32 +19154,11 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
         .enumerate()
         .map(|(visible_position, &index)| {
             let turn = &app.snapshot.turns[index];
-            let usage = turn_usage_for_scope_with_api_long_context(
-                &app.snapshot,
-                app.window_scope,
-                turn,
-                app.api_long_context_multiplier,
-            );
-            let tokens = if window_only {
-                usage.token_usage
-            } else {
-                turn.token_usage
-            };
-            let local_share = if window_only {
-                usage.local_token_share_percent
-            } else {
-                turn.local_token_share_percent
-            };
-            let estimated_quota = if window_only {
-                usage.estimated_quota_percent
-            } else {
-                turn.estimated_quota_percent
-            };
-            let quota_confidence = if window_only {
-                usage.quota_confidence
-            } else {
-                turn.quota_confidence
-            };
+            let usage = window.turn_usage(&app.snapshot, index);
+            let tokens = usage.token_usage;
+            let local_share = usage.local_token_share_percent;
+            let estimated_quota = usage.estimated_quota_percent;
+            let quota_confidence = usage.quota_confidence;
             let model = terminal_safe_text(turn.model.as_deref().unwrap_or("unknown"));
             let effort = terminal_safe_text(turn.reasoning_effort.as_deref().unwrap_or("unknown"));
             let tone = turn_status_tone(turn.status);
@@ -19526,31 +19274,10 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
     }
 
     if let Some(detail_area) = detail_area {
-        let detail_scope = if window_only {
-            app.window_scope
-        } else {
-            WindowScope::FiveHours
-        };
-        let selected_turn = turns
-            .get(app.selected_turn)
-            .map(|&index| &app.snapshot.turns[index]);
-        let selected_usage = selected_turn
-            .map(|turn| {
-                let mut usage = turn_usage_for_scope_with_api_long_context(
-                    &app.snapshot,
-                    detail_scope,
-                    turn,
-                    app.api_long_context_multiplier,
-                );
-                usage.api_equivalent_cost = turn_usage_for_scope_with_api_long_context(
-                    &app.snapshot,
-                    detail_scope,
-                    turn,
-                    false,
-                )
-                .api_equivalent_cost;
-                usage
-            })
+        let selected_index = turns.get(app.selected_turn).copied();
+        let selected_turn = selected_index.map(|index| &app.snapshot.turns[index]);
+        let selected_usage = selected_index
+            .map(|index| window.turn_usage(&app.snapshot, index))
             .unwrap_or_default();
         render_turn_detail(
             frame,
@@ -19563,8 +19290,8 @@ fn render_turns(frame: &mut Frame<'_>, area: Rect, app: &mut App, window_only: b
             },
             app.selected_turn,
             turns.len(),
-            window_only,
-            detail_scope,
+            true,
+            app.window_scope,
             selected_usage,
             api_cost_state,
             theme,

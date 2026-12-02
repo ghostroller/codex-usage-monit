@@ -973,8 +973,7 @@ fn summary_daily_readout_prioritizes_selection_and_other_and_reserves_omission_c
     let cache = harness.app.summary_cache.as_ref().unwrap();
     let prepared = &cache.prepared;
     let chart = &cache.chart;
-    let colors = summary_project_colors(&prepared.usage, &harness.app.history, harness.app.theme);
-    let series = summary_project_series(&harness.app, prepared, chart, &colors);
+    let series = &cache.projects.series;
     let index = chart
         .buckets
         .iter()
@@ -989,7 +988,7 @@ fn summary_daily_readout_prioritizes_selection_and_other_and_reserves_omission_c
     let selected = "project-2-id";
     let line = summary_daily_readout_line(
         chart,
-        &series,
+        series,
         Some(selected),
         index,
         state,
@@ -1014,7 +1013,7 @@ fn summary_daily_readout_prioritizes_selection_and_other_and_reserves_omission_c
     assert_eq!(line.spans[selected_span - 1].content.as_ref(), "■ ");
     assert_eq!(
         line.spans[selected_span - 1].style.fg,
-        Some(colors[selected])
+        Some(harness.app.summary_project_colors[selected])
     );
     assert_eq!(
         line.spans[selected_span].style.fg,
@@ -1029,7 +1028,7 @@ fn summary_daily_readout_prioritizes_selection_and_other_and_reserves_omission_c
 
     let compact = summary_daily_readout_line(
         chart,
-        &series,
+        series,
         Some(selected),
         index,
         state,
@@ -1175,6 +1174,42 @@ fn summary_selected_project_row_keeps_its_stable_swatch_color() {
 }
 
 #[test]
+fn summary_project_ranking_and_plot_reuse_their_inputs() {
+    let mut harness = summary_many_projects_harness(120, 40, Theme::Dark);
+    let before = summary_projects::BUILD_COUNTS.get();
+    harness.render();
+    harness.key(KeyCode::Down);
+    assert_eq!(summary_projects::BUILD_COUNTS.get(), before);
+
+    harness.resize(136, 48);
+    assert_eq!(
+        summary_projects::BUILD_COUNTS.get(),
+        (before.0, before.1 + 1)
+    );
+    harness.key(KeyCode::Char('G'));
+    assert_eq!(
+        summary_projects::BUILD_COUNTS.get(),
+        (before.0 + 1, before.1 + 2)
+    );
+    assert!(
+        harness
+            .app
+            .summary_cache
+            .as_ref()
+            .unwrap()
+            .projects
+            .series
+            .iter()
+            .all(|series| series.project_key.is_some())
+    );
+    harness.key(KeyCode::Char('B'));
+    assert_eq!(
+        summary_projects::BUILD_COUNTS.get(),
+        (before.0 + 2, before.1 + 3)
+    );
+}
+
+#[test]
 fn summary_stacked_area_defaults_to_top_six_plus_other_and_can_show_every_project() {
     let mut harness = summary_many_projects_harness(120, 40, Theme::Dark);
     let cache = harness.app.summary_cache.as_ref().unwrap();
@@ -1193,7 +1228,7 @@ fn summary_stacked_area_defaults_to_top_six_plus_other_and_can_show_every_projec
         }
     }
     let stable_color = colors["project-0-id"];
-    let compacted = summary_project_series(&harness.app, prepared, chart, &colors);
+    let compacted = &cache.projects.series;
     assert_eq!(compacted.len(), SUMMARY_STACKED_PROJECT_LIMIT + 1);
     assert_eq!(compacted.last().unwrap().label, "Other");
     for index in 0..chart.buckets.len() {
@@ -1214,11 +1249,7 @@ fn summary_stacked_area_defaults_to_top_six_plus_other_and_can_show_every_projec
 
     harness.key(KeyCode::Char('G'));
     let cache = harness.app.summary_cache.as_ref().unwrap();
-    let prepared = &cache.prepared;
-    let chart = &cache.chart;
-    let all_colors =
-        summary_project_colors(&prepared.usage, &harness.app.history, harness.app.theme);
-    let all = summary_project_series(&harness.app, prepared, chart, &all_colors);
+    let all = &cache.projects.series;
     assert_eq!(all.len(), 8);
     assert!(all.iter().all(|series| series.project_key.is_some()));
 
@@ -1296,9 +1327,7 @@ fn summary_stacked_area_omits_projects_that_are_zero_for_the_selected_metric() {
     harness.app.summary_show_all_projects = true;
     let prepared = prepare_summary(&harness.app, harness.app.snapshot.as_of);
     let chart = prepare_summary_chart(&prepared, harness.app.summary_grain);
-    let colors = summary_project_colors(&prepared.usage, &harness.app.history, harness.app.theme);
-
-    let series = summary_project_series(&harness.app, &prepared, &chart, &colors);
+    let series = SummaryProjectView::prepare(&mut harness.app, &prepared, &chart).series;
 
     assert_eq!(series.len(), 7);
     assert!(

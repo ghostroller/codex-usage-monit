@@ -2547,6 +2547,69 @@ fn models_redraw_reuses_grouped_rows_and_invalidates_on_resize_scope_and_deliver
 }
 
 #[test]
+fn collapsed_overview_usage_is_prepared_once_and_tracks_settings_and_delivery() {
+    let mut app = interaction_test_app(128, 1);
+    for child in 1..app.snapshot.tasks.len() {
+        set_task_parent(&mut app, child, 0);
+    }
+    app.task_list_mode = TaskListMode::Tree;
+    app.expanded_task_threads.clear();
+    add_window_analysis(&mut app, WindowScope::FiveHours, 13, 100.0);
+    add_window_analysis(&mut app, WindowScope::Week, 53, 100.0);
+    let week = app.snapshot.window_analyses.last_mut().unwrap();
+    let mut adjusted = week.clone();
+    adjusted.threads[0].usage.token_usage.total_tokens = 83;
+    week.api_long_context = Some(Box::new(adjusted));
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        let view = app.prepared_overview.as_ref().unwrap();
+        view.row_usage(&app.snapshot, &view.rows[view.positions[&0]])
+            .token_usage
+            .total_tokens
+    };
+    let before = ROLLED_UP_TASKS.get();
+    assert_eq!(draw(&mut terminal, &mut app), 13);
+    let after = ROLLED_UP_TASKS.get();
+    assert_eq!(after - before, 128);
+    app.focus = Focus::Turns;
+    assert_eq!(draw(&mut terminal, &mut app), 13);
+    assert_eq!(ROLLED_UP_TASKS.get(), after);
+    let original_window = Arc::clone(app.overview_window.as_ref().unwrap());
+    assert!(app.set_task_collapsed(0, false));
+    assert_eq!(draw(&mut terminal, &mut app), 13);
+    assert!(Arc::ptr_eq(
+        &original_window,
+        app.overview_window.as_ref().unwrap()
+    ));
+    assert!(app.set_task_collapsed(0, true));
+    assert_eq!(draw(&mut terminal, &mut app), 13);
+    assert_eq!(ROLLED_UP_TASKS.get() - after, 128);
+
+    app.window_scope = WindowScope::Week;
+    assert_eq!(draw(&mut terminal, &mut app), 53);
+    app.api_long_context_multiplier = true;
+    assert_eq!(draw(&mut terminal, &mut app), 83);
+    let mut snapshot = app.snapshot.clone();
+    let week = snapshot.window_analyses.last_mut().unwrap();
+    week.api_long_context.as_mut().unwrap().threads[0]
+        .usage
+        .token_usage
+        .total_tokens = 101;
+    app.replace(
+        CollectionResult {
+            snapshot,
+            account: app.account.clone(),
+            history_observation: Default::default(),
+            local_session_digests: Default::default(),
+        },
+        false,
+    );
+    assert_eq!(draw(&mut terminal, &mut app), 101);
+}
+
+#[test]
 fn overview_redraw_does_not_reclassify_offscreen_tasks_for_the_status_count() {
     let task_count = 128;
     let mut app = interaction_test_app(task_count, 1);
@@ -6404,7 +6467,7 @@ fn collapsed_tree_root_renders_its_full_subtree_api_cost_range_and_unpriced_mark
     terminal
         .draw(|frame| {
             app.prepare_view(UtcTimestamp::now());
-            render_tasks(frame, frame.area(), &mut app, true)
+            render_tasks(frame, frame.area(), &mut app)
         })
         .unwrap();
     let rows = (0..12)

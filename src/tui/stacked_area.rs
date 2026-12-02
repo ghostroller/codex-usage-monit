@@ -69,23 +69,40 @@ impl<'a> StackedArea<'a> {
             background,
         }
     }
+    pub(super) fn rasterize(self, width: u16, height: u16) -> StackedAreaPlot {
+        StackedAreaPlot {
+            size: (width, height),
+            cells: rasterize_stacked_area(self.series, self.states, width, height, self.y_max),
+            colors: self.series.iter().map(|series| series.color).collect(),
+            background: self.background,
+        }
+    }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct StackedAreaPlot {
+    pub(super) size: (u16, u16),
+    cells: Vec<StackedAreaCell>,
+    colors: Vec<Color>,
+    background: Color,
+}
+
+#[cfg(test)]
 impl Widget for StackedArea<'_> {
     fn render(self, area: Rect, buffer: &mut Buffer) {
-        let cells = rasterize_stacked_area(
-            self.series,
-            self.states,
-            area.width,
-            area.height,
-            self.y_max,
-        );
+        self.rasterize(area.width, area.height).render(area, buffer);
+    }
+}
+
+impl Widget for &StackedAreaPlot {
+    fn render(self, area: Rect, buffer: &mut Buffer) {
+        debug_assert_eq!(self.size, (area.width, area.height));
         for y in 0..area.height {
             for x in 0..area.width {
                 let index = usize::from(y)
                     .saturating_mul(usize::from(area.width))
                     .saturating_add(usize::from(x));
-                let Some(cell) = cells.get(index).copied() else {
+                let Some(cell) = self.cells.get(index).copied() else {
                     continue;
                 };
                 if cell == StackedAreaCell::default() {
@@ -122,9 +139,9 @@ impl Widget for StackedArea<'_> {
     }
 }
 
-impl StackedArea<'_> {
-    fn pixel_color(self, pixel: StackedAreaPixel) -> Option<Color> {
-        let color = self.series.get(pixel.series_index)?.color;
+impl StackedAreaPlot {
+    fn pixel_color(&self, pixel: StackedAreaPixel) -> Option<Color> {
+        let color = *self.colors.get(pixel.series_index)?;
         Some(if pixel.partial {
             partial_color(color, self.background)
         } else {
