@@ -1,185 +1,330 @@
 //! Shared invariants for manual and automatic remote-sync attempts.
 //!
-//! Admission, health recording, and user-facing errors remain caller policy.
-//! This module keeps the transport/ledger/fence order identical: exchange,
-//! release only a provably pre-transport reservation on failure, settle a
-//! successful response, then run the caller's selection fence.
+//! A single attempt owns preflight, budget admission, exchange, fact follow-up,
+//! and final publication. The caller owns startup leases and failure reporting.
 
 use crate::config::CollectConfig;
 use crate::remote_fact_sync::{RemoteFactSyncLimits, RemoteFactTransport};
-use crate::remote_sync_health::RemoteSyncHealthStore;
+use crate::remote_sync_health::{RemoteSyncErrorCategory, RemoteSyncHealthStore};
 use crate::replica_fact_followup::{
     PreparedReplicaFactFollowup, ReplicaFactFollowupReport, estimated_fact_network_bytes,
     execute_prepared_replica_fact_followup, fact_limits_for_response_budget,
+    prepare_replica_fact_followup,
 };
 use std::io;
 
 use crate::history_profile_lease::HistoryProfileLeaseGuard;
 use crate::history_runtime::HistoryRuntime;
 use crate::remote_bandwidth_budget::{
-    RemoteBandwidthAdmission, RemoteBandwidthBudgetStore, RemoteBandwidthReservation,
-    RemoteBandwidthTransferKind,
+    RemoteBandwidthAdmission, RemoteBandwidthBudgetPause, RemoteBandwidthBudgetStore,
+    RemoteBandwidthReservation, RemoteBandwidthTransferKind,
 };
-use crate::remote_ingest_state::{RemoteDeltaIngestBinding, RemoteDeltaNextRequestPosition};
+use crate::remote_ingest_state::RemoteDeltaNextRequestPosition;
 use crate::remote_source_metadata::finalize_remote_source_metadata;
 use crate::remote_sync::{
-    RemoteDeltaLocalPhases, RemoteDeltaTransport, RemoteSyncError, RemoteSyncHostSnapshot,
-    RemoteSyncLimits, RemoteSyncReport, SqliteRemoteDeltaLocalPhases,
-    build_remote_delta_ingest_binding, preflight_remote_delta_position, sync_remote_delta_bounded,
+    RemoteDeltaTransport, RemoteSyncError, RemoteSyncHostSnapshot, RemoteSyncLimits,
+    RemoteSyncReport, SqliteRemoteDeltaLocalPhases, build_remote_delta_ingest_binding,
+    preflight_remote_delta_position, sync_remote_delta_bounded,
 };
 use crate::remotes_config::RemotesConfigStore;
 use crate::time::UtcTimestamp;
 
-/// Binds local recovery and bandwidth admission to one selected host/runtime.
-/// Callers first establish their own profile/cutover/host leases and metadata.
-/// Construction and preflight remain separate so manual sync can preserve its
-/// distinct binding-error and preflight-error health recording policies.
-pub(crate) struct PreparedRemoteAggregateLocal<'a> {
-    config_store: &'a RemotesConfigStore,
-    selected: &'a RemoteSyncHostSnapshot,
-    runtime: &'a HistoryRuntime,
-    binding: RemoteDeltaIngestBinding,
-    local: SqliteRemoteDeltaLocalPhases<'a>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteSyncMode {
+    Manual,
+    ManualOverride,
+    Automatic,
 }
 
-impl<'a> PreparedRemoteAggregateLocal<'a> {
-    pub(crate) fn new(
-        config_store: &'a RemotesConfigStore,
-        selected: &'a RemoteSyncHostSnapshot,
-        runtime: &'a HistoryRuntime,
-    ) -> Result<Self, RemoteSyncError> {
-        let binding = build_remote_delta_ingest_binding(selected, runtime.profile_id().clone())?;
-        let local =
-            SqliteRemoteDeltaLocalPhases::new(runtime.ownership(), runtime.source_history());
-        Ok(Self {
-            config_store,
-            selected,
-            runtime,
-            binding,
-            local,
-        })
-    }
-
-    /// Recovers the persisted cursor under the original exact selection fence.
-    /// This runs before any network reservation; its position lets automatic
-    /// sync choose its existing bulk/incremental admission policy.
-    pub(crate) fn preflight(
-        &mut self,
-        observed_at: UtcTimestamp,
-    ) -> Result<RemoteDeltaNextRequestPosition, RemoteSyncError> {
-        preflight_remote_delta_position(
-            self.config_store,
-            self.selected,
-            &self.binding,
-            &mut self.local,
-            observed_at,
-        )
-    }
-
-    /// The caller chooses manual/override/automatic policy and handles pauses;
-    /// host identity and the page/response reservation envelope stay paired.
-    pub(crate) fn begin_budget_attempt(
-        &self,
-        budget: &RemoteBandwidthBudgetStore,
-        attempted_at: UtcTimestamp,
-        kind: RemoteBandwidthTransferKind,
-        limits: RemoteSyncLimits,
-    ) -> io::Result<RemoteBandwidthAdmission> {
-        budget.begin_sync_attempt(
-            self.selected.host().id(),
-            Some(&self.binding.source().node_id),
-            attempted_at,
-            kind,
-            limits.max_response_bytes,
-            limits.max_pages.get(),
-        )
-    }
-
-    pub(crate) fn admitted_attempt<'b, T>(
-        &'b mut self,
-        transport: &'b mut T,
-        bandwidth_budget: &'b RemoteBandwidthBudgetStore,
-        reservation: &'b RemoteBandwidthReservation,
-    ) -> AdmittedRemoteAggregateAttempt<'b, SqliteRemoteDeltaLocalPhases<'a>, T> {
-        AdmittedRemoteAggregateAttempt {
-            config_store: self.config_store,
-            selected: self.selected,
-            runtime: self.runtime,
-            local: &mut self.local,
-            transport,
-            bandwidth_budget,
-            reservation,
+impl RemoteSyncMode {
+    pub(crate) fn fact_transfer_kind(self) -> RemoteBandwidthTransferKind {
+        match self {
+            Self::Manual => RemoteBandwidthTransferKind::Manual,
+            Self::ManualOverride => RemoteBandwidthTransferKind::ManualOverride,
+            // A fact cursor may have expired and require a full snapshot.
+            Self::Automatic => RemoteBandwidthTransferKind::AutomaticBulk,
         }
+    }
+
+    pub(crate) fn aggregate_transfer_kind(
+        self,
+        position: &RemoteDeltaNextRequestPosition,
+    ) -> RemoteBandwidthTransferKind {
+        if self == Self::Automatic
+            && position.delta_cursor.is_some()
+            && position.exact_range.is_none()
+        {
+            RemoteBandwidthTransferKind::AutomaticIncremental
+        } else {
+            self.fact_transfer_kind()
+        }
+    }
+
+    fn stage_time(self, manual_started_at: UtcTimestamp) -> UtcTimestamp {
+        match self {
+            Self::Automatic => UtcTimestamp::now(),
+            Self::Manual | Self::ManualOverride => manual_started_at,
+        }
+    }
+
+    /// Automatic selection must still match when publishing the result.
+    /// An explicit manual sync is valid even when automatic sync is disabled.
+    pub(crate) fn with_selection<R>(
+        self,
+        store: &RemotesConfigStore,
+        selected: &RemoteSyncHostSnapshot,
+        operation: impl FnOnce() -> R,
+    ) -> Result<R, RemoteSyncError> {
+        if self != Self::Automatic {
+            return Ok(operation());
+        }
+        store
+            .with_current_host(selected.config_revision(), selected.host(), || {
+                Ok(operation())
+            })
+            .map_err(|_| RemoteSyncError::ConfigurationChanged {
+                host_id: selected.host().id().to_owned(),
+            })
+    }
+
+    pub(crate) fn prepare_facts<R>(
+        self,
+        store: &RemotesConfigStore,
+        selected: &RemoteSyncHostSnapshot,
+        prepare: impl FnOnce() -> R,
+    ) -> Result<R, RemoteSyncError> {
+        // Planning may scan the inventory. Fence only after releasing its reads.
+        let prepared = prepare();
+        self.with_selection(store, selected, || prepared)
+    }
+
+    pub(crate) fn settle_facts(
+        self,
+        budget: &RemoteBandwidthBudgetStore,
+        reservation: Option<&RemoteBandwidthReservation>,
+        followup: &mut ReplicaFactFollowupReport,
+        completed_at: UtcTimestamp,
+        store: &RemotesConfigStore,
+        selected: &RemoteSyncHostSnapshot,
+    ) -> Result<(), RemoteSyncError> {
+        // A concurrent disable/remove must never strand an unused reservation.
+        settle_budgeted_facts(budget, reservation, followup, completed_at);
+        self.with_selection(store, selected, || ())
     }
 }
 
 #[derive(Debug)]
-pub(crate) enum RemoteAggregateAttemptError {
+pub(crate) enum RemoteAttemptError {
+    Binding(RemoteSyncError),
+    Preflight(RemoteSyncError),
+    Admission(io::Error),
+    Paused(Box<RemoteBandwidthBudgetPause>, UtcTimestamp),
     Sync(RemoteSyncError),
     Settlement(io::Error),
     Fence(RemoteSyncError),
+    Finalize(RemoteSyncAttemptFinalizeError),
 }
 
-/// Resources bound to one already-admitted aggregate synchronization attempt.
-///
-/// Keeping the reservation beside its transport and durable state dependencies
-/// makes it difficult for manual and automatic callers to accidentally pair a
-/// report with another host's bandwidth admission.
-pub(crate) struct AdmittedRemoteAggregateAttempt<'a, L, T> {
-    config_store: &'a RemotesConfigStore,
-    selected: &'a RemoteSyncHostSnapshot,
-    runtime: &'a HistoryRuntime,
-    local: &'a mut L,
-    transport: &'a mut T,
-    bandwidth_budget: &'a RemoteBandwidthBudgetStore,
-    reservation: &'a RemoteBandwidthReservation,
+pub(crate) struct RemoteSyncAttempt<'a> {
+    pub(crate) config: &'a CollectConfig,
+    pub(crate) store: &'a RemotesConfigStore,
+    pub(crate) selected: &'a RemoteSyncHostSnapshot,
+    pub(crate) runtime: &'a HistoryRuntime,
+    pub(crate) profile_lease: &'a HistoryProfileLeaseGuard,
+    pub(crate) budget: &'a RemoteBandwidthBudgetStore,
+    pub(crate) health: &'a RemoteSyncHealthStore,
+    pub(crate) mode: RemoteSyncMode,
 }
 
-impl<'a, L, T> AdmittedRemoteAggregateAttempt<'a, L, T>
-where
-    L: RemoteDeltaLocalPhases,
-    T: RemoteDeltaTransport,
-{
-    /// Runs transport and persistence, settles transferred bytes, then applies
-    /// the caller-owned selection fence. Automatic sync uses that fence for
-    /// exact host/config eligibility; an explicit manual selection has no
-    /// additional automatic-eligibility check.
-    pub(crate) fn execute(
+impl RemoteSyncAttempt<'_> {
+    /// A containment failure must be published before fallible settlement or finalization.
+    /// The callback lets the scheduler stop immediately even if the durable pause failed.
+    pub(crate) fn run(
         self,
-        attempted_at: UtcTimestamp,
-        limits: RemoteSyncLimits,
-        completed_at: impl FnOnce() -> UtcTimestamp,
-        after_settlement: impl FnOnce() -> Result<(), RemoteSyncError>,
-    ) -> Result<RemoteSyncReport, RemoteAggregateAttemptError> {
-        let report = match sync_remote_delta_bounded(
-            self.config_store,
+        transport: &mut impl RemoteDeltaTransport,
+        fact_transport: &mut impl RemoteFactTransport,
+        mut limits: RemoteSyncLimits,
+        record_fact_health: bool,
+        on_fact_containment: impl FnOnce(io::Result<()>),
+    ) -> Result<(RemoteSyncReport, ReplicaFactFollowupReport), RemoteAttemptError> {
+        let host = self.selected.host();
+        let started_at = UtcTimestamp::now();
+        let binding =
+            build_remote_delta_ingest_binding(self.selected, self.runtime.profile_id().clone())
+                .map_err(RemoteAttemptError::Binding)?;
+        let mut local = SqliteRemoteDeltaLocalPhases::new(
+            self.runtime.ownership(),
+            self.runtime.source_history(),
+        );
+        let position = preflight_remote_delta_position(
+            self.store,
             self.selected,
-            self.runtime.profile_id().clone(),
-            self.local,
-            self.transport,
-            attempted_at,
-            limits,
-        ) {
-            Ok(report) => report,
-            Err(error) => {
-                if remote_sync_error_proves_transport_not_started(&error) {
-                    let _ = self.bandwidth_budget.cancel_attempt(
-                        self.reservation,
-                        UtcTimestamp::now().max(self.reservation.started_at()),
-                    );
-                }
-                return Err(RemoteAggregateAttemptError::Sync(error));
+            &binding,
+            &mut local,
+            started_at,
+        )
+        .map_err(RemoteAttemptError::Preflight)?;
+        let budget_now = self.mode.stage_time(started_at);
+        let reservation = match self
+            .budget
+            .begin_sync_attempt(
+                host.id(),
+                Some(&binding.source().node_id),
+                budget_now,
+                self.mode.aggregate_transfer_kind(&position),
+                limits.max_response_bytes,
+                limits.max_pages.get(),
+            )
+            .map_err(RemoteAttemptError::Admission)?
+        {
+            RemoteBandwidthAdmission::Granted(reservation) => reservation,
+            RemoteBandwidthAdmission::Paused(pause) => {
+                return Err(RemoteAttemptError::Paused(Box::new(pause), budget_now));
             }
         };
-
+        limits.max_response_bytes = reservation
+            .granted_response_bytes()
+            .map_err(RemoteAttemptError::Admission)?
+            .min(limits.max_response_bytes);
+        let report = sync_remote_delta_bounded(
+            self.store,
+            self.selected,
+            self.runtime.profile_id().clone(),
+            &mut local,
+            transport,
+            self.mode.stage_time(started_at),
+            limits,
+        )
+        .map_err(|error| {
+            if remote_sync_error_proves_transport_not_started(&error) {
+                let _ = self.budget.cancel_attempt(
+                    &reservation,
+                    UtcTimestamp::now().max(reservation.started_at()),
+                );
+            }
+            RemoteAttemptError::Sync(error)
+        })?;
         settle_successful_remote_aggregate(
-            self.bandwidth_budget,
-            self.reservation,
+            self.budget,
+            &reservation,
             &report,
-            completed_at().max(self.reservation.started_at()),
-            after_settlement,
+            UtcTimestamp::now().max(reservation.started_at()),
+            || self.mode.with_selection(self.store, self.selected, || ()),
         )?;
-        Ok(report)
+        let fact_started_at = UtcTimestamp::now();
+        let prepared = self
+            .mode
+            .prepare_facts(self.store, self.selected, || {
+                prepare_replica_fact_followup(
+                    self.selected,
+                    self.runtime,
+                    self.health,
+                    fact_started_at,
+                )
+            })
+            .map_err(RemoteAttemptError::Fence)?;
+        let (mut facts, reservation) =
+            self.execute_budgeted_facts(prepared, fact_transport, fact_started_at);
+        let completed_at = UtcTimestamp::now();
+        let containment =
+            facts.error_category() == Some(RemoteSyncErrorCategory::ProcessContainment);
+        if containment {
+            let write = if record_fact_health {
+                self.health
+                    .record_fact_sync_process_containment(
+                        host.id(),
+                        binding.source(),
+                        completed_at,
+                        host,
+                    )
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            on_fact_containment(write);
+        }
+        self.mode
+            .settle_facts(
+                self.budget,
+                reservation.as_ref(),
+                &mut facts,
+                completed_at,
+                self.store,
+                self.selected,
+            )
+            .map_err(RemoteAttemptError::Fence)?;
+        self.mode
+            .with_selection(self.store, self.selected, || {
+                if record_fact_health && !containment {
+                    let _ = self.health.record_fact_sync_outcome(
+                        host.id(),
+                        binding.source(),
+                        completed_at,
+                        facts.error_category(),
+                    );
+                }
+            })
+            .map_err(RemoteAttemptError::Fence)?;
+        finalize_remote_sync_attempt(self.profile_lease, self.store, self.selected, self.runtime)
+            .map_err(RemoteAttemptError::Finalize)?;
+        Ok((report, facts))
+    }
+
+    /// Runs the admitted follow-up after the caller has checked its host-selection policy.
+    /// The local branch claims no network budget. A remote cursor can expire and
+    /// require a complete snapshot, so the automatic caller always supplies its bulk policy.
+    fn execute_budgeted_facts(
+        &self,
+        prepared: Result<PreparedReplicaFactFollowup, ReplicaFactFollowupReport>,
+        transport: &mut impl RemoteFactTransport,
+        started_at: UtcTimestamp,
+    ) -> (
+        ReplicaFactFollowupReport,
+        Option<RemoteBandwidthReservation>,
+    ) {
+        let prepared = match prepared {
+            Ok(plan) => plan,
+            Err(report) => return (report, None),
+        };
+        let mut reservation = None;
+        let mut response_budget = None;
+        if prepared.requires_remote_transport() {
+            let limits = RemoteFactSyncLimits::default();
+            let admitted = match self.budget.begin_sync_attempt(
+                self.selected.host().id(),
+                self.selected.host().expected_source().map(|s| &s.node_id),
+                started_at,
+                self.mode.fact_transfer_kind(),
+                limits.max_response_bytes,
+                limits.max_exchanges_per_run(),
+            ) {
+                Ok(RemoteBandwidthAdmission::Granted(admitted)) => admitted,
+                Ok(RemoteBandwidthAdmission::Paused(_)) => {
+                    return (ReplicaFactFollowupReport::resource_attention(), None);
+                }
+                Err(_) => return (ReplicaFactFollowupReport::local_state_attention(), None),
+            };
+            let Ok(bytes) = admitted.granted_response_bytes() else {
+                return (
+                    ReplicaFactFollowupReport::local_state_attention(),
+                    Some(admitted),
+                );
+            };
+            response_budget = fact_limits_for_response_budget(bytes);
+            reservation = Some(admitted);
+        }
+        let report = execute_prepared_replica_fact_followup(
+            prepared,
+            self.store,
+            self.selected,
+            self.runtime,
+            self.health,
+            self.config,
+            transport,
+            started_at,
+            response_budget,
+        );
+        (report, reservation)
     }
 }
 
@@ -189,11 +334,11 @@ pub(crate) fn settle_successful_remote_aggregate(
     report: &RemoteSyncReport,
     completed_at: UtcTimestamp,
     after_settlement: impl FnOnce() -> Result<(), RemoteSyncError>,
-) -> Result<(), RemoteAggregateAttemptError> {
+) -> Result<(), RemoteAttemptError> {
     bandwidth_budget
         .complete_report(reservation, completed_at, report)
-        .map_err(RemoteAggregateAttemptError::Settlement)?;
-    after_settlement().map_err(RemoteAggregateAttemptError::Fence)
+        .map_err(RemoteAttemptError::Settlement)?;
+    after_settlement().map_err(RemoteAttemptError::Fence)
 }
 
 #[derive(Debug)]
@@ -204,7 +349,7 @@ pub(crate) enum RemoteSyncAttemptFinalizeError {
 
 /// Applies the common final fence only after aggregate and fact work has
 /// settled. The profile lease is checked before publishing source metadata.
-pub(crate) fn finalize_remote_sync_attempt(
+fn finalize_remote_sync_attempt(
     profile_lease: &HistoryProfileLeaseGuard,
     config_store: &RemotesConfigStore,
     selected: &RemoteSyncHostSnapshot,
@@ -228,71 +373,7 @@ pub(crate) fn remote_sync_error_proves_transport_not_started(error: &RemoteSyncE
     )
 }
 
-/// Runs the admitted follow-up after the caller has checked its host-selection policy.
-/// The local branch claims no network budget. A remote cursor can expire and
-/// require a complete snapshot, so the automatic caller always supplies its bulk policy.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_budgeted_facts(
-    prepared: Result<PreparedReplicaFactFollowup, ReplicaFactFollowupReport>,
-    store: &RemotesConfigStore,
-    selected: &RemoteSyncHostSnapshot,
-    runtime: &HistoryRuntime,
-    health: &RemoteSyncHealthStore,
-    config: &CollectConfig,
-    transport: &mut impl RemoteFactTransport,
-    budget: &RemoteBandwidthBudgetStore,
-    started_at: UtcTimestamp,
-    transfer: RemoteBandwidthTransferKind,
-) -> (
-    ReplicaFactFollowupReport,
-    Option<RemoteBandwidthReservation>,
-) {
-    let prepared = match prepared {
-        Ok(plan) => plan,
-        Err(report) => return (report, None),
-    };
-    let mut reservation = None;
-    let mut response_budget = None;
-    if prepared.requires_remote_transport() {
-        let limits = RemoteFactSyncLimits::default();
-        let admitted = match budget.begin_sync_attempt(
-            selected.host().id(),
-            selected.host().expected_source().map(|s| &s.node_id),
-            started_at,
-            transfer,
-            limits.max_response_bytes,
-            limits.max_exchanges_per_run(),
-        ) {
-            Ok(RemoteBandwidthAdmission::Granted(admitted)) => admitted,
-            Ok(RemoteBandwidthAdmission::Paused(_)) => {
-                return (ReplicaFactFollowupReport::resource_attention(), None);
-            }
-            Err(_) => return (ReplicaFactFollowupReport::local_state_attention(), None),
-        };
-        let Ok(bytes) = admitted.granted_response_bytes() else {
-            return (
-                ReplicaFactFollowupReport::local_state_attention(),
-                Some(admitted),
-            );
-        };
-        response_budget = fact_limits_for_response_budget(bytes);
-        reservation = Some(admitted);
-    }
-    let report = execute_prepared_replica_fact_followup(
-        prepared,
-        store,
-        selected,
-        runtime,
-        health,
-        config,
-        transport,
-        started_at,
-        response_budget,
-    );
-    (report, reservation)
-}
-
-pub(crate) fn settle_budgeted_facts(
+fn settle_budgeted_facts(
     bandwidth_budget: &RemoteBandwidthBudgetStore,
     reservation: Option<&RemoteBandwidthReservation>,
     followup: &mut ReplicaFactFollowupReport,

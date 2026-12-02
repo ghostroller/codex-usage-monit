@@ -19,9 +19,11 @@ use crate::history_ownership::{HistoryOwnershipState, OwnershipManifestStatus};
 use crate::history_profile_lease::{TryHistoryProfileLease, try_acquire_history_profile_lease};
 use crate::history_runtime::HistoryRuntime;
 use crate::project_mapping::ProjectMappingStore;
+#[cfg(test)]
+use crate::remote_bandwidth_budget::RemoteBandwidthTransferKind;
 use crate::remote_bandwidth_budget::{
     RemoteBandwidthAdmission, RemoteBandwidthBudgetLevel, RemoteBandwidthBudgetPausedError,
-    RemoteBandwidthBudgetStore, RemoteBandwidthReservation, RemoteBandwidthTransferKind,
+    RemoteBandwidthBudgetStore,
 };
 #[cfg(test)]
 use crate::remote_fact_sync::RemoteFactSyncLimits;
@@ -34,7 +36,7 @@ use crate::remote_sync::{
     try_acquire_remote_host_sync_lease,
 };
 use crate::remote_sync_attempt::{
-    PreparedRemoteAggregateLocal, RemoteAggregateAttemptError, finalize_remote_sync_attempt,
+    RemoteAttemptError, RemoteSyncAttempt, RemoteSyncAttemptFinalizeError, RemoteSyncMode,
 };
 #[cfg(test)]
 use crate::remote_sync_attempt::{
@@ -52,9 +54,9 @@ use crate::remote_transport::{
     probe_remote_with_agent_executable_and_environment, probe_remote_with_environment,
 };
 use crate::remotes_config::{RemoteHostConfig, RemotesConfig, RemotesConfigStore};
-use crate::replica_fact_followup::{
-    DeferredRemoteFactTransport, ReplicaFactFollowupReport, prepare_replica_fact_followup,
-};
+use crate::replica_fact_followup::DeferredRemoteFactTransport;
+#[cfg(test)]
+use crate::replica_fact_followup::ReplicaFactFollowupReport;
 use crate::time::{Duration as SignedDuration, UtcTimestamp};
 
 const CONFIG_ERROR_RETRY_BASE: Duration = Duration::from_secs(30);
@@ -443,188 +445,65 @@ where
         prepare_remote_source_metadata(&self.config_store, selected, &runtime)
             .map_err(RemoteSyncError::Local)?;
 
-        // Recover durable ingest state before reserving network budget. The
-        // exact persisted position survives service restarts, so an active
-        // cursor with no pagination fence is incremental while bootstrap or
-        // continuation positions remain bulk. The orchestrator repeats this
-        // short preflight after admission to fence concurrent changes.
-        let mut prepared =
-            PreparedRemoteAggregateLocal::new(&self.config_store, selected, &runtime)?;
-        let position = prepared.preflight(UtcTimestamp::now())?;
-        let transfer_kind = automatic_transfer_kind_for_position(&position);
-        let budget_now = UtcTimestamp::now();
-        let reservation = match prepared
-            .begin_budget_attempt(&self.bandwidth_budget, budget_now, transfer_kind, limits)
-            .map_err(RemoteSyncError::Local)?
-        {
-            RemoteBandwidthAdmission::Granted(reservation) => reservation,
-            RemoteBandwidthAdmission::Paused(pause) => {
+        let health = RemoteSyncHealthStore::new(self.state_root.clone());
+        let attempt = RemoteSyncAttempt {
+            config: &self.collect_config,
+            store: &self.config_store,
+            selected,
+            runtime: &runtime,
+            profile_lease: &profile_lease,
+            budget: &self.bandwidth_budget,
+            health: &health,
+            mode: RemoteSyncMode::Automatic,
+        };
+        match attempt.run(
+            &mut self.transport,
+            &mut self.fact_transport,
+            limits,
+            true,
+            |_| {
+                self.process_containment_uncertain = true;
+            },
+        ) {
+            Ok((report, _)) => Ok(report),
+            Err(RemoteAttemptError::Paused(pause, observed_at)) => {
                 if pause.level() == RemoteBandwidthBudgetLevel::Hard {
                     self.process_containment_uncertain =
-                        self.try_due_hard_pause_probe(selected, expected_source, budget_now);
+                        self.try_due_hard_pause_probe(selected, expected_source, observed_at);
                 }
-                return Err(RemoteSyncError::Local(io::Error::new(
+                Err(RemoteSyncError::Local(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    RemoteBandwidthBudgetPausedError::new(pause),
-                )));
+                    RemoteBandwidthBudgetPausedError::new(*pause),
+                )))
             }
-        };
-        let mut budgeted_limits = limits;
-        budgeted_limits.max_response_bytes = reservation
-            .granted_response_bytes()
-            .map_err(RemoteSyncError::Local)?;
-
-        // Local phases acquire and release their own short writer/config
-        // guards. No guard exists while the transport performs one-shot SSH.
-        let report = match prepared
-            .admitted_attempt(&mut self.transport, &self.bandwidth_budget, &reservation)
-            .execute(
-                UtcTimestamp::now(),
-                budgeted_limits,
-                UtcTimestamp::now,
-                || ensure_automatic_selection_current(&self.config_store, selected),
-            ) {
-            Ok(report) => report,
-            Err(RemoteAggregateAttemptError::Sync(error)) => {
+            Err(RemoteAttemptError::Sync(error)) => {
                 if RemoteSyncErrorCategory::from_sync_error(&error)
                     == RemoteSyncErrorCategory::ProcessContainment
                 {
-                    let _ = RemoteSyncHealthStore::new(self.state_root.clone())
-                        .record_process_containment_pause(
-                            selected.host().id(),
-                            expected_source,
-                            UtcTimestamp::now(),
-                            selected.host(),
-                        );
+                    let _ = health.record_process_containment_pause(
+                        selected.host().id(),
+                        expected_source,
+                        UtcTimestamp::now(),
+                        selected.host(),
+                    );
                     self.process_containment_uncertain = true;
                 }
-                return Err(error);
+                Err(error)
             }
-            Err(RemoteAggregateAttemptError::Settlement(error)) => {
-                return Err(RemoteSyncError::Local(error));
-            }
-            Err(RemoteAggregateAttemptError::Fence(error)) => return Err(error),
-        };
-        let fact_health = RemoteSyncHealthStore::new(self.state_root.clone());
-        let fact_started_at = UtcTimestamp::now();
-        let prepared = prepare_automatic_fact_followup_without_config_lock(
-            &self.config_store,
-            selected,
-            || prepare_replica_fact_followup(selected, &runtime, &fact_health, fact_started_at),
-        )?;
-        let (mut followup, fact_reservation) = crate::remote_sync_attempt::execute_budgeted_facts(
-            prepared,
-            &self.config_store,
-            selected,
-            &runtime,
-            &fact_health,
-            &self.collect_config,
-            &mut self.fact_transport,
-            &self.bandwidth_budget,
-            fact_started_at,
-            automatic_fact_transfer_kind(),
-        );
-        let fact_completed_at = UtcTimestamp::now();
-        let fact_process_containment =
-            followup.error_category() == Some(RemoteSyncErrorCategory::ProcessContainment);
-        if fact_process_containment {
-            // Persist the fail-closed host pause before later bandwidth,
-            // profile, or metadata bookkeeping can fail. A concurrent host
-            // edit changes the fingerprint and therefore cannot inherit it.
-            let _ = fact_health.record_fact_sync_process_containment(
-                selected.host().id(),
-                expected_source,
-                fact_completed_at,
-                selected.host(),
-            );
-            self.process_containment_uncertain = true;
+            Err(
+                RemoteAttemptError::Binding(error)
+                | RemoteAttemptError::Preflight(error)
+                | RemoteAttemptError::Fence(error),
+            ) => Err(error),
+            Err(
+                RemoteAttemptError::Admission(error)
+                | RemoteAttemptError::Settlement(error)
+                | RemoteAttemptError::Finalize(
+                    RemoteSyncAttemptFinalizeError::Profile(error)
+                    | RemoteSyncAttemptFinalizeError::Metadata(error),
+                ),
+            ) => Err(RemoteSyncError::Local(error)),
         }
-        settle_automatic_fact_attempt_before_final_fence(
-            &self.bandwidth_budget,
-            fact_reservation.as_ref(),
-            &mut followup,
-            fact_completed_at,
-            &self.config_store,
-            selected,
-        )?;
-        with_current_automatic_selection(&self.config_store, selected, || {
-            if !fact_process_containment {
-                let _ = fact_health.record_fact_sync_outcome(
-                    selected.host().id(),
-                    expected_source,
-                    fact_completed_at,
-                    followup.error_category(),
-                );
-            }
-        })?;
-        finalize_remote_sync_attempt(&profile_lease, &self.config_store, selected, &runtime)
-            .map_err(|error| match error {
-                crate::remote_sync_attempt::RemoteSyncAttemptFinalizeError::Profile(error)
-                | crate::remote_sync_attempt::RemoteSyncAttemptFinalizeError::Metadata(error) => {
-                    RemoteSyncError::Local(error)
-                }
-            })?;
-        Ok(report)
-    }
-}
-
-fn ensure_automatic_selection_current(
-    config_store: &RemotesConfigStore,
-    selected: &RemoteSyncHostSnapshot,
-) -> Result<(), RemoteSyncError> {
-    with_current_automatic_selection(config_store, selected, || ())
-}
-
-/// Runs the potentially inventory-wide, read-only fact planner without a
-/// remotes lock, then admits its result only if the exact selected host and
-/// config revision are still current. Execution repeats the same fence around
-/// every state-changing cursor/activation step.
-fn prepare_automatic_fact_followup_without_config_lock<R>(
-    config_store: &RemotesConfigStore,
-    selected: &RemoteSyncHostSnapshot,
-    prepare: impl FnOnce() -> R,
-) -> Result<R, RemoteSyncError> {
-    let prepared = prepare();
-    ensure_automatic_selection_current(config_store, selected)?;
-    Ok(prepared)
-}
-
-/// Settles every provably pre-transport or successful fact reservation before
-/// the final config fence. A concurrent disable/remove must be able to reject
-/// the late result without leaving a synthetic 24-hour reservation behind.
-/// Ambiguous post-transport failures remain reserved until expiry by design.
-fn settle_automatic_fact_attempt_before_final_fence(
-    bandwidth_budget: &RemoteBandwidthBudgetStore,
-    reservation: Option<&RemoteBandwidthReservation>,
-    followup: &mut ReplicaFactFollowupReport,
-    completed_at: UtcTimestamp,
-    config_store: &RemotesConfigStore,
-    selected: &RemoteSyncHostSnapshot,
-) -> Result<(), RemoteSyncError> {
-    crate::remote_sync_attempt::settle_budgeted_facts(
-        bandwidth_budget,
-        reservation,
-        followup,
-        completed_at,
-    );
-    ensure_automatic_selection_current(config_store, selected)
-}
-
-fn with_current_automatic_selection<R>(
-    config_store: &RemotesConfigStore,
-    selected: &RemoteSyncHostSnapshot,
-    operation: impl FnOnce() -> R,
-) -> Result<R, RemoteSyncError> {
-    let entered = std::cell::Cell::new(false);
-    match config_store.with_current_host(selected.config_revision(), selected.host(), || {
-        entered.set(true);
-        Ok(operation())
-    }) {
-        Ok(value) => Ok(value),
-        Err(_) if !entered.get() => Err(RemoteSyncError::ConfigurationChanged {
-            host_id: selected.host().id().to_owned(),
-        }),
-        Err(error) => Err(RemoteSyncError::Local(error)),
     }
 }
 
@@ -740,20 +619,6 @@ impl<T: AutomaticRemoteProbeTransport, F> FilesystemAutomaticRemoteSyncExecutor<
         }
         process_containment_uncertain
     }
-}
-
-fn automatic_transfer_kind_for_position(
-    position: &crate::remote_ingest_state::RemoteDeltaNextRequestPosition,
-) -> RemoteBandwidthTransferKind {
-    if position.delta_cursor.is_some() && position.exact_range.is_none() {
-        RemoteBandwidthTransferKind::AutomaticIncremental
-    } else {
-        RemoteBandwidthTransferKind::AutomaticBulk
-    }
-}
-
-fn automatic_fact_transfer_kind() -> RemoteBandwidthTransferKind {
-    RemoteBandwidthTransferKind::AutomaticBulk
 }
 
 fn local_collect_config(codex_home: PathBuf, redact_content: bool) -> CollectConfig {
@@ -1882,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_aggregate_rejects_changed_host_before_ingest_recovery() {
+    fn sync_attempt_rejects_changed_host_before_recovery_or_transport() {
         let directory = tempdir().unwrap();
         let state_root = directory.path().join("state");
         let codex_home = directory.path().join("codex-home");
@@ -1912,7 +1777,11 @@ mod tests {
             binding,
         )
         .unwrap();
-        let mut prepared = PreparedRemoteAggregateLocal::new(&store, &selected, &runtime).unwrap();
+        let profile_lease =
+            crate::history_application::acquire_runtime_profile_lease(&runtime).unwrap();
+        let budget = RemoteBandwidthBudgetStore::new(state_root.clone());
+        let health = RemoteSyncHealthStore::new(state_root);
+        let collect = local_collect_config(codex_home, false);
         store
             .update(
                 config.config_revision(),
@@ -1927,13 +1796,37 @@ mod tests {
             )
             .unwrap();
 
-        let error = prepared.preflight(UtcTimestamp::now()).unwrap_err();
-
-        assert!(matches!(
-            error,
-            RemoteSyncError::PreTransportConfigurationChanged { ref host_id } if host_id == "dev"
-        ));
-        assert!(!ingest.namespace_directory().exists());
+        for mode in [
+            RemoteSyncMode::Manual,
+            RemoteSyncMode::ManualOverride,
+            RemoteSyncMode::Automatic,
+        ] {
+            let attempt = RemoteSyncAttempt {
+                config: &collect,
+                store: &store,
+                selected: &selected,
+                runtime: &runtime,
+                profile_lease: &profile_lease,
+                budget: &budget,
+                health: &health,
+                mode,
+            };
+            let mut transport = RejectingTransport::default();
+            let error = attempt
+                .run(
+                    &mut transport,
+                    &mut DeferredRemoteFactTransport,
+                    RemoteSyncLimits::default(),
+                    true,
+                    |_| panic!("unexpected containment failure"),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, RemoteAttemptError::Preflight(RemoteSyncError::PreTransportConfigurationChanged { ref host_id }) if host_id == "dev")
+            );
+            assert_eq!(transport.calls, 0);
+            assert!(!ingest.namespace_directory().exists());
+        }
     }
 
     #[test]
@@ -2106,13 +1999,13 @@ mod tests {
                 &reservation,
                 &report,
                 UtcTimestamp::now().max(reservation.started_at()),
-                || ensure_automatic_selection_current(&store, &selected),
+                || RemoteSyncMode::Automatic.with_selection(&store, &selected, || ()),
             )
             .unwrap_err();
 
             assert!(matches!(
                 error,
-                RemoteAggregateAttemptError::Fence(RemoteSyncError::ConfigurationChanged { .. })
+                RemoteAttemptError::Fence(RemoteSyncError::ConfigurationChanged { .. })
             ));
             let usage = budget
                 .usage("dev", Some(&expected_source.node_id), UtcTimestamp::now())
@@ -2156,7 +2049,7 @@ mod tests {
                     "dev",
                     Some(&expected_source.node_id),
                     started_at,
-                    automatic_fact_transfer_kind(),
+                    RemoteSyncMode::Automatic.fact_transfer_kind(),
                     limits.max_response_bytes,
                     limits.max_exchanges_per_run(),
                 )
@@ -2172,15 +2065,16 @@ mod tests {
             store.update(config.config_revision(), mutation).unwrap();
 
             let mut followup = ReplicaFactFollowupReport::local_state_attention();
-            let error = settle_automatic_fact_attempt_before_final_fence(
-                &budget,
-                Some(&reservation),
-                &mut followup,
-                UtcTimestamp::now(),
-                &store,
-                &selected,
-            )
-            .unwrap_err();
+            let error = RemoteSyncMode::Automatic
+                .settle_facts(
+                    &budget,
+                    Some(&reservation),
+                    &mut followup,
+                    UtcTimestamp::now(),
+                    &store,
+                    &selected,
+                )
+                .unwrap_err();
 
             assert!(matches!(
                 error,
@@ -2212,14 +2106,10 @@ mod tests {
             let (planner_started_tx, planner_started_rx) = mpsc::channel();
             let (release_planner_tx, release_planner_rx) = mpsc::channel();
             let worker = thread::spawn(move || {
-                prepare_automatic_fact_followup_without_config_lock(
-                    &worker_store,
-                    &selected,
-                    || {
-                        planner_started_tx.send(()).unwrap();
-                        release_planner_rx.recv().unwrap();
-                    },
-                )
+                RemoteSyncMode::Automatic.prepare_facts(&worker_store, &selected, || {
+                    planner_started_tx.send(()).unwrap();
+                    release_planner_rx.recv().unwrap();
+                })
             });
             planner_started_rx
                 .recv_timeout(StdDuration::from_secs(1))
@@ -2959,7 +2849,7 @@ mod tests {
             known_live_revision: None,
         };
         assert_eq!(
-            automatic_transfer_kind_for_position(&incremental),
+            RemoteSyncMode::Automatic.aggregate_transfer_kind(&incremental),
             RemoteBandwidthTransferKind::AutomaticIncremental
         );
 
@@ -2972,7 +2862,7 @@ mod tests {
             known_live_revision: None,
         };
         assert_eq!(
-            automatic_transfer_kind_for_position(&continuation),
+            RemoteSyncMode::Automatic.aggregate_transfer_kind(&continuation),
             RemoteBandwidthTransferKind::AutomaticBulk
         );
         let bootstrap = crate::remote_ingest_state::RemoteDeltaNextRequestPosition {
@@ -2981,11 +2871,11 @@ mod tests {
             known_live_revision: None,
         };
         assert_eq!(
-            automatic_transfer_kind_for_position(&bootstrap),
+            RemoteSyncMode::Automatic.aggregate_transfer_kind(&bootstrap),
             RemoteBandwidthTransferKind::AutomaticBulk
         );
         assert_eq!(
-            automatic_fact_transfer_kind(),
+            RemoteSyncMode::Automatic.fact_transfer_kind(),
             RemoteBandwidthTransferKind::AutomaticBulk,
             "fact cursors can expire remotely, so automatic facts must never bypass the bulk cap",
         );

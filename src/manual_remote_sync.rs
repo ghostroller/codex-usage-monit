@@ -4,10 +4,7 @@ use crate::history_application::{
     acquire_runtime_profile_lease, runtime_requires_sqlite_initialization,
 };
 use crate::history_runtime::HistoryRuntime;
-use crate::remote_bandwidth_budget::{
-    RemoteBandwidthAdmission, RemoteBandwidthBudgetPause, RemoteBandwidthBudgetStore,
-    RemoteBandwidthTransferKind,
-};
+use crate::remote_bandwidth_budget::{RemoteBandwidthBudgetPause, RemoteBandwidthBudgetStore};
 use crate::remote_fact_sync::RemoteFactTransport;
 use crate::remote_source_metadata::prepare_remote_source_metadata;
 use crate::remote_sync::{
@@ -15,13 +12,12 @@ use crate::remote_sync::{
     try_acquire_remote_host_sync_lease,
 };
 use crate::remote_sync_attempt::{
-    PreparedRemoteAggregateLocal, RemoteAggregateAttemptError, RemoteSyncAttemptFinalizeError,
-    finalize_remote_sync_attempt,
+    RemoteAttemptError, RemoteSyncAttempt, RemoteSyncAttemptFinalizeError, RemoteSyncMode,
 };
 use crate::remote_sync_health::{RemoteSyncErrorCategory, RemoteSyncHealthStore};
 use crate::remotes_config::RemotesConfigStore;
 use crate::remotes_config::ensure_expected_remote_config_revision;
-use crate::replica_fact_followup::{ReplicaFactFollowupReport, prepare_replica_fact_followup};
+use crate::replica_fact_followup::ReplicaFactFollowupReport;
 use crate::service::{
     TryRecorderInstanceLock, default_status_file, incompatible_recorder_for_cutover,
     try_acquire_recorder_instance_lock,
@@ -109,83 +105,54 @@ pub(crate) fn sync(
     let health_store = RemoteSyncHealthStore::new(runtime.state_root().to_path_buf());
     let bandwidth_budget = RemoteBandwidthBudgetStore::new(runtime.state_root().to_path_buf());
     let health_ready = prepare_manual_remote_sync_health(&health_store, store, &health_warning);
-    let attempted_at = UtcTimestamp::now();
     let source = host.expected_source().cloned();
-    let transfer_kind = if ignore_budget {
-        RemoteBandwidthTransferKind::ManualOverride
-    } else {
-        RemoteBandwidthTransferKind::Manual
+    let attempt = RemoteSyncAttempt {
+        config: collect_config,
+        store,
+        selected: &selected,
+        runtime: &runtime,
+        profile_lease: &history_profile_lease,
+        budget: &bandwidth_budget,
+        health: &health_store,
+        mode: if ignore_budget {
+            RemoteSyncMode::ManualOverride
+        } else {
+            RemoteSyncMode::Manual
+        },
     };
-    let mut limits = RemoteSyncLimits::default();
-    let mut prepared = PreparedRemoteAggregateLocal::new(store, &selected, &runtime)
-        .map_err(anyhow::Error::new)?;
-    if let Err(error) = prepared.preflight(attempted_at) {
+    let record_local_failure = || {
         let health_write = if health_ready {
             health_store
-                .record_sync_error_for_config(
+                .record_failure(
                     host.id(),
                     source.as_ref(),
                     UtcTimestamp::now(),
-                    &error,
+                    RemoteSyncErrorCategory::LocalState,
                     None,
-                    selected.host(),
                 )
                 .map(|_| ())
         } else {
             Ok(())
         };
-        finish_manual_remote_sync_health(
-            &health_store,
-            store,
-            health_write.map(|_| ()),
-            &health_warning,
-        );
-        return Err(anyhow::Error::new(error));
-    }
-    let reservation = match prepared.begin_budget_attempt(
-        &bandwidth_budget,
-        attempted_at,
-        transfer_kind,
-        limits,
-    )? {
-        RemoteBandwidthAdmission::Granted(reservation) => reservation,
-        RemoteBandwidthAdmission::Paused(pause) => {
-            let completed_at = UtcTimestamp::now();
-            let health_write = if health_ready {
-                health_store
-                    .record_pause(
-                        host.id(),
-                        source.as_ref(),
-                        completed_at,
-                        pause.level(),
-                        pause.resume_at(),
-                    )
-                    .map(|_| ())
-            } else {
-                Ok(())
-            };
-            finish_manual_remote_sync_health(
-                &health_store,
-                store,
-                health_write.map(|_| ()),
-                &health_warning,
-            );
-            return Err(manual_remote_bandwidth_pause_error(
-                host.id(),
-                &pause,
-                ignore_budget,
-            ));
-        }
+        finish_manual_remote_sync_health(&health_store, store, health_write, &health_warning);
     };
-    limits.max_response_bytes = reservation
-        .granted_response_bytes()?
-        .min(limits.max_response_bytes);
-    let sync_result = prepared
-        .admitted_attempt(transport, &bandwidth_budget, &reservation)
-        .execute(attempted_at, limits, UtcTimestamp::now, || Ok(()));
-    let report = match sync_result {
-        Ok(report) => report,
-        Err(RemoteAggregateAttemptError::Sync(error)) => {
+    let (report, fact_followup) = match attempt.run(
+        transport,
+        fact_transport,
+        RemoteSyncLimits::default(),
+        health_ready,
+        |result| {
+            if result.is_err() {
+                health_warning();
+            }
+        },
+    ) {
+        Ok(outcome) => outcome,
+        Err(RemoteAttemptError::Binding(error) | RemoteAttemptError::Fence(error)) => {
+            return Err(anyhow::Error::new(error));
+        }
+        Err(RemoteAttemptError::Admission(error)) => return Err(error.into()),
+        Err(RemoteAttemptError::Preflight(error) | RemoteAttemptError::Sync(error)) => {
             let health_write = if health_ready {
                 health_store
                     .record_sync_error_for_config(
@@ -200,124 +167,49 @@ pub(crate) fn sync(
             } else {
                 Ok(())
             };
-            finish_manual_remote_sync_health(
-                &health_store,
-                store,
-                health_write.map(|_| ()),
-                &health_warning,
-            );
+            finish_manual_remote_sync_health(&health_store, store, health_write, &health_warning);
             return Err(anyhow::Error::new(error));
         }
-        Err(RemoteAggregateAttemptError::Settlement(error)) => {
+        Err(RemoteAttemptError::Paused(pause, _)) => {
+            let completed_at = UtcTimestamp::now();
             let health_write = if health_ready {
                 health_store
-                    .record_failure(
+                    .record_pause(
                         host.id(),
                         source.as_ref(),
-                        UtcTimestamp::now(),
-                        RemoteSyncErrorCategory::LocalState,
-                        None,
+                        completed_at,
+                        pause.level(),
+                        pause.resume_at(),
                     )
                     .map(|_| ())
             } else {
                 Ok(())
             };
-            finish_manual_remote_sync_health(
-                &health_store,
-                store,
-                health_write.map(|_| ()),
-                &health_warning,
-            );
+            finish_manual_remote_sync_health(&health_store, store, health_write, &health_warning);
+            return Err(manual_remote_bandwidth_pause_error(
+                host.id(),
+                &pause,
+                ignore_budget,
+            ));
+        }
+        Err(RemoteAttemptError::Settlement(error)) => {
+            record_local_failure();
             return Err(anyhow::anyhow!(
                 "remote sync for {host_id:?} received and committed data but could not persist its bandwidth charge: {error}"
             ));
         }
-        Err(RemoteAggregateAttemptError::Fence(error)) => {
-            return Err(anyhow::Error::new(error));
+        Err(RemoteAttemptError::Finalize(error)) => {
+            record_local_failure();
+            return match error {
+                RemoteSyncAttemptFinalizeError::Profile(error) => Err(anyhow::anyhow!(
+                    "remote sync for {host_id:?} could not revalidate its history profile after SSH: {error}"
+                )),
+                RemoteSyncAttemptFinalizeError::Metadata(error) => Err(anyhow::Error::new(error)),
+            };
         }
     };
-
-    // Replica facts are a best-effort refinement after the aggregate page is
-    // committed and charged. They receive a second admission so they cannot
-    // consume bytes that the rolling host budget did not explicitly grant.
-    let fact_started_at = UtcTimestamp::now();
-    let prepared =
-        prepare_replica_fact_followup(&selected, &runtime, &health_store, fact_started_at);
-    let (mut fact_followup, fact_reservation) = crate::remote_sync_attempt::execute_budgeted_facts(
-        prepared,
-        store,
-        &selected,
-        &runtime,
-        &health_store,
-        collect_config,
-        fact_transport,
-        &bandwidth_budget,
-        fact_started_at,
-        transfer_kind,
-    );
-    let fact_completed_at = UtcTimestamp::now();
     let fact_process_containment =
         fact_followup.error_category() == Some(RemoteSyncErrorCategory::ProcessContainment);
-    if fact_process_containment
-        && health_ready
-        && let Some(expected_source) = source.as_ref()
-        && health_store
-            .record_fact_sync_process_containment(
-                host.id(),
-                expected_source,
-                fact_completed_at,
-                selected.host(),
-            )
-            .is_err()
-    {
-        health_warning();
-    }
-    crate::remote_sync_attempt::settle_budgeted_facts(
-        &bandwidth_budget,
-        fact_reservation.as_ref(),
-        &mut fact_followup,
-        fact_completed_at,
-    );
-    if !fact_process_containment
-        && health_ready
-        && let Some(expected_source) = source.as_ref()
-    {
-        let _ = health_store.record_fact_sync_outcome(
-            host.id(),
-            expected_source,
-            fact_completed_at,
-            fact_followup.error_category(),
-        );
-    }
-    if let Err(error) =
-        finalize_remote_sync_attempt(&history_profile_lease, store, &selected, &runtime)
-    {
-        let health_write = if health_ready {
-            health_store
-                .record_failure(
-                    host.id(),
-                    source.as_ref(),
-                    UtcTimestamp::now(),
-                    RemoteSyncErrorCategory::LocalState,
-                    None,
-                )
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        finish_manual_remote_sync_health(
-            &health_store,
-            store,
-            health_write.map(|_| ()),
-            &health_warning,
-        );
-        return match error {
-            RemoteSyncAttemptFinalizeError::Profile(error) => Err(anyhow::anyhow!(
-                "remote sync for {host_id:?} could not revalidate its history profile after SSH: {error}"
-            )),
-            RemoteSyncAttemptFinalizeError::Metadata(error) => Err(anyhow::Error::new(error)),
-        };
-    }
     let completed_at = UtcTimestamp::now();
     let health_write = if health_ready {
         if fact_process_containment {
@@ -345,12 +237,7 @@ pub(crate) fn sync(
     } else {
         Ok(())
     };
-    finish_manual_remote_sync_health(
-        &health_store,
-        store,
-        health_write.map(|_| ()),
-        &health_warning,
-    );
+    finish_manual_remote_sync_health(&health_store, store, health_write, &health_warning);
     if fact_process_containment {
         return Err(anyhow::anyhow!(
             "remote sync for {host_id:?} committed its aggregate page, but a session-fact SSH helper could not be fully reclaimed; automatic synchronization for this host is paused until its host configuration changes or an explicit test/sync succeeds"
