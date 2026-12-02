@@ -449,39 +449,36 @@ fn sqlite_fact_projection_stamp_and_active_proof_roll_back_together_then_retry()
             .unwrap();
         let revision = source_history.load_facts_projection_revision().unwrap();
         assert_eq!(revision, 1);
-        database
-            .write(|connection| {
-                // Keep the injected trigger inside one validated connection.
-                // A persisted trigger is correctly rejected by schema safety.
-                connection
-                    .execute_batch(
-                        "CREATE TRIGGER fail_fact_projection_stamp BEFORE INSERT ON history_state
-                 WHEN NEW.state_key='facts-query-publication.json'
-                 BEGIN SELECT RAISE(FAIL,'reject facts projection stamp'); END",
-                    )
-                    .map_err(crate::source_history::database::sql_error)?;
-                let failed = try_publish(&store, &replica, FactBatchKind::Delta, true).unwrap_err();
-                assert!(
-                    failed.to_string().contains("reject facts projection stamp"),
-                    "{failed}"
-                );
-                assert_eq!(source_history.load_facts_projection_revision()?, revision);
-                let after_failure = source_history
-                    .load_active_fact_set(&source, redaction, replica.replica.thread_id())?
-                    .unwrap();
-                assert_eq!(
-                    after_failure, before,
-                    "a failing stamp write must roll back the earlier active proof/cursor switch"
-                );
-                connection
-                    .execute_batch("DROP TRIGGER fail_fact_projection_stamp")
-                    .map_err(crate::source_history::database::sql_error)
+        let set_revision = |value: u64| {
+            database.write(|connection| {
+                crate::source_history::database::set_state(
+                    connection,
+                    "facts-query-publication.json",
+                    &value,
+                )
             })
-            .unwrap();
+        };
+        // The increment runs after the active proof/cursor switch in the publication transaction.
+        set_revision(u64::MAX).unwrap();
+        let failed = try_publish(&store, &replica, FactBatchKind::Delta, true).unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            failed.to_string(),
+            "facts query publication revision overflow"
+        );
         assert_eq!(
             source_history.load_facts_projection_revision().unwrap(),
-            revision
+            u64::MAX
         );
+        let after_failure = source_history
+            .load_active_fact_set(&source, redaction, replica.replica.thread_id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_failure, before,
+            "a failing stamp increment must roll back the earlier active proof/cursor switch"
+        );
+        set_revision(revision).unwrap();
         assert!(publish(&store, &replica, FactBatchKind::Delta, true).activated);
         assert_eq!(
             source_history.load_facts_projection_revision().unwrap(),
