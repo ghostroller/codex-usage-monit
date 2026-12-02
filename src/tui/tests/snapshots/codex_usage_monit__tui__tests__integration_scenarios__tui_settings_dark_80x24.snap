@@ -12,7 +12,7 @@ rows:
 05|│  [L]EST Longx                Off     ││  [A]API equivalent           On      │
 06|└──────────────────────────────────────┘└ [↑↓]Select [↵]Toggle ────────────────┘
 07|┌ Remote sources───────────────────────────────────────────────────────────────┐
-08|│[G]Automatic sync: Off                                                        │
+08|│[G]Automatic sync: Off  active 60s · idle 300s                                │
 09|│No configured or retained remote sources                                      │
 10|│                                                                              │
 11|│[N]New  [E]Edit  [P]Pair  [D]Remove  [B]Update node                           │
@@ -95,7 +95,7 @@ styles:
 07:001+015 fg=#f4f6f8 bg=#121417 mods=bold text=" Remote sources"
 07:016+064 fg=#4b525c bg=#121417 mods=none text="───────────────────────────────────────────────────────────────┐"
 08:000+001 fg=#4b525c bg=#121417 mods=none text="│"
-08:001+022 fg=#7e8691 bg=#121417 mods=none text="[G]Automatic sync: Off"
+08:001+046 fg=#7e8691 bg=#121417 mods=none text="[G]Automatic sync: Off  active 60s · idle 300s"
 08:079+001 fg=#4b525c bg=#121417 mods=none text="│"
 09:000+001 fg=#4b525c bg=#121417 mods=none text="│"
 09:001+078 fg=#7e8691 bg=#121417 mods=none text="No configured or retained remote sources                                      "

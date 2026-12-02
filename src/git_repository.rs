@@ -10,27 +10,17 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::io::{self, Read};
-#[cfg(unix)]
-use std::os::fd::AsRawFd as _;
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
-#[cfg(windows)]
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-use crate::process_tree::{
-    ProcessTree as GitProcessTree, attach_process_tree as attach_git_process_tree,
-    configure_process_tree as configure_git_process_tree,
-};
+use crate::bounded_process::NonblockingPipe;
+use crate::process_tree::{ProcessTree, TreeOwnership, with_cleanup};
 use crate::remote_protocol::GitRepositoryFingerprint;
 use crate::time::{Duration as SignedDuration, UtcTimestamp};
 use crate::trace::{TraceFields, TraceOutcome, process_trace_log};
@@ -44,7 +34,6 @@ const GIT_COLLECTION_BUDGET: Duration = Duration::from_millis(2_500);
 const GIT_EVIDENCE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const GIT_READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
-const GIT_PROCESS_REAP_TIMEOUT: Duration = Duration::from_millis(100);
 const PERSISTENT_CACHE_FORMAT_VERSION: u32 = 1;
 const PERSISTENT_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PERSISTENT_CACHE_MAX_ENTRIES: usize = 32_768;
@@ -772,28 +761,15 @@ fn bounded_command_output_inner(
     ] {
         command.env_remove(name);
     }
-    configure_git_process_tree(&mut command);
-
-    let mut child = command.spawn()?;
-    let mut process_tree = match attach_git_process_tree(&mut child) {
-        Ok(process_tree) => process_tree,
-        Err(error) => {
-            kill_and_reap_git_child(&mut child)?;
-            return Err(error);
-        }
+    TreeOwnership::Owned.configure(&mut command);
+    let mut process_tree = TreeOwnership::Owned.attach(command.spawn()?)?;
+    let Some(stdout) = process_tree.take_stdout() else {
+        return with_cleanup(
+            Err(io::Error::other("git stdout pipe was not created")),
+            process_tree.terminate_and_reap().map(drop),
+        );
     };
-    let Some(stdout) = child.stdout.take() else {
-        terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-        return Err(io::Error::other("git stdout pipe was not created"));
-    };
-    #[cfg(unix)]
-    {
-        bounded_command_output_unix(child, process_tree, stdout, timeout)
-    }
-    #[cfg(windows)]
-    {
-        bounded_command_output_windows(child, process_tree, stdout, timeout)
-    }
+    capture_git_stdout(process_tree, stdout, timeout)
 }
 
 fn git_operation_kind(arguments: &[&str]) -> &'static str {
@@ -819,17 +795,15 @@ fn git_io_error_kind(error: &io::Error) -> &'static str {
     }
 }
 
-#[cfg(unix)]
-fn bounded_command_output_unix(
-    mut child: Child,
-    mut process_tree: GitProcessTree,
-    mut stdout: ChildStdout,
+fn capture_git_stdout(
+    mut process_tree: ProcessTree,
+    stdout: ChildStdout,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
-    if let Err(error) = set_nonblocking(&stdout) {
-        terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-        return Err(error);
-    }
+    let mut stdout = match NonblockingPipe::new(stdout) {
+        Ok(stdout) => stdout,
+        Err(error) => return with_cleanup(Err(error), process_tree.terminate_and_reap().map(drop)),
+    };
     let deadline = Instant::now() + timeout;
     let mut output = Vec::with_capacity(MAX_GIT_OUTPUT_BYTES.min(4096));
     let mut stdout_closed = false;
@@ -838,30 +812,21 @@ fn bounded_command_output_unix(
             stdout_closed = match drain_nonblocking_git_stdout(&mut stdout, &mut output) {
                 Ok(closed) => closed,
                 Err(error) => {
-                    terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-                    drop(stdout);
-                    return Err(error);
+                    return with_cleanup(Err(error), process_tree.terminate_and_reap().map(drop));
                 }
             };
         }
-        let status = match child.try_wait() {
+        let exited = match process_tree.exited() {
             Ok(status) => status,
             Err(error) => {
-                terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-                return Err(error);
+                return with_cleanup(Err(error), process_tree.terminate_and_reap().map(drop));
             }
         };
-        if let Some(status) = status {
-            terminate_and_reap_git_child(&mut process_tree, &mut child)?;
+        if exited {
+            let status = process_tree.terminate_and_reap()?;
             let drain_deadline = deadline.min(Instant::now() + GIT_READER_DRAIN_TIMEOUT);
             while !stdout_closed && Instant::now() < drain_deadline {
-                stdout_closed = match drain_nonblocking_git_stdout(&mut stdout, &mut output) {
-                    Ok(closed) => closed,
-                    Err(error) => {
-                        drop(stdout);
-                        return Err(error);
-                    }
-                };
+                stdout_closed = drain_nonblocking_git_stdout(&mut stdout, &mut output)?;
                 if !stdout_closed {
                     thread::sleep(GIT_POLL_INTERVAL);
                 }
@@ -885,71 +850,27 @@ fn bounded_command_output_unix(
             return Ok(output);
         }
         if Instant::now() >= deadline {
-            terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-            drop(stdout);
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "git command exceeded the collection timeout",
-            ));
+            return with_cleanup(
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "git command exceeded the collection timeout",
+                )),
+                process_tree.terminate_and_reap().map(drop),
+            );
         }
         thread::sleep(GIT_POLL_INTERVAL);
     }
 }
 
-fn terminate_and_reap_git_child(
-    process_tree: &mut GitProcessTree,
-    child: &mut Child,
-) -> io::Result<()> {
-    process_tree.terminate(child);
-    kill_and_reap_git_child(child)
-}
-
-fn kill_and_reap_git_child(child: &mut Child) -> io::Result<()> {
-    match child.try_wait() {
-        Ok(Some(_)) => return Ok(()),
-        Ok(None) => {}
-        Err(error) => return Err(error),
-    }
-    let kill_error = child.kill().err();
-    let deadline = Instant::now() + GIT_PROCESS_REAP_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) if Instant::now() < deadline => thread::sleep(GIT_POLL_INTERVAL),
-            Ok(None) => {
-                return Err(kill_error.unwrap_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "git primary did not exit within the cleanup bound",
-                    )
-                }));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn set_nonblocking(stdout: &ChildStdout) -> io::Result<()> {
-    let descriptor = stdout.as_raw_fd();
-    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 fn drain_nonblocking_git_stdout(
-    stdout: &mut ChildStdout,
+    stdout: &mut NonblockingPipe<ChildStdout>,
     output: &mut Vec<u8>,
 ) -> io::Result<bool> {
     let mut buffer = [0_u8; 4096];
     loop {
-        match stdout.read(&mut buffer) {
+        let remaining = MAX_GIT_OUTPUT_BYTES.saturating_sub(output.len());
+        let requested = buffer.len().min(remaining + 1);
+        match stdout.read(&mut buffer[..requested]) {
             Ok(0) => return Ok(true),
             Ok(read) => {
                 output.extend_from_slice(&buffer[..read]);
@@ -965,146 +886,6 @@ fn drain_nonblocking_git_stdout(
             Err(error) => return Err(error),
         }
     }
-}
-
-#[cfg(windows)]
-fn bounded_command_output_windows(
-    mut child: Child,
-    mut process_tree: GitProcessTree,
-    mut stdout: ChildStdout,
-    timeout: Duration,
-) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + timeout;
-    let mut output = Vec::with_capacity(MAX_GIT_OUTPUT_BYTES.min(4096));
-    let mut stdout_closed = false;
-    loop {
-        if !stdout_closed {
-            stdout_closed = match drain_peeked_git_stdout(&mut stdout, &mut output) {
-                Ok(closed) => closed,
-                Err(error) => {
-                    terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-                    drop(stdout);
-                    return Err(error);
-                }
-            };
-        }
-
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(error) => {
-                terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-                return Err(error);
-            }
-        };
-        if let Some(status) = status {
-            // The primary process may exit while a helper it spawned still
-            // owns the stdout pipe. Always close the isolated process tree
-            // before the final bounded, nonblocking pipe drain.
-            terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-            let drain_deadline = deadline.min(Instant::now() + GIT_READER_DRAIN_TIMEOUT);
-            while !stdout_closed && Instant::now() < drain_deadline {
-                stdout_closed = drain_peeked_git_stdout(&mut stdout, &mut output)?;
-                if !stdout_closed {
-                    thread::sleep(GIT_POLL_INTERVAL);
-                }
-            }
-            if !stdout_closed {
-                // A breakaway helper can remain outside the Job object and
-                // retain the write end. We own no reader thread: dropping the
-                // read handle here leaves no task or descriptor behind.
-                drop(stdout);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "git stdout remained open after process-tree cleanup",
-                ));
-            }
-            if !status.success() {
-                return Err(status.code().map_or_else(
-                    || io::Error::other("git command terminated without an exit status"),
-                    |code| io::Error::other(GitCommandExit(code)),
-                ));
-            }
-            return Ok(output);
-        }
-        if Instant::now() >= deadline {
-            terminate_and_reap_git_child(&mut process_tree, &mut child)?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "git command exceeded the collection timeout",
-            ));
-        }
-        thread::sleep(GIT_POLL_INTERVAL);
-    }
-}
-
-#[cfg(windows)]
-fn drain_peeked_git_stdout(stdout: &mut ChildStdout, output: &mut Vec<u8>) -> io::Result<bool> {
-    let mut buffer = [0_u8; 4096];
-    loop {
-        let mut available = 0_u32;
-        if unsafe {
-            PeekNamedPipe(
-                stdout.as_raw_handle().cast(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            return if windows_pipe_is_closed(&error) {
-                Ok(true)
-            } else {
-                Err(error)
-            };
-        }
-        if available == 0 {
-            return Ok(false);
-        }
-        if output.len() >= MAX_GIT_OUTPUT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "git output exceeded the collection limit",
-            ));
-        }
-        let remaining_with_sentinel = MAX_GIT_OUTPUT_BYTES
-            .saturating_add(1)
-            .saturating_sub(output.len());
-        let requested = usize::try_from(available)
-            .unwrap_or(usize::MAX)
-            .min(buffer.len())
-            .min(remaining_with_sentinel);
-        match stdout.read(&mut buffer[..requested]) {
-            Ok(0) => return Ok(true),
-            Ok(read) => {
-                output.extend_from_slice(&buffer[..read]);
-                if output.len() > MAX_GIT_OUTPUT_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "git output exceeded the collection limit",
-                    ));
-                }
-            }
-            Err(error) if windows_pipe_is_closed(&error) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-#[cfg(windows)]
-fn windows_pipe_is_closed(error: &io::Error) -> bool {
-    error
-        .raw_os_error()
-        .and_then(|code| u32::try_from(code).ok())
-        .is_some_and(|code| {
-            matches!(
-                code,
-                ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
-            )
-        })
 }
 
 #[cfg(unix)]
@@ -2031,7 +1812,7 @@ print('ready', end='', flush=True)
     #[cfg(unix)]
     #[test]
     fn missing_process_group_still_kills_and_reaps_the_exact_primary() {
-        let mut child = Command::new("sleep")
+        let child = Command::new("sleep")
             .arg("5")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2039,9 +1820,10 @@ print('ready', end='', flush=True)
             .spawn()
             .unwrap();
         let pid = child.id() as libc::pid_t;
-        let mut process_tree = GitProcessTree(Some(libc::pid_t::MAX));
+        // Without process_group(0), there is no process group named by this child PID.
+        let mut process_tree = TreeOwnership::Owned.attach(child).unwrap();
         let started = Instant::now();
-        terminate_and_reap_git_child(&mut process_tree, &mut child).unwrap();
+        process_tree.terminate_and_reap().unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));

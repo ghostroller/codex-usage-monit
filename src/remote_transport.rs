@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 #[cfg(windows)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -24,24 +24,14 @@ use serde::de::DeserializeOwned;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle as _;
 #[cfg(windows)]
-use std::os::windows::process::CommandExt as _;
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 #[cfg(windows)]
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, GetCurrentProcess, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+use crate::bounded_process::{NonblockingChildStdin, NonblockingPipe};
+use crate::process_tree::{ProcessTree, TreeOwnership};
 use crate::remote_agent::current_accepted_revisions;
 use crate::remote_protocol::{
     EmptyRemotePayload, ProbeRequest, REMOTE_PROTOCOL_VERSION, RemoteExportRequest,
@@ -146,12 +136,12 @@ impl TuiProcessTreeInheritanceContract {
         );
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn apply_environment_for_test(&self, command: &mut Command) {
         self.apply_environment(command);
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn token_for_test(&self) -> &str {
         &self.token
     }
@@ -359,39 +349,17 @@ impl SshCommandEnvironment {
 pub(crate) fn ensure_current_process_remote_containment() -> io::Result<()> {
     static OUTER_JOB: OnceLock<Result<(), String>> = OnceLock::new();
     match OUTER_JOB.get_or_init(|| {
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
+        let job = crate::process_tree::kill_on_close_job()
+            .map_err(|error| format!("could not create the process-level remote Job: {error}"))?;
+        // SAFETY: both the owned job and the current-process pseudo-handle are live.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
             return Err(format!(
-                "could not create the process-level remote Job: {}",
+                "could not attach this process to the process-level remote Job: {}",
                 io::Error::last_os_error()
             ));
         }
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            unsafe { CloseHandle(job) };
-            return Err(format!(
-                "could not configure the process-level remote Job: {error}"
-            ));
-        }
-        if unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) } == 0 {
-            let error = io::Error::last_os_error();
-            unsafe { CloseHandle(job) };
-            return Err(format!(
-                "could not attach this process to the process-level remote Job: {error}"
-            ));
-        }
-        // Do not close `job`: kill-on-close must remain armed for the complete
-        // process lifetime, including abrupt console/service termination.
+        // Keep kill-on-close armed until the OS closes the process handle table.
+        std::mem::forget(job);
         Ok(())
     }) {
         Ok(()) => Ok(()),
@@ -1201,8 +1169,13 @@ where
         .ok_or(RemoteTransportError::InvalidTimeout)?;
     let mut command = build_ssh_command(&ssh_program, ssh_host, agent_executable)?;
     environment.apply(&mut command);
-    configure_process_tree(&mut command, environment.owns_process_tree());
-    let mut child = command
+    let ownership = if environment.owns_process_tree() {
+        TreeOwnership::Owned
+    } else {
+        TreeOwnership::Inherited
+    };
+    ownership.configure(&mut command);
+    let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1211,51 +1184,45 @@ where
             error,
             cleanup_error: None,
         })?;
-    let mut process_tree = match attach_process_tree(&mut child, environment.owns_process_tree()) {
-        Ok(process_tree) => process_tree,
-        Err(error) => {
-            let cleanup_error = kill_and_reap_bounded(child);
-            return Err(RemoteTransportError::ProcessIsolation {
-                error,
-                cleanup_error,
-            });
-        }
-    };
+    let mut process_tree =
+        ownership
+            .attach(child)
+            .map_err(|failure| RemoteTransportError::ProcessIsolation {
+                error: failure.error,
+                cleanup_error: failure.cleanup,
+            })?;
 
-    let Some(stdin) = child.stdin.take() else {
-        let cleanup_error = terminate_and_reap_bounded(process_tree, child);
+    let Some(stdin) = process_tree.take_stdin() else {
+        let cleanup_error = process_tree.terminate_and_reap().err();
         return Err(RemoteTransportError::Spawn {
             error: io::Error::other("system SSH stdin pipe is unavailable"),
             cleanup_error,
         });
     };
-    let Some(stdout) = child.stdout.take() else {
+    let Some(stdout) = process_tree.take_stdout() else {
         drop(stdin);
-        let cleanup_error = terminate_and_reap_bounded(process_tree, child);
+        let cleanup_error = process_tree.terminate_and_reap().err();
         return Err(RemoteTransportError::Spawn {
             error: io::Error::other("system SSH stdout pipe is unavailable"),
             cleanup_error,
         });
     };
-    let Some(stderr) = child.stderr.take() else {
+    let Some(stderr) = process_tree.take_stderr() else {
         drop(stdin);
         drop(stdout);
-        let cleanup_error = terminate_and_reap_bounded(process_tree, child);
+        let cleanup_error = process_tree.terminate_and_reap().err();
         return Err(RemoteTransportError::Spawn {
             error: io::Error::other("system SSH stderr pipe is unavailable"),
             cleanup_error,
         });
     };
-    if let Err(error) = configure_transport_pipes_nonblocking(&stdin, &stdout, &stderr) {
-        drop(stdin);
-        drop(stdout);
-        drop(stderr);
-        let cleanup_error = terminate_and_reap_bounded(process_tree, child);
-        return Err(RemoteTransportError::Spawn {
-            error,
-            cleanup_error,
-        });
-    }
+    let mut setup_failure = |error| RemoteTransportError::Spawn {
+        error,
+        cleanup_error: process_tree.terminate_and_reap().err(),
+    };
+    let stdin = NonblockingChildStdin::new(stdin).map_err(&mut setup_failure)?;
+    let stdout = NonblockingPipe::new(stdout).map_err(&mut setup_failure)?;
+    let stderr = NonblockingPipe::new(stderr).map_err(setup_failure)?;
 
     let io_stop = Arc::new(AtomicBool::new(false));
     let output_limit = Arc::new(AtomicU8::new(OutputLimit::NONE));
@@ -1291,24 +1258,18 @@ where
         )
     });
 
-    let observed_exit = match wait_until(
-        &mut process_tree,
-        &mut child,
-        deadline,
-        environment,
-        &output_limit,
-    ) {
-        Ok(ChildWaitOutcome::Exited(exit)) => exit,
+    match wait_until(&mut process_tree, deadline, environment, &output_limit) {
+        Ok(ChildWaitOutcome::Exited) => {}
         Ok(ChildWaitOutcome::OutputLimitExceeded(limit)) => {
             let cleanup_error = combine_cleanup_errors(
-                terminate_and_reap_bounded(process_tree, child),
+                process_tree.terminate_and_reap().err(),
                 stop_pipe_workers_bounded(&input_worker, &stdout_worker, &stderr_worker, &io_stop),
             );
             return Err(limit.transport_error(cleanup_error));
         }
         Ok(ChildWaitOutcome::TimedOut) => {
             let cleanup_error = combine_cleanup_errors(
-                terminate_and_reap_bounded(process_tree, child),
+                process_tree.terminate_and_reap().err(),
                 stop_pipe_workers_bounded(&input_worker, &stdout_worker, &stderr_worker, &io_stop),
             );
             return Err(RemoteTransportError::Timeout {
@@ -1318,14 +1279,14 @@ where
         }
         Ok(ChildWaitOutcome::Cancelled) => {
             let cleanup_error = combine_cleanup_errors(
-                terminate_and_reap_bounded(process_tree, child),
+                process_tree.terminate_and_reap().err(),
                 stop_pipe_workers_bounded(&input_worker, &stdout_worker, &stderr_worker, &io_stop),
             );
             return Err(RemoteTransportError::Cancelled { cleanup_error });
         }
         Err(error) => {
             let cleanup_error = combine_cleanup_errors(
-                terminate_and_reap_bounded(process_tree, child),
+                process_tree.terminate_and_reap().err(),
                 stop_pipe_workers_bounded(&input_worker, &stdout_worker, &stderr_worker, &io_stop),
             );
             return Err(RemoteTransportError::Wait {
@@ -1335,61 +1296,19 @@ where
         }
     };
 
-    #[cfg(unix)]
-    let status = match observed_exit {
-        ObservedChildExit::Reaped(status) => status,
-        ObservedChildExit::Unreaped => {
-            if let Err(error) = process_tree.terminate_after_observed_exit(&mut child) {
-                let cleanup_error = combine_cleanup_errors(
-                    reap_child_bounded(child).err(),
-                    stop_pipe_workers_bounded(
-                        &input_worker,
-                        &stdout_worker,
-                        &stderr_worker,
-                        &io_stop,
-                    ),
-                );
-                return Err(RemoteTransportError::ProcessCleanup {
-                    error,
-                    cleanup_error,
-                });
-            }
-            match child.wait() {
-                Ok(status) => status,
-                Err(error) => {
-                    let cleanup_error = combine_cleanup_errors(
-                        reap_child_bounded(child).err(),
-                        stop_pipe_workers_bounded(
-                            &input_worker,
-                            &stdout_worker,
-                            &stderr_worker,
-                            &io_stop,
-                        ),
-                    );
-                    return Err(RemoteTransportError::Wait {
-                        error,
-                        cleanup_error,
-                    });
-                }
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let ObservedChildExit::Reaped(status) = observed_exit;
-
-    // A successful primary process can still leave a ProxyCommand or other
-    // configured descendant holding our pipes. Finish any platform containment
-    // handle not already consumed by the Unix observe/cleanup/reap sequence,
-    // then use the original end-to-end deadline for worker completion; no pipe
-    // holder may turn a bounded probe into an unbounded join.
-    if let Err(error) = process_tree.terminate(&mut child) {
-        let cleanup_error =
-            stop_pipe_workers_bounded(&input_worker, &stdout_worker, &stderr_worker, &io_stop);
-        return Err(RemoteTransportError::ProcessCleanup {
+    // Kill descendants that inherited a pipe before releasing the leader's
+    // identity. Keep the exchange deadline for the protocol workers below.
+    let status = process_tree.terminate_and_reap().map_err(|error| {
+        RemoteTransportError::ProcessCleanup {
             error,
-            cleanup_error,
-        });
-    }
+            cleanup_error: stop_pipe_workers_bounded(
+                &input_worker,
+                &stdout_worker,
+                &stderr_worker,
+                &io_stop,
+            ),
+        }
+    })?;
     if let Some(error) = reported_output_limit_error(
         &output_limit,
         &input_worker,
@@ -1635,6 +1554,8 @@ fn build_ssh_command(
 #[cfg(test)]
 mod executable_path_tests {
     use super::*;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
 
     #[cfg(unix)]
     #[test]
@@ -1926,51 +1847,6 @@ fn validate_ssh_host(ssh_host: &str) -> Result<(), RemoteTransportError> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn configure_transport_pipes_nonblocking(
-    stdin: &ChildStdin,
-    stdout: &ChildStdout,
-    stderr: &ChildStderr,
-) -> io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-
-    for (label, descriptor) in [
-        ("stdin", stdin.as_raw_fd()),
-        ("stdout", stdout.as_raw_fd()),
-        ("stderr", stderr.as_raw_fd()),
-    ] {
-        // SAFETY: each descriptor is owned by the corresponding live Child*
-        // handle for the duration of both calls.
-        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
-        if flags == -1 {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(
-                error.kind(),
-                format!("could not inspect system SSH {label} pipe flags: {error}"),
-            ));
-        }
-        // SAFETY: the descriptor remains live and F_SETFL only updates its
-        // status flags. Preserve every existing flag while adding O_NONBLOCK.
-        if unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(
-                error.kind(),
-                format!("could not make system SSH {label} pipe interruptible: {error}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn configure_transport_pipes_nonblocking(
-    _stdin: &ChildStdin,
-    _stdout: &ChildStdout,
-    _stderr: &ChildStderr,
-) -> io::Result<()> {
-    Ok(())
-}
-
 #[derive(Clone)]
 struct IoWorkerControl {
     deadline: Instant,
@@ -2123,21 +1999,14 @@ fn drain_bounded(reader: impl Read, limit: usize) -> io::Result<BoundedOutput> {
 }
 
 enum ChildWaitOutcome {
-    Exited(ObservedChildExit),
+    Exited,
     OutputLimitExceeded(OutputLimit),
     TimedOut,
     Cancelled,
 }
 
-enum ObservedChildExit {
-    Reaped(ExitStatus),
-    #[cfg(unix)]
-    Unreaped,
-}
-
 fn wait_until(
     process_tree: &mut ProcessTree,
-    child: &mut Child,
     deadline: Instant,
     environment: &SshCommandEnvironment,
     output_limit: &AtomicU8,
@@ -2146,8 +2015,8 @@ fn wait_until(
         if let Some(limit) = OutputLimit::load(output_limit) {
             return Ok(ChildWaitOutcome::OutputLimitExceeded(limit));
         }
-        if let Some(exit) = process_tree.try_wait(child)? {
-            return Ok(ChildWaitOutcome::Exited(exit));
+        if process_tree.exited()? {
+            return Ok(ChildWaitOutcome::Exited);
         }
         if environment.cancellation_requested() {
             return Ok(ChildWaitOutcome::Cancelled);
@@ -2306,62 +2175,6 @@ fn pipe_drain_residual_error(stream: &str) -> io::Error {
     )
 }
 
-/// Keeps process termination itself non-blocking. Callers may additionally use
-/// the small, fixed pipe-cleanup grace above to distinguish normal EOF from a
-/// ProxyCommand descendant which escaped the owned process group/Job. Reaping
-/// an unusually stuck primary child is handed to a detached worker instead of
-/// calling unbounded `Child::wait` here.
-fn terminate_and_reap_bounded(
-    mut process_tree: ProcessTree,
-    mut child: Child,
-) -> Option<io::Error> {
-    let terminate_error = process_tree.terminate(&mut child).err();
-    let reap_error = reap_child_bounded(child).err();
-    combine_cleanup_errors(terminate_error, reap_error)
-}
-
-fn kill_and_reap_bounded(mut child: Child) -> Option<io::Error> {
-    let kill_error = match child.try_wait() {
-        Ok(Some(_)) => None,
-        Ok(None) => child.kill().err(),
-        Err(error) => Some(error),
-    };
-    let reap_error = reap_child_bounded(child).err();
-    combine_cleanup_errors(kill_error, reap_error)
-}
-
-fn reap_child_bounded(mut child: Child) -> io::Result<()> {
-    match child.try_wait() {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => {
-            thread::Builder::new()
-                .name("codex-usage-monit-ssh-reaper".to_owned())
-                .spawn(move || {
-                    let _ = child.wait();
-                })?;
-            Ok(())
-        }
-        Err(error) => {
-            let kind = error.kind();
-            let message = error.to_string();
-            let spawn_result = thread::Builder::new()
-                .name("codex-usage-monit-ssh-reaper".to_owned())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-            match spawn_result {
-                Ok(_) => Err(error),
-                Err(spawn_error) => Err(io::Error::new(
-                    kind,
-                    format!(
-                        "could not poll child before background reaping: {message}; could not start reaper: {spawn_error}"
-                    ),
-                )),
-            }
-        }
-    }
-}
-
 fn combine_cleanup_errors(
     first: Option<io::Error>,
     second: Option<io::Error>,
@@ -2371,7 +2184,7 @@ fn combine_cleanup_errors(
         (Some(error), None) | (None, Some(error)) => Some(error),
         (Some(first), Some(second)) => Some(io::Error::new(
             first.kind(),
-            format!("{first}; background reaping also failed: {second}"),
+            format!("{first}; additional cleanup failure: {second}"),
         )),
     }
 }
@@ -2412,290 +2225,6 @@ fn sanitize_diagnostic(bytes: &[u8]) -> String {
         output.push(character);
     }
     output.trim().to_string()
-}
-
-#[cfg(unix)]
-enum ProcessTree {
-    OwnedProcessGroup(libc::pid_t),
-    Inherited,
-}
-
-#[cfg(unix)]
-fn configure_process_tree(command: &mut Command, owned: bool) {
-    use std::os::unix::process::CommandExt;
-    if owned {
-        command.process_group(0);
-    }
-}
-
-#[cfg(unix)]
-fn attach_process_tree(child: &mut Child, owned: bool) -> io::Result<ProcessTree> {
-    Ok(if owned {
-        ProcessTree::OwnedProcessGroup(child.id() as libc::pid_t)
-    } else {
-        ProcessTree::Inherited
-    })
-}
-
-#[cfg(unix)]
-impl ProcessTree {
-    /// Observes an owned process-group leader without releasing its PID/PGID,
-    /// then tears down the group before reaping the leader. `Child::try_wait`
-    /// cannot be used for the owned case because it reaps immediately, opening
-    /// a narrow window in which the numeric PGID could be reused before the
-    /// subsequent group cleanup signal.
-    fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ObservedChildExit>> {
-        if matches!(self, Self::OwnedProcessGroup(_)) {
-            return child_exited_without_reaping(child)
-                .map(|exited| exited.then_some(ObservedChildExit::Unreaped));
-        }
-        child
-            .try_wait()
-            .map(|status| status.map(ObservedChildExit::Reaped))
-    }
-
-    fn terminate(&mut self, child: &mut Child) -> io::Result<()> {
-        self.terminate_inner(child, false)
-    }
-
-    fn terminate_after_observed_exit(&mut self, child: &mut Child) -> io::Result<()> {
-        self.terminate_inner(child, true)
-    }
-
-    fn terminate_inner(&mut self, child: &mut Child, leader_exit_observed: bool) -> io::Result<()> {
-        let process_tree = std::mem::replace(self, Self::Inherited);
-        let Self::OwnedProcessGroup(process_group) = process_tree else {
-            if child.try_wait()?.is_some() {
-                return Ok(());
-            }
-            return child.kill();
-        };
-        // The child starts in a fresh process group, but an SSH wrapper may
-        // move itself into another group. Even successful group cleanup (or
-        // ESRCH) must therefore be followed by checking the exact child.
-        let mut group_error = if unsafe { libc::kill(-process_group, libc::SIGKILL) } == 0 {
-            None
-        } else {
-            Some(io::Error::last_os_error())
-        };
-        if group_error.as_ref().and_then(io::Error::raw_os_error) == Some(libc::ESRCH) {
-            group_error = None;
-        }
-        // Darwin reports EPERM, rather than ESRCH, when the retained zombie
-        // leader is the group's only remaining member. This case is safe only
-        // after waitid(WNOWAIT) has established that the leader exited: its
-        // unreaped PID keeps the numeric identity unavailable for reuse, and
-        // any live same-user group member would make kill(2) succeed.
-        #[cfg(target_vendor = "apple")]
-        if leader_exit_observed
-            && group_error.as_ref().and_then(io::Error::raw_os_error) == Some(libc::EPERM)
-        {
-            group_error = None;
-        }
-        let primary_result = if leader_exit_observed {
-            Ok(())
-        } else {
-            child_exited_without_reaping(child)
-                .and_then(|exited| if exited { Ok(()) } else { child.kill() })
-        };
-        match (group_error, primary_result) {
-            (None, result) => result,
-            (Some(group_error), Ok(())) => Err(io::Error::new(
-                group_error.kind(),
-                format!(
-                    "could not terminate SSH process group: {group_error}; the primary child was terminated separately"
-                ),
-            )),
-            (Some(group_error), Err(child_error)) => Err(io::Error::new(
-                group_error.kind(),
-                format!(
-                    "could not terminate SSH process group: {group_error}; could not terminate primary child: {child_error}"
-                ),
-            )),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
-    loop {
-        // SAFETY: `siginfo_t` is an output buffer for waitid. Zeroing it also
-        // gives the WNOHANG/no-event case a deterministic `si_pid() == 0`
-        // representation on the Unix targets supported by this crate.
-        let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-        // SAFETY: the PID belongs to the live `Child` handle. WNOWAIT leaves a
-        // reported exit waitable, which keeps the numeric leader PID
-        // unavailable for process/group-leader reuse until ProcessTree has
-        // finished group cleanup and calls Child::wait.
-        let child_id: libc::id_t = child.id();
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child_id,
-                &mut information,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            // SAFETY: waitid initialized `information`; si_pid is defined for
-            // a reported child event and remains zero for the no-event case.
-            return Ok(unsafe { information.si_pid() } != 0);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        let Self::OwnedProcessGroup(process_group) = self else {
-            return;
-        };
-        // This is an unwind/error-path backstop. Normal completion consumes
-        // the owned group in `terminate`, so a recycled PID cannot be hit by
-        // a later Drop.
-        let _ = unsafe { libc::kill(-*process_group, libc::SIGKILL) };
-    }
-}
-
-#[cfg(windows)]
-enum ProcessTree {
-    OwnedJob(HANDLE),
-    Inherited,
-}
-
-#[cfg(windows)]
-fn configure_process_tree(command: &mut Command, owned: bool) {
-    if owned {
-        command.creation_flags(CREATE_SUSPENDED);
-    }
-}
-
-#[cfg(windows)]
-fn attach_process_tree(child: &mut Child, owned: bool) -> io::Result<ProcessTree> {
-    if !owned {
-        return Ok(ProcessTree::Inherited);
-    }
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let configured = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    if configured == 0 {
-        let error = io::Error::last_os_error();
-        unsafe { CloseHandle(job) };
-        return Err(error);
-    }
-    if unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast()) } == 0 {
-        let error = io::Error::last_os_error();
-        unsafe { CloseHandle(job) };
-        return Err(error);
-    }
-    let process_tree = ProcessTree::OwnedJob(job);
-    resume_suspended_child(child)?;
-    Ok(process_tree)
-}
-
-#[cfg(windows)]
-fn resume_suspended_child(child: &Child) -> io::Result<()> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let result = (|| {
-        let mut entry = THREADENTRY32 {
-            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-            ..THREADENTRY32::default()
-        };
-        let mut has_entry = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-        let mut resumed = 0_usize;
-        while has_entry {
-            if entry.th32OwnerProcessID == child.id() {
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if thread.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                let result = unsafe { ResumeThread(thread) };
-                unsafe { CloseHandle(thread) };
-                if result == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                resumed = resumed.saturating_add(1);
-            }
-            has_entry = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-        }
-        if resumed == 0 {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "could not find the suspended system SSH primary thread",
-            ))
-        } else {
-            Ok(())
-        }
-    })();
-    unsafe { CloseHandle(snapshot) };
-    result
-}
-
-#[cfg(windows)]
-impl ProcessTree {
-    fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ObservedChildExit>> {
-        // Windows process and Job handles identify kernel objects rather than
-        // reusable numeric IDs, so observing/reaping the primary first cannot
-        // redirect the later Job cleanup to an unrelated process tree.
-        child
-            .try_wait()
-            .map(|status| status.map(ObservedChildExit::Reaped))
-    }
-
-    fn terminate(&mut self, child: &mut Child) -> io::Result<()> {
-        let mut cleanup_error = None;
-        if let Self::OwnedJob(job) = self
-            && !job.is_null()
-        {
-            if unsafe { TerminateJobObject(*job, 1) } == 0 {
-                cleanup_error = Some(io::Error::last_os_error());
-            }
-            if unsafe { CloseHandle(*job) } == 0 {
-                cleanup_error =
-                    combine_cleanup_errors(cleanup_error, Some(io::Error::last_os_error()));
-            }
-            *job = std::ptr::null_mut();
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                cleanup_error = combine_cleanup_errors(cleanup_error, child.kill().err());
-            }
-            Err(error) => {
-                cleanup_error = combine_cleanup_errors(cleanup_error, Some(error));
-            }
-        }
-        cleanup_error.map_or(Ok(()), Err)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        if let Self::OwnedJob(job) = self
-            && !job.is_null()
-        {
-            unsafe { CloseHandle(*job) };
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3124,19 +2653,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn running_child_is_reaped_without_blocking_the_caller() {
-        let child = Command::new("sh")
-            .args(["-c", "sleep 0.5"])
-            .spawn()
-            .unwrap();
+    fn running_child_has_a_bounded_reap_and_its_exact_owner_can_still_cancel() {
+        let child = Command::new("sleep").arg("5").spawn().unwrap();
+        let mut tree = TreeOwnership::Inherited.attach(child).unwrap();
         let started = Instant::now();
-
-        reap_child_bounded(child).unwrap();
-
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "background reaping must not wait for the child to exit"
-        );
+        assert_eq!(tree.reap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        tree.terminate_and_reap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -3237,24 +2760,25 @@ mod tests {
     fn exit_observation_keeps_owned_group_leader_waitable_until_cleanup() {
         let mut command = Command::new("sh");
         command.args(["-c", "exit 23"]);
-        configure_process_tree(&mut command, true);
-        let mut child = command.spawn().unwrap();
-        let mut process_tree = attach_process_tree(&mut child, true).unwrap();
+        TreeOwnership::Owned.configure(&mut command);
+        let mut process_tree = TreeOwnership::Owned
+            .attach(command.spawn().unwrap())
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
 
-        while !child_exited_without_reaping(&child).unwrap() && Instant::now() < deadline {
+        while !process_tree.exited().unwrap() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
 
         assert!(
-            child_exited_without_reaping(&child).unwrap(),
+            process_tree.exited().unwrap(),
             "WNOWAIT observation must leave the exited group leader waitable"
         );
-        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, 0) }, 0);
-        process_tree
-            .terminate_after_observed_exit(&mut child)
-            .unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(23));
+        assert_eq!(
+            unsafe { libc::kill(process_tree.id() as libc::pid_t, 0) },
+            0
+        );
+        assert_eq!(process_tree.terminate_and_reap().unwrap().code(), Some(23));
     }
 
     #[cfg(unix)]
@@ -3265,7 +2789,7 @@ mod tests {
         let parent_group = unsafe { libc::getpgrp() };
         let mut command = Command::new("sleep");
         command.arg("30");
-        configure_process_tree(&mut command, true);
+        TreeOwnership::Owned.configure(&mut command);
         // Model an SSH wrapper which joins another group before running SSH.
         // Keep it in our session so the fixture cannot strand an orphan group.
         unsafe {
@@ -3276,24 +2800,13 @@ mod tests {
                 Ok(())
             });
         }
-        let mut child = command.spawn().unwrap();
-        let mut tree = attach_process_tree(&mut child, true).unwrap();
-        let termination = tree.terminate(&mut child);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let survived = child.try_wait().unwrap().is_none();
-        if survived {
-            child.kill().unwrap();
-        }
-        child.wait().unwrap();
-
-        termination.unwrap();
-        assert!(
-            !survived,
-            "SSH primary survived successful process-tree cleanup"
-        );
+        let mut tree = TreeOwnership::Owned
+            .attach(command.spawn().unwrap())
+            .unwrap();
+        let started = Instant::now();
+        let status = tree.terminate_and_reap().unwrap();
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(unix)]
@@ -3306,20 +2819,20 @@ mod tests {
             "sleep 30 & echo $! > '{}'; exit 0",
             descendant_pid_path.display()
         ));
-        configure_process_tree(&mut command, true);
-        let mut child = command.spawn().unwrap();
-        let process_tree = attach_process_tree(&mut child, true).unwrap();
+        TreeOwnership::Owned.configure(&mut command);
+        let mut process_tree = TreeOwnership::Owned
+            .attach(command.spawn().unwrap())
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !descendant_pid_path.is_file() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        while !child_exited_without_reaping(&child).unwrap() && Instant::now() < deadline {
+        while !process_tree.exited().unwrap() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(child_exited_without_reaping(&child).unwrap());
+        assert!(process_tree.exited().unwrap());
 
         drop(process_tree);
-        child.wait().unwrap();
 
         assert_process_exits_bounded(&descendant_pid_path, "Drop-path SSH descendant");
     }
@@ -3696,21 +3209,15 @@ mod tests {
         let script_path = fake_ssh_fixture(directory.path(), "fake-ssh-hang");
         let descendant_pid_path = directory.path().join("timeout-descendant.pid");
         let mut command = Command::new(script_path);
-        configure_process_tree(&mut command, true);
-        let mut child = command
+        TreeOwnership::Owned.configure(&mut command);
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let primary_pid = child.id() as libc::pid_t;
-        let mut process_tree = match attach_process_tree(&mut child, true) {
-            Ok(tree) => tree,
-            Err(error) => {
-                let cleanup_error = kill_and_reap_bounded(child);
-                panic!("fixture isolation failed: {error}; cleanup: {cleanup_error:?}");
-            }
-        };
+        let mut process_tree = TreeOwnership::Owned.attach(child).unwrap();
 
         // Fixture startup is separate from the timeout contract. A loaded
         // runner may not start the shell and its descendant within 100 ms.
@@ -3731,7 +3238,6 @@ mod tests {
             let descendant_alive = unsafe { libc::kill(pid, 0) } == 0;
             let outcome = wait_until(
                 &mut process_tree,
-                &mut child,
                 Instant::now(),
                 &SshCommandEnvironment::default(),
                 &AtomicU8::new(OutputLimit::NONE),
@@ -3739,7 +3245,7 @@ mod tests {
             (pid, primary_alive, descendant_alive, outcome)
         });
         // Always clean up before asserting readiness or the timeout result.
-        let cleanup_error = terminate_and_reap_bounded(process_tree, child);
+        let cleanup_error = process_tree.terminate_and_reap().err();
         let (descendant_pid, primary_alive, descendant_alive, outcome) =
             observed.expect("fake SSH timeout fixture did not publish a complete PID");
         assert!(
@@ -3828,18 +3334,16 @@ mod tests {
         let script_path = fake_ssh_fixture(directory.path(), "fake-ssh-escaped-holder");
         let holder_pid_path = directory.path().join("holder.pid");
         let mut command = Command::new(script_path);
-        configure_process_tree(&mut command, true);
-        let mut child = command
+        TreeOwnership::Owned.configure(&mut command);
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut process_tree = attach_process_tree(&mut child, true).unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        configure_transport_pipes_nonblocking(&stdin, &stdout, &stderr).unwrap();
+        let mut process_tree = TreeOwnership::Owned.attach(child).unwrap();
+        let stdin = process_tree.take_stdin().unwrap();
+        let mut stdout = NonblockingPipe::new(process_tree.take_stdout().unwrap()).unwrap();
         drop(stdin);
 
         // Establish the escaped holder before testing an expired deadline.
@@ -3867,17 +3371,14 @@ mod tests {
             }
         }
         let _holder_cleanup = HolderCleanup(holder_pid);
-        while !child_exited_without_reaping(&child).unwrap() {
+        while !process_tree.exited().unwrap() {
             assert!(
                 Instant::now() < ready_deadline,
                 "fixture group leader did not exit after the holder became ready"
             );
             thread::sleep(Duration::from_millis(5));
         }
-        process_tree
-            .terminate_after_observed_exit(&mut child)
-            .unwrap();
-        child.wait().unwrap();
+        process_tree.terminate_and_reap().unwrap();
         assert_eq!(unsafe { libc::getpgid(holder_pid) }, holder_pid);
         assert_eq!(
             stdout.read(&mut [0_u8; 1]).unwrap_err().kind(),

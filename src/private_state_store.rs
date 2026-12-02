@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::atomic_file::replace_file;
-use crate::file_lock::FileLock;
+use crate::file_lock::{FileLock, LockWait};
 #[cfg(windows)]
 use crate::source_identity::{validate_windows_private_directory, validate_windows_private_file};
 
@@ -26,11 +26,7 @@ const TEMP_FILE_ATTEMPTS: usize = 128;
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum LockMode {
-    Shared,
-    Exclusive,
-}
+pub(crate) use crate::file_lock::LockMode;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LockFilePolicy {
@@ -143,7 +139,26 @@ impl PrivateStoreLayout {
     }
 
     pub(crate) fn read_bounded(&self, path: &Path) -> io::Result<Vec<u8>> {
-        read_private_bounded(path, self.maximum_file_bytes, self.data_subject)
+        let maximum = self.maximum_file_bytes;
+        let subject = self.data_subject;
+        let (file, size) = open_private_bounded(path, maximum, subject)?;
+        let capacity = usize::try_from(size)
+            .map_err(|_| invalid_data(format!("{subject} is too large for this platform")))?;
+        let mut contents = Vec::new();
+        contents
+            .try_reserve_exact(capacity)
+            .map_err(|_| io::Error::other(format!("could not allocate memory for {subject}")))?;
+        file.take(maximum.saturating_add(1))
+            .read_to_end(&mut contents)?;
+        if contents.len() as u64 > maximum {
+            return Err(invalid_data(format!("{subject} is too large")));
+        }
+        Ok(contents)
+    }
+
+    /// Validate the path and opened handle. Streaming readers must also bound growth.
+    pub(crate) fn open_data_file(&self, path: &Path) -> io::Result<File> {
+        open_private_bounded(path, self.maximum_file_bytes, self.data_subject).map(|(file, _)| file)
     }
 
     pub(crate) fn open_lock(
@@ -151,6 +166,16 @@ impl PrivateStoreLayout {
         directory: &Path,
         mode: LockMode,
         policy: LockFilePolicy,
+    ) -> io::Result<FileLock> {
+        self.open_lock_with_wait(directory, mode, policy, &LockWait::Block)
+    }
+
+    pub(crate) fn open_lock_with_wait(
+        &self,
+        directory: &Path,
+        mode: LockMode,
+        policy: LockFilePolicy,
+        wait: &LockWait,
     ) -> io::Result<FileLock> {
         self.validate_private_directory(directory)?;
         let path = directory.join(self.lock_file_name);
@@ -187,11 +212,7 @@ impl PrivateStoreLayout {
             .map_err(|error| map_nofollow_error(error, self.lock_subject))?;
         validate_opened_private_file(&path, &file, self.lock_subject)?;
 
-        match mode {
-            LockMode::Shared => std::fs::File::lock_shared(&file)?,
-            LockMode::Exclusive => std::fs::File::lock(&file)?,
-        }
-        let file = FileLock::from_locked(file);
+        let file = wait.acquire(file, mode)?;
 
         // Revalidate both the containing directory and the opened path after
         // lock acquisition. This ordering is intentional: a replacement that
@@ -376,13 +397,13 @@ pub(crate) fn publish_private_replacement(
     result
 }
 
-fn read_private_bounded(path: &Path, maximum: u64, subject: &str) -> io::Result<Vec<u8>> {
+fn open_private_bounded(path: &Path, maximum: u64, subject: &str) -> io::Result<(File, u64)> {
     let path_metadata = fs::symlink_metadata(path)?;
     validate_private_file_metadata(&path_metadata, subject)?;
     let mut options = OpenOptions::new();
     options.read(true);
     add_nofollow_flags(&mut options);
-    let mut file = options
+    let file = options
         .open(path)
         .map_err(|error| map_nofollow_error(error, subject))?;
     let metadata = file.metadata()?;
@@ -392,19 +413,7 @@ fn read_private_bounded(path: &Path, maximum: u64, subject: &str) -> io::Result<
     if metadata.len() > maximum {
         return Err(invalid_data(format!("{subject} is too large")));
     }
-    let initial_capacity = usize::try_from(metadata.len())
-        .map_err(|_| invalid_data(format!("{subject} is too large for this platform")))?;
-    let mut contents = Vec::new();
-    contents
-        .try_reserve_exact(initial_capacity)
-        .map_err(|_| io::Error::other(format!("could not allocate memory for {subject}")))?;
-    Read::by_ref(&mut file)
-        .take(maximum.saturating_add(1))
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > maximum {
-        return Err(invalid_data(format!("{subject} is too large")));
-    }
-    Ok(contents)
+    Ok((file, metadata.len()))
 }
 
 fn validate_opened_private_file(path: &Path, file: &File, subject: &str) -> io::Result<()> {
@@ -565,7 +574,7 @@ fn ensure_opened_file_matches_path(
     Ok(())
 }
 
-fn add_nofollow_flags(options: &mut OpenOptions) {
+pub(crate) fn add_nofollow_flags(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

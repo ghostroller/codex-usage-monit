@@ -144,7 +144,7 @@ fn summary_backfill_memory_scheduling_and_quit_do_not_wait_for_live_cache() {
     let config = backfill_fixture(directory.path());
     let cache = Arc::new(Mutex::new(RolloutCache::new()));
     let history = Arc::new(Mutex::new(TuiHistoryStore::memory_fallback(
-        HistoryStore::memory_only(&config.codex_home, false),
+        ObservationBuffer::new(None, &config.codex_home, false),
         Vec::new(),
     )));
     // Hold the cache until the UI has both scheduled the worker and quit. A

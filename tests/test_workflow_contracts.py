@@ -60,7 +60,8 @@ def scalar(source, name, indent):
 
 def job_steps(job):
     source = mapping_block(job, "steps", 4)
-    return [part for part in re.split(r"(?=^      - )", source, flags=re.MULTILINE) if part.strip()]
+    return [part.replace("      - ", "        ", 1)
+            for part in re.split(r"(?=^      - )", source, flags=re.MULTILINE) if part.strip()]
 
 
 def literal_run(step):
@@ -124,7 +125,7 @@ class WorkflowContracts(unittest.TestCase):
                 self.assertNotIn("needs", mapping_keys(job, 4))
                 steps = job_steps(job)
                 guard = steps[0]
-                self.assertEqual(guard.splitlines()[0], "      - name: Verify the requested commit")
+                self.assertEqual(scalar(guard, "name", 8), "Verify the requested commit")
                 self.assertNotIn("if", mapping_keys(guard, 8))
                 self.assertEqual(scalar(guard, "shell", 8), "bash")
                 self.assertEqual(scalar(mapping_block(guard, "env", 8), "EXPECTED_SHA", 10),
@@ -189,7 +190,10 @@ class WorkflowContracts(unittest.TestCase):
         self.assertEqual(scalar(audit, "uses", 4), "./.github/workflows/dependency-audit.yml")
         self.assertEqual(scalar(mapping_block(audit, "with", 4), "expected_sha", 6), "${{ github.sha }}")
         gate = mapping_block(self.jobs("release"), "verification-gate", 2)
-        self.assertEqual(scalar(gate, "needs", 4), "[validate-tag, verify, audit-reused-verification]")
+        dependencies = scalar(gate, "needs", 4)
+        self.assertTrue(dependencies.startswith("[") and dependencies.endswith("]"))
+        self.assertCountEqual([value.strip() for value in dependencies[1:-1].split(",")],
+                              ["validate-tag", "verify", "audit-reused-verification"])
         self.assertEqual(scalar(gate, "if", 4), "${{ always() && !cancelled() }}")
         build = mapping_block(self.jobs("release"), "build", 2)
         self.assertIn('python3 scripts/check-release-binary.py', build)
@@ -236,7 +240,7 @@ class WorkflowContracts(unittest.TestCase):
         for source in self.workflows.values():
             lines = source.splitlines()
             for index, line in enumerate(lines):
-                if not line.startswith("        run:"):
+                if not re.match(r"^(?:        |      - )run:", line):
                     continue
                 script = [line]
                 for following in lines[index + 1:]:

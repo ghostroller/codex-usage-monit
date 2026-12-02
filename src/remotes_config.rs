@@ -16,7 +16,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::file_lock::FileLock;
+use crate::file_lock::{FileLock, LockMode, LockWait};
 use crate::remote_protocol::SourceGeneration;
 
 pub const REMOTES_CONFIG_VERSION: u32 = 1;
@@ -149,6 +149,16 @@ pub struct RemoteHostEdit {
     pub ssh_host: Option<String>,
     pub agent_executable: Option<String>,
     pub redact_content: Option<bool>,
+}
+
+/// Lightweight host configuration operations used by both external and interactive clients.
+pub(crate) enum HostConfigChange {
+    Add {
+        ssh_host: String,
+        agent_executable: Option<String>,
+        redact_content: Option<bool>,
+    },
+    Edit(RemoteHostEdit),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -714,6 +724,7 @@ impl RemotesConfig {
 
 #[derive(Clone, Debug)]
 pub struct RemotesConfigStore {
+    lock_wait: LockWait,
     path: Option<PathBuf>,
     /// Per-store fault injection used to prove that a pre-commit side effect
     /// cannot leave a removed host published with an included source. Clones
@@ -747,8 +758,14 @@ impl Default for RemotesConfigStore {
 }
 
 impl RemotesConfigStore {
+    pub(crate) fn with_lock_wait(mut self, wait: LockWait) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
     pub fn discover() -> Self {
         Self {
+            lock_wait: LockWait::Block,
             path: default_remotes_config_path(),
             #[cfg(test)]
             fail_next_precommitted_write: Arc::new(AtomicBool::new(false)),
@@ -757,6 +774,7 @@ impl RemotesConfigStore {
 
     pub fn new(path: PathBuf) -> Self {
         Self {
+            lock_wait: LockWait::Block,
             path: Some(path),
             #[cfg(test)]
             fail_next_precommitted_write: Arc::new(AtomicBool::new(false)),
@@ -770,7 +788,11 @@ impl RemotesConfigStore {
     pub fn load(&self) -> io::Result<RemotesConfig> {
         let path = self.required_path()?;
         let parent = config_parent(path);
-        let _lock = open_locked_lock_file(parent, LockMode::Shared)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Shared)?,
+        )?;
         read_config(path)
     }
 
@@ -892,8 +914,55 @@ impl RemotesConfigStore {
         let path = self.required_path()?;
         let parent = config_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Exclusive)?,
+        )?;
         load_or_create_locked(path)
+    }
+
+    pub(crate) fn change_host(
+        &self,
+        id: String,
+        change: HostConfigChange,
+        expected: Option<u64>,
+    ) -> io::Result<RemotesConfig> {
+        let operation = match &change {
+            HostConfigChange::Add { .. } => "host add",
+            HostConfigChange::Edit(edit) if *edit == RemoteHostEdit::default() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote edit requires --ssh-host, --agent-executable, and/or --redact-content",
+                ));
+            }
+            HostConfigChange::Edit(_) => "host update",
+        };
+        let mut transaction = self.begin_transaction()?;
+        ensure_expected_remote_config_revision(transaction.config(), expected, operation)?;
+        match change {
+            HostConfigChange::Add {
+                ssh_host,
+                agent_executable,
+                redact_content,
+            } => {
+                transaction.apply(RemotesConfigMutation::add_host(id.clone(), ssh_host))?;
+                if agent_executable.is_some() || redact_content.is_some() {
+                    transaction.apply(RemotesConfigMutation::edit_host(
+                        id,
+                        RemoteHostEdit {
+                            agent_executable,
+                            redact_content,
+                            ..RemoteHostEdit::default()
+                        },
+                    ))?;
+                }
+            }
+            HostConfigChange::Edit(edit) => {
+                transaction.apply(RemotesConfigMutation::edit_host(id, edit))?;
+            }
+        }
+        self.commit(transaction)
     }
 
     /// Opens an optimistic transaction over the current config. The sidecar
@@ -917,7 +986,11 @@ impl RemotesConfigStore {
         let path = self.required_path()?;
         let parent = config_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Exclusive)?,
+        )?;
 
         let current = read_config(path)?;
         ensure_expected_revision(transaction.expected_revision, current.config_revision)?;
@@ -949,12 +1022,18 @@ impl RemotesConfigStore {
         let path = self.required_path()?;
         let parent = config_parent(path);
         create_private_directory(parent)?;
-        let _lock = open_locked_lock_file(parent, LockMode::Exclusive)?;
+        let _lock = validate_locked_lock_file(
+            parent,
+            self.lock_wait
+                .acquire(open_lock_file(parent)?, LockMode::Exclusive)?,
+        )?;
 
+        self.lock_wait.check_cancelled()?;
         let mut current = load_or_create_locked(path)?;
         ensure_expected_revision(expected_revision, current.config_revision)?;
         if current.apply_mutation(mutation)? {
             let contents = serialize_config(&current)?;
+            self.lock_wait.check_cancelled()?;
             write_private_atomically(path, &contents)?;
         }
         Ok(current)
@@ -1102,6 +1181,26 @@ impl RemotesConfigStore {
             )
         })
     }
+}
+
+pub(crate) fn ensure_expected_remote_config_revision(
+    config: &RemotesConfig,
+    expected_revision: Option<u64>,
+    operation: &str,
+) -> io::Result<()> {
+    let Some(expected_revision) = expected_revision else {
+        return Ok(());
+    };
+    if config.config_revision() != expected_revision {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "remote {operation} was not started because configuration revision changed from {expected_revision} to {}; reopen the remote panel and retry",
+                config.config_revision()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_expected_revision(expected: u64, actual: u64) -> io::Result<()> {
@@ -1685,12 +1784,6 @@ fn ensure_private_directory(
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LockMode {
-    Shared,
-    Exclusive,
-}
-
 fn open_lock_file(directory: &Path) -> io::Result<File> {
     validate_private_directory(directory)?;
     let path = directory.join(LOCK_FILE);
@@ -1748,11 +1841,7 @@ fn open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<FileLoc
 
 fn try_open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<Option<FileLock>> {
     let file = open_lock_file(directory)?;
-    let result = match mode {
-        LockMode::Shared => std::fs::File::try_lock_shared(&file),
-        LockMode::Exclusive => std::fs::File::try_lock(&file),
-    };
-    match result {
+    match mode.try_lock(&file) {
         Ok(()) => validate_locked_lock_file(directory, FileLock::from_locked(file)).map(Some),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
@@ -1760,12 +1849,7 @@ fn try_open_locked_lock_file(directory: &Path, mode: LockMode) -> io::Result<Opt
 }
 
 fn lock_opened_lock_file(directory: &Path, file: File, mode: LockMode) -> io::Result<FileLock> {
-    match mode {
-        LockMode::Shared => std::fs::File::lock_shared(&file)?,
-        LockMode::Exclusive => std::fs::File::lock(&file)?,
-    }
-
-    validate_locked_lock_file(directory, FileLock::from_locked(file))
+    validate_locked_lock_file(directory, LockWait::Block.acquire(file, mode)?)
 }
 
 fn validate_locked_lock_file(directory: &Path, file: FileLock) -> io::Result<FileLock> {
@@ -1957,6 +2041,22 @@ mod tests {
     use tempfile::tempdir;
 
     #[cfg(unix)]
+    #[test]
+    fn empty_host_edit_rejects_before_creating_config() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("remote-settings").join("config.json");
+        let store = RemotesConfigStore::new(path.clone());
+        let error = store
+            .change_host(
+                "dev".into(),
+                HostConfigChange::Edit(RemoteHostEdit::default()),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!path.parent().unwrap().exists());
+    }
+
     #[test]
     fn lock_helpers_release_inherited_descriptors_and_preserve_active_owners() {
         let temporary = tempdir().unwrap();

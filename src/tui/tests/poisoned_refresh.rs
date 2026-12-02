@@ -39,7 +39,7 @@ fn poisoned_history_exit_does_not_persist_staged_observation() {
     flush_staged_history_on_exit(&history_store, &PerfLog::default(), &EventLog::default());
     drop(history_store);
 
-    let mut reader = HistoryRuntime::new(history_root, &codex_home, false).unwrap();
+    let reader = HistoryRuntime::new(history_root, &codex_home, false).unwrap();
     let persisted = reader
         .load_unified_history_since(starts_at - SignedDuration::hours(1))
         .unwrap();
@@ -219,7 +219,7 @@ fn poisoned_rollout_cache_rejects_initial_local_and_backfill_collection() {
         Err::<(), _>(RefreshWorkerFailure::RolloutCachePoisoned),
     );
     let history = Arc::new(Mutex::new(TuiHistoryStore::memory_fallback(
-        HistoryStore::memory_only(&config.codex_home, false),
+        ObservationBuffer::new(None, &config.codex_home, false),
         Vec::new(),
     )));
     let completion = collect_initial_refresh_completion(
@@ -255,7 +255,7 @@ fn poisoned_refresh_stops_post_delete_refresh_even_with_a_visible_dialog() {
         for show_dialog in [false, true] {
             let cache = Arc::new(Mutex::new(RolloutCache::new()));
             let history = Arc::new(Mutex::new(TuiHistoryStore::memory_fallback(
-                HistoryStore::memory_only(&config.codex_home, false),
+                ObservationBuffer::new(None, &config.codex_home, false),
                 Vec::new(),
             )));
             assert!(

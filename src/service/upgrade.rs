@@ -20,22 +20,19 @@ use super::{
     LaunchdOperation, Platform, RECORDER_CUTOVER_BLOCKER_SCHEMA_VERSION, RecorderCutoverBlocker,
     SERVICE_DEFINITION_MAX_BYTES, SERVICE_LABEL, SERVICE_TRUST_MARKER_MAX_BYTES, SYSTEMD_UNIT,
     ServiceDefinitionObservation, ServiceOptions, ServiceStatus, SystemdQuiesceOperation,
-    canonical_windows_task_fingerprint, cleanup_launchd_registration, cleanup_systemd_registration,
-    cleanup_windows_task_registration, current_platform,
+    canonical_windows_task_fingerprint, current_platform,
     current_user_service_definition_observation, decode_windows_task_xml,
-    ensure_service_definition_is_trusted_at, install_launchd, install_systemd,
-    install_windows_task, launchd_domain, launchd_output_reports_running, launchd_plist,
-    launchd_print_reports_missing, launchd_registration_path, output_detail,
-    parse_windows_task_xml, persist_current_service_definition_marker, quiesce_launchd_for_install,
-    quiesce_systemd_for_install, quiesce_windows_task_for_install,
+    ensure_service_definition_is_trusted_at, launchd_domain, launchd_output_reports_running,
+    launchd_plist, launchd_print_reports_missing, launchd_registration_path, output_detail,
+    parse_windows_task_xml, persist_current_service_definition_marker,
     read_private_regular_file_bounded, replace_service_checked, run_checked, run_launchd_operation,
     run_service_command, run_systemd_quiesce_operation, run_windows_task_operation,
-    service_definition_fingerprint, start_launchd, start_systemd, start_windows_task,
-    systemd_definition_arguments, systemd_definition_environment_path, systemd_registration_path,
-    systemd_unit, validate_options, verify_systemd_definition_disabled, verify_systemd_inactive,
-    verify_windows_task_structure, windows_current_user_sid, windows_host,
-    windows_task_is_installed_with, windows_task_is_running_with, windows_task_name,
-    windows_task_xml, windows_task_xml_bounded, write_private_atomically,
+    service_definition_fingerprint, start_launchd, systemd_definition_arguments,
+    systemd_definition_environment_path, systemd_registration_path, systemd_unit, validate_options,
+    verify_systemd_definition_disabled, verify_systemd_inactive, verify_windows_task_structure,
+    windows_current_user_sid, windows_host, windows_task_is_installed_with,
+    windows_task_is_running_with, windows_task_name, windows_task_xml, windows_task_xml_bounded,
+    write_private_atomically,
 };
 use crate::time::UtcTimestamp;
 
@@ -144,7 +141,7 @@ fn validate_journal(journal: &UpgradeJournal, updater_version: &str) -> Result<(
         bail!("service_upgrade_state_invalid: version-two journal has no minimum updater version");
     }
     if let Some(minimum) = &journal.minimum_updater_version {
-        crate::update::ensure_not_downgrade(updater_version, "", minimum, None, false)
+        crate::release::ensure_not_downgrade(updater_version, "", minimum, None, false)
             .context("service_upgrade_version_fenced: this recorder requires a newer updater; update the center before retrying")?;
     }
     Ok(())
@@ -196,9 +193,8 @@ fn executable_update_identity(executable: &Path) -> Result<RecorderUpdateIdentit
     )
     .context("update_recorder_unverifiable: could not inspect registered executable")?;
     if output.status.success() {
-        let info: crate::remote_agent_manager::AgentInfo =
-            serde_json::from_slice(&output.stdout)
-                .context("update_recorder_unverifiable: invalid registered executable metadata")?;
+        let info: crate::release::BuildIdentity = serde_json::from_slice(&output.stdout)
+            .context("update_recorder_unverifiable: invalid registered executable metadata")?;
         if info.schema_version != 1 || info.product != "codex-usage-monit" {
             bail!("update_recorder_unverifiable: registered executable has an unexpected identity");
         }
@@ -291,7 +287,7 @@ fn upgrade_registered_recorder_checked(allow_dev_build: bool) -> Result<ServiceU
         existing.as_ref(),
         saved.as_ref().filter(|j| j.phase != "complete"),
     )? {
-        crate::update::ensure_not_downgrade(
+        crate::release::ensure_not_downgrade(
             env!("CARGO_PKG_VERSION"),
             &build_id,
             &identity.version,
@@ -448,6 +444,7 @@ fn target_fingerprint(options: &ServiceOptions) -> Result<String> {
 
 fn replace_registration(journal: &UpgradeJournal) -> Result<()> {
     let options = &journal.target;
+    let platform = current_platform();
     replace_service_checked(
         options,
         || {
@@ -457,43 +454,16 @@ fn replace_registration(journal: &UpgradeJournal) -> Result<()> {
         || {
             disable_registration()?;
             request_graceful_stop(options)?;
-            match current_platform() {
-                Platform::MacOs => quiesce_launchd_for_install(options),
-                Platform::Linux => quiesce_systemd_for_install(options),
-                Platform::Windows => quiesce_windows_task_for_install(options),
-                Platform::Unsupported => bail!("service upgrade is unsupported"),
-            }
+            platform.quiesce(options)
         },
-        || match current_platform() {
-            Platform::MacOs if !journal.enabled => {
-                write_private_atomically(
-                    &launchd_registration_path()?,
-                    launchd_plist(options).as_bytes(),
-                )?;
-                Ok(())
-            }
-            Platform::MacOs => install_launchd(options),
-            Platform::Linux => install_systemd(options),
-            Platform::Windows => install_windows_task(options),
-            Platform::Unsupported => bail!("service upgrade is unsupported"),
-        },
-        || match current_platform() {
-            Platform::MacOs => cleanup_launchd_registration(),
-            Platform::Linux => cleanup_systemd_registration(),
-            Platform::Windows => cleanup_windows_task_registration(),
-            Platform::Unsupported => bail!("service upgrade is unsupported"),
-        },
+        || platform.install_definition(options, journal.enabled),
+        || platform.clean_registration(),
         || persist_current_service_definition_marker(options),
         || {
             if !journal.enabled {
                 return Ok(());
             }
-            match current_platform() {
-                Platform::MacOs => start_launchd(),
-                Platform::Linux => start_systemd(),
-                Platform::Windows => start_windows_task(),
-                Platform::Unsupported => bail!("service upgrade is unsupported"),
-            }
+            platform.start()
         },
     )
 }
@@ -1007,18 +977,7 @@ fn lifecycle_registration(root: &Path) -> Result<Registration> {
 fn lifecycle_stop(registration: &Registration) -> Result<()> {
     disable_registration()?;
     request_graceful_stop(&registration.options)?;
-    match current_platform() {
-        Platform::Windows => {
-            quiesce_windows_task_for_install(&registration.options)?;
-        }
-        Platform::Linux => {
-            quiesce_systemd_for_install(&registration.options)?;
-        }
-        Platform::MacOs => {
-            quiesce_launchd_for_install(&registration.options)?;
-        }
-        Platform::Unsupported => bail!("service management is unsupported"),
-    }
+    current_platform().quiesce(&registration.options)?;
     Ok(())
 }
 

@@ -853,7 +853,7 @@ mod tests {
         finalize_remote_source_metadata(&fixture.store, &preview_selected, &fixture.runtime)
             .unwrap();
         let history = fixture.runtime.source_history();
-        let database = history.sqlite_database().unwrap();
+        let database = history.sqlite_database();
         let preview_prefix = format!(
             "{}/",
             database

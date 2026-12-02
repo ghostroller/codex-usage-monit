@@ -8,12 +8,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::remote_quota::{REMOTE_QUOTA_FILE, apply_remote_quota};
+use super::remote_quota::{REMOTE_QUOTA_FILE, apply_remote_quota_on};
 use super::session_evidence::DIGESTS_DIRECTORY;
 use super::*;
 use crate::remote_protocol::{ModelCatalogFingerprint, ProtocolRevisions, SourceGeneration};
@@ -227,10 +227,8 @@ impl SourceHistoryRemoteActiveRef {
 
 /// One reader-consistent view of both history families for an SSH source.
 ///
-/// The active manifest and both record families are resolved while the same
-/// shared remote-history root lock is held. This prevents a manifest switch
-/// from combining bucket records from one generation with session digests
-/// from another generation.
+/// One SQLite read transaction pins the active manifest, bucket records, and
+/// session digests to the same generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceHistoryRemoteSnapshot {
     pub active_ref: Option<SourceHistoryRemoteActiveRef>,
@@ -379,24 +377,21 @@ impl SourceHistoryStore {
     /// Revision of query-visible remote publication in the caller's SQL snapshot.
     /// Incremental pages retain their generation identity, so it cannot be used
     /// alone to decide whether a cached projection is still current.
+    #[cfg(test)]
     pub(crate) fn load_remote_history_projection_revision(
         &self,
         source: &NodeId,
         redaction: RedactionProfile,
     ) -> io::Result<u64> {
-        let database = self.sqlite_database().expect("SQLite history backend");
-
-        database
+        self.sqlite_database()
             .read_if_exists(|connection| {
-                let key = database.namespace(
-                    &self
-                        .source_directory(source)
-                        .join(redaction.directory_name())
-                        .join(REMOTE_PUBLICATION_REVISION_FILE),
-                )?;
-                Ok(database::state::<u64>(connection, &key)?.unwrap_or(0))
+                SourceHistoryReader {
+                    store: self,
+                    connection,
+                }
+                .load_remote_history_projection_revision(source, redaction)
             })
-            .map(|value| value.unwrap_or_default())
+            .map(Option::unwrap_or_default)
     }
 
     pub(super) fn advance_remote_history_projection_revision(
@@ -405,7 +400,7 @@ impl SourceHistoryStore {
         source: &NodeId,
         redaction: RedactionProfile,
     ) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
         let key = database.namespace(
             &self
                 .source_directory(source)
@@ -440,28 +435,41 @@ impl SourceHistoryStore {
         source: &NodeId,
         redaction: RedactionProfile,
     ) -> io::Result<Option<RemoteActiveManifest>> {
+        Ok(self
+            .sqlite_active_generation(connection, database, source, redaction)?
+            .map(|(active, _)| active))
+    }
+
+    fn sqlite_active_generation(
+        &self,
+        connection: &rusqlite::Connection,
+        database: &database::HistoryDatabase,
+        source: &NodeId,
+        redaction: RedactionProfile,
+    ) -> io::Result<Option<(RemoteActiveManifest, SqliteRemoteGeneration)>> {
         let key = database.namespace(
             &self
                 .source_remote_history_directory(source, redaction)
                 .join(REMOTE_ACTIVE_MANIFEST_FILE),
         )?;
         let active: Option<RemoteActiveManifest> = database::state(connection, &key)?;
-        if let Some(active) = &active {
-            active.validate(&self.profile_id, source, redaction)?;
-            let generation = self.sqlite_remote_generation(
-                connection,
-                database,
-                source,
-                redaction,
-                &active.active_generation,
-            )?;
-            if generation.metadata.binding != active.binding {
-                return Err(invalid_data(
-                    "remote SQL active generation binding mismatch",
-                ));
-            }
+        let Some(active) = active else {
+            return Ok(None);
+        };
+        active.validate(&self.profile_id, source, redaction)?;
+        let generation = self.sqlite_remote_generation(
+            connection,
+            database,
+            source,
+            redaction,
+            &active.active_generation,
+        )?;
+        if generation.metadata.binding != active.binding {
+            return Err(invalid_data(
+                "remote SQL active generation binding mismatch",
+            ));
         }
-        Ok(active)
+        Ok(Some((active, generation)))
     }
 
     fn sqlite_remote_generation(
@@ -581,106 +589,99 @@ impl SourceHistoryStore {
         )
     }
 
-    fn sqlite_ensure_remote_generation(
+    pub(crate) fn ensure_remote_history_generation_on(
         &self,
+        connection: &rusqlite::Connection,
         source: &NodeId,
         redaction: RedactionProfile,
         generation: &SourceHistoryRemoteGenerationId,
         binding: &SourceHistoryRemoteBinding,
     ) -> io::Result<()> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
-        database.write(|connection| {
-            require_ssh_source(&self.load_source_metadata(source)?)?;
-            self.sqlite_remote_capacity(connection, &database, source, redaction, generation)?;
-            let key =
-                self.sqlite_remote_generation_key(&database, source, redaction, generation)?;
-            if let Some(existing) = database::state::<SqliteRemoteGeneration>(connection, &key)? {
-                existing.metadata.validate_ready(
-                    &self.profile_id,
-                    source,
-                    redaction,
-                    generation,
-                )?;
-                if &existing.metadata.binding != binding {
-                    return Err(invalid_data(
-                        "remote SQL generation is bound to another bootstrap",
-                    ));
-                }
-                existing.metadata.generation.validate()?;
-                return Ok(());
+        generation.validate()?;
+        binding.validate_namespace(source)?;
+        let database = self.sqlite_database();
+        require_ssh_source(&self.sqlite_source_metadata(connection, source, None)?)?;
+        self.sqlite_remote_capacity(connection, &database, source, redaction, generation)?;
+        let key = self.sqlite_remote_generation_key(&database, source, redaction, generation)?;
+        if let Some(existing) = database::state::<SqliteRemoteGeneration>(connection, &key)? {
+            existing
+                .metadata
+                .validate_ready(&self.profile_id, source, redaction, generation)?;
+            if &existing.metadata.binding != binding {
+                return Err(invalid_data(
+                    "remote SQL generation is bound to another bootstrap",
+                ));
             }
-            let value = SqliteRemoteGeneration {
-                metadata: RemoteGenerationMetadata::bootstrap(
-                    self.profile_id.clone(),
-                    source.clone(),
-                    redaction,
-                    generation.clone(),
-                    binding.clone(),
-                ),
-            };
-            database::set_state(connection, &key, &value)
-        })
+            existing.metadata.generation.validate()?;
+            return Ok(());
+        }
+        let value = SqliteRemoteGeneration {
+            metadata: RemoteGenerationMetadata::bootstrap(
+                self.profile_id.clone(),
+                source.clone(),
+                redaction,
+                generation.clone(),
+                binding.clone(),
+            ),
+        };
+        database::set_state(connection, &key, &value)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sqlite_apply_remote_generation_page(
+    pub(crate) fn apply_remote_history_generation_page_on(
         &self,
+        connection: &rusqlite::Connection,
         source: &NodeId,
         redaction: RedactionProfile,
         generation: &SourceHistoryRemoteGenerationId,
         binding: &SourceHistoryRemoteBinding,
-        require_active: bool,
         buckets: &[SourceBucketRecord],
         digests: &[SourceSessionDigestRecord],
         quotas: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
-        database.write(|connection| {
-            require_ssh_source(&self.load_source_metadata(source)?)?;
-            let active = self.sqlite_remote_active(connection, &database, source, redaction)?;
-            if require_active
-                || active
-                    .as_ref()
-                    .is_some_and(|active| &active.active_generation == generation)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "remote active pages require the CAS apply path",
-                ));
-            }
-            let value = self
-                .sqlite_remote_generation(connection, &database, source, redaction, generation)?;
-            if &value.metadata.binding != binding {
-                return Err(invalid_data("remote SQL page generation binding mismatch"));
-            }
-            let directory = self.sqlite_remote_data_directory(source, redaction, &value);
-            let bucket_history = self.record_source_bucket_changes_in_directory_unfenced(
-                source,
-                redaction,
-                &directory.join(BUCKETS_DIRECTORY),
-                buckets,
-            )?;
-            let session_digests = self.record_source_session_digest_changes_in_directory_unfenced(
-                source,
-                redaction,
-                &directory.join(DIGESTS_DIRECTORY),
-                digests,
-            )?;
-            apply_remote_quota(self, source, redaction, &directory, quotas)?;
-            Ok(RemoteHistoryPageWriteReport {
-                bucket_history,
-                session_digests,
-            })
+        generation.validate()?;
+        binding.validate_namespace(source)?;
+        let database = self.sqlite_database();
+        require_ssh_source(&self.sqlite_source_metadata(connection, source, None)?)?;
+        let active = self.sqlite_remote_active(connection, &database, source, redaction)?;
+        if active
+            .as_ref()
+            .is_some_and(|active| &active.active_generation == generation)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "remote active pages require the CAS apply path",
+            ));
+        }
+        let value =
+            self.sqlite_remote_generation(connection, &database, source, redaction, generation)?;
+        if &value.metadata.binding != binding {
+            return Err(invalid_data("remote SQL page generation binding mismatch"));
+        }
+        let directory = self.sqlite_remote_data_directory(source, redaction, &value);
+        let bucket_history = self.sqlite_record_bucket_changes(
+            connection,
+            redaction,
+            &directory.join(BUCKETS_DIRECTORY),
+            buckets,
+        )?;
+        let session_digests = self.sqlite_record_digest_changes(
+            connection,
+            source,
+            &directory.join(DIGESTS_DIRECTORY),
+            digests,
+        )?;
+        apply_remote_quota_on(self, connection, source, redaction, &directory, quotas)?;
+        Ok(RemoteHistoryPageWriteReport {
+            bucket_history,
+            session_digests,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sqlite_apply_remote_active_page(
+    pub(crate) fn apply_remote_history_active_page_on(
         &self,
+        connection: &rusqlite::Connection,
         source: &NodeId,
         redaction: RedactionProfile,
         expected: &SourceHistoryRemoteActiveRef,
@@ -690,78 +691,79 @@ impl SourceHistoryStore {
         activated_at: UtcTimestamp,
         quotas: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
-        database.write(|connection| {
-            require_ssh_source(&self.load_source_metadata(source)?)?;
-            let mut active = self
-                .sqlite_remote_active(connection, &database, source, redaction)?
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "remote SQL active generation is missing",
-                    )
-                })?;
-            let actual = SourceHistoryRemoteActiveRef::new(
-                active.active_generation.clone(),
-                active.binding.clone(),
-            )?;
-            if &actual != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "remote SQL active generation changed before apply",
-                ));
-            }
-            if actual.binding() != binding {
-                return Err(invalid_data(
-                    "remote active page binding differs from its generation",
-                ));
-            }
-            let generation = self.sqlite_remote_generation(
-                connection,
-                &database,
-                source,
-                redaction,
-                expected.generation(),
-            )?;
-            let directory = self.sqlite_remote_data_directory(source, redaction, &generation);
-            let bucket_history = self.record_source_bucket_changes_in_directory_unfenced(
-                source,
-                redaction,
-                &directory.join(BUCKETS_DIRECTORY),
-                buckets,
-            )?;
-            let session_digests = self.record_source_session_digest_changes_in_directory_unfenced(
-                source,
-                redaction,
-                &directory.join(DIGESTS_DIRECTORY),
-                digests,
-            )?;
-            let quota_changed = apply_remote_quota(self, source, redaction, &directory, quotas)?;
-            if bucket_history.shards_written > 0
-                || session_digests.shards_written > 0
-                || quota_changed
-            {
-                self.advance_remote_history_projection_revision(connection, source, redaction)?;
-            }
-            active.activated_at = activated_at;
-            database::set_state(
-                connection,
-                &database.namespace(
-                    &self
-                        .source_remote_history_directory(source, redaction)
-                        .join(REMOTE_ACTIVE_MANIFEST_FILE),
-                )?,
-                &active,
-            )?;
-            Ok(RemoteHistoryPageWriteReport {
-                bucket_history,
-                session_digests,
-            })
+        expected.validate_namespace(source)?;
+        binding.validate_namespace(source)?;
+        let database = self.sqlite_database();
+        require_ssh_source(&self.sqlite_source_metadata(connection, source, None)?)?;
+        let mut active = self
+            .sqlite_remote_active(connection, &database, source, redaction)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "remote SQL active generation is missing",
+                )
+            })?;
+        let actual = SourceHistoryRemoteActiveRef::new(
+            active.active_generation.clone(),
+            active.binding.clone(),
+        )?;
+        if &actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "remote SQL active generation changed before apply",
+            ));
+        }
+        if actual.binding() != binding {
+            return Err(invalid_data(
+                "remote active page binding differs from its generation",
+            ));
+        }
+        let generation = self.sqlite_remote_generation(
+            connection,
+            &database,
+            source,
+            redaction,
+            expected.generation(),
+        )?;
+        let directory = self.sqlite_remote_data_directory(source, redaction, &generation);
+        let bucket_history = self.sqlite_record_bucket_changes(
+            connection,
+            redaction,
+            &directory.join(BUCKETS_DIRECTORY),
+            buckets,
+        )?;
+        let session_digests = self.sqlite_record_digest_changes(
+            connection,
+            source,
+            &directory.join(DIGESTS_DIRECTORY),
+            digests,
+        )?;
+        let quota_changed =
+            apply_remote_quota_on(self, connection, source, redaction, &directory, quotas)?;
+        if bucket_history.shards_written > 0 || session_digests.shards_written > 0 || quota_changed
+        {
+            self.advance_remote_history_projection_revision(connection, source, redaction)?;
+        }
+        active.activated_at = activated_at;
+        database::set_state(
+            connection,
+            &database.namespace(
+                &self
+                    .source_remote_history_directory(source, redaction)
+                    .join(REMOTE_ACTIVE_MANIFEST_FILE),
+            )?,
+            &active,
+        )?;
+        Ok(RemoteHistoryPageWriteReport {
+            bucket_history,
+            session_digests,
         })
     }
 
-    fn sqlite_activate_remote_generation(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn activate_remote_history_generation_on(
         &self,
+        connection: &rusqlite::Connection,
         source: &NodeId,
         redaction: RedactionProfile,
         expected: Option<&SourceHistoryRemoteActiveRef>,
@@ -769,112 +771,114 @@ impl SourceHistoryStore {
         binding: &SourceHistoryRemoteBinding,
         activated_at: UtcTimestamp,
     ) -> io::Result<()> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
-        database.write(|connection| {
-            require_ssh_source(&self.load_source_metadata(source)?)?;
-            let value =
-                self.sqlite_remote_generation(connection, &database, source, redaction, candidate)?;
-            if &value.metadata.binding != binding {
-                return Err(invalid_data(
-                    "remote SQL bootstrap generation binding mismatch",
-                ));
-            }
-            let actual = self
-                .sqlite_remote_active(connection, &database, source, redaction)?
-                .map(|active| {
-                    SourceHistoryRemoteActiveRef::new(active.active_generation, active.binding)
-                })
-                .transpose()?;
-            let wanted = SourceHistoryRemoteActiveRef::new(candidate.clone(), binding.clone())?;
-            if actual.as_ref() == Some(&wanted) {
-                return Ok(());
-            }
-            if actual.as_ref() != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "remote SQL active generation changed before bootstrap",
-                ));
-            }
-            if let Some(actual) = &actual {
-                validate_binding_does_not_roll_back(actual.binding(), binding)?;
-            }
-            let manifest = RemoteActiveManifest {
-                format_version: REMOTE_ACTIVE_MANIFEST_FORMAT_VERSION,
-                profile_id: self.profile_id.clone(),
-                source_id: source.clone(),
-                redaction_profile: redaction,
-                active_generation: candidate.clone(),
-                binding: binding.clone(),
-                activated_at,
-            };
-            database::set_state(
-                connection,
-                &database.namespace(
-                    &self
-                        .source_remote_history_directory(source, redaction)
-                        .join(REMOTE_ACTIVE_MANIFEST_FILE),
-                )?,
-                &manifest,
-            )?;
-            self.advance_remote_history_projection_revision(connection, source, redaction)
-        })
+        candidate.validate()?;
+        binding.validate_namespace(source)?;
+        if let Some(expected) = expected {
+            expected.validate_namespace(source)?;
+        }
+        let database = self.sqlite_database();
+        require_ssh_source(&self.sqlite_source_metadata(connection, source, None)?)?;
+        let value =
+            self.sqlite_remote_generation(connection, &database, source, redaction, candidate)?;
+        if &value.metadata.binding != binding {
+            return Err(invalid_data(
+                "remote SQL bootstrap generation binding mismatch",
+            ));
+        }
+        let actual = self
+            .sqlite_remote_active(connection, &database, source, redaction)?
+            .map(|active| {
+                SourceHistoryRemoteActiveRef::new(active.active_generation, active.binding)
+            })
+            .transpose()?;
+        let wanted = SourceHistoryRemoteActiveRef::new(candidate.clone(), binding.clone())?;
+        if actual.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
+        if actual.as_ref() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "remote SQL active generation changed before bootstrap",
+            ));
+        }
+        if let Some(actual) = &actual {
+            validate_binding_does_not_roll_back(actual.binding(), binding)?;
+        }
+        let manifest = RemoteActiveManifest {
+            format_version: REMOTE_ACTIVE_MANIFEST_FORMAT_VERSION,
+            profile_id: self.profile_id.clone(),
+            source_id: source.clone(),
+            redaction_profile: redaction,
+            active_generation: candidate.clone(),
+            binding: binding.clone(),
+            activated_at,
+        };
+        database::set_state(
+            connection,
+            &database.namespace(
+                &self
+                    .source_remote_history_directory(source, redaction)
+                    .join(REMOTE_ACTIVE_MANIFEST_FILE),
+            )?,
+            &manifest,
+        )?;
+        self.advance_remote_history_projection_revision(connection, source, redaction)
     }
 
-    fn sqlite_gc_remote_generation(
+    pub(crate) fn garbage_collect_remote_history_generation_on(
         &self,
+        connection: &rusqlite::Connection,
         source: &NodeId,
         redaction: RedactionProfile,
         candidate: &SourceHistoryRemoteGenerationId,
         protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
     ) -> io::Result<RemoteHistoryGenerationGcOutcome> {
-        let database = self
-            .sqlite_database()
-            .expect("SQL dispatch requires a database");
-        database.write(|connection| {
-            require_ssh_source(&self.load_source_metadata(source)?)?;
-            if self
-                .sqlite_remote_active(connection, &database, source, redaction)?
-                .is_some_and(|active| &active.active_generation == candidate)
-            {
-                return Ok(RemoteHistoryGenerationGcOutcome::SkippedActive);
-            }
-            if protected.contains(candidate) {
-                return Ok(RemoteHistoryGenerationGcOutcome::SkippedProtected);
-            }
-            let key = self.sqlite_remote_generation_key(&database, source, redaction, candidate)?;
-            let Some(value) = database::state::<SqliteRemoteGeneration>(connection, &key)? else {
-                return Ok(RemoteHistoryGenerationGcOutcome::NotFound);
-            };
-            value
-                .metadata
-                .validate_ready(&self.profile_id, source, redaction, candidate)?;
-            value.metadata.generation.validate()?;
-            database::delete_state(connection, &key)?;
-            let still_referenced = self
-                .sqlite_remote_catalog(connection, &database, source, redaction)?
-                .iter()
-                .any(|(_, retained)| retained.metadata.generation == value.metadata.generation);
-            if !still_referenced {
-                let directory = self.sqlite_remote_data_directory(source, redaction, &value);
-                for family in [BUCKETS_DIRECTORY, DIGESTS_DIRECTORY] {
-                    database::delete_namespace(
-                        connection,
-                        &database.namespace(&directory.join(family))?,
-                    )?;
-                }
-                database::delete_state(
-                    connection,
-                    &database.namespace(&directory.join(REMOTE_QUOTA_FILE))?,
-                )?;
+        candidate.validate()?;
+        for generation in protected {
+            generation.validate()?;
+        }
+        let database = self.sqlite_database();
+        require_ssh_source(&self.sqlite_source_metadata(connection, source, None)?)?;
+        if self
+            .sqlite_remote_active(connection, &database, source, redaction)?
+            .is_some_and(|active| &active.active_generation == candidate)
+        {
+            return Ok(RemoteHistoryGenerationGcOutcome::SkippedActive);
+        }
+        if protected.contains(candidate) {
+            return Ok(RemoteHistoryGenerationGcOutcome::SkippedProtected);
+        }
+        let key = self.sqlite_remote_generation_key(&database, source, redaction, candidate)?;
+        let Some(value) = database::state::<SqliteRemoteGeneration>(connection, &key)? else {
+            return Ok(RemoteHistoryGenerationGcOutcome::NotFound);
+        };
+        value
+            .metadata
+            .validate_ready(&self.profile_id, source, redaction, candidate)?;
+        value.metadata.generation.validate()?;
+        database::delete_state(connection, &key)?;
+        let still_referenced = self
+            .sqlite_remote_catalog(connection, &database, source, redaction)?
+            .iter()
+            .any(|(_, retained)| retained.metadata.generation == value.metadata.generation);
+        if !still_referenced {
+            let directory = self.sqlite_remote_data_directory(source, redaction, &value);
+            for family in [BUCKETS_DIRECTORY, DIGESTS_DIRECTORY] {
                 database::delete_namespace(
                     connection,
-                    &database.namespace(&directory.join(REMOTE_QUOTA_FILE))?,
+                    &database.namespace(&directory.join(family))?,
                 )?;
             }
-            Ok(RemoteHistoryGenerationGcOutcome::Deleted)
-        })
+            database::delete_state(
+                connection,
+                &database.namespace(&directory.join(REMOTE_QUOTA_FILE))?,
+            )?;
+            database::delete_namespace(
+                connection,
+                &database.namespace(&directory.join(REMOTE_QUOTA_FILE))?,
+            )?;
+        }
+        Ok(RemoteHistoryGenerationGcOutcome::Deleted)
     }
 
     pub fn source_remote_history_directory(
@@ -916,23 +920,27 @@ impl SourceHistoryStore {
         source_id: &NodeId,
         redaction_profile: RedactionProfile,
     ) -> io::Result<Option<SourceHistoryRemoteActiveRef>> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        self.read_snapshot(|reader| reader.active_remote_history_ref(source_id, redaction_profile))
+    }
 
-        database.read(|connection| {
-            require_ssh_source(&self.load_source_metadata(source_id)?)?;
-            self.sqlite_remote_active(connection, &database, source_id, redaction_profile)?
-                .map(|active| {
-                    SourceHistoryRemoteActiveRef::new(active.active_generation, active.binding)
-                })
-                .transpose()
-        })
+    pub(crate) fn active_remote_history_ref_on(
+        &self,
+        connection: &rusqlite::Connection,
+        source_id: &NodeId,
+        redaction_profile: RedactionProfile,
+    ) -> io::Result<Option<SourceHistoryRemoteActiveRef>> {
+        let database = self.sqlite_database();
+        require_ssh_source(&self.sqlite_source_metadata(connection, source_id, None)?)?;
+        self.sqlite_remote_active(connection, &database, source_id, redaction_profile)?
+            .map(|active| {
+                SourceHistoryRemoteActiveRef::new(active.active_generation, active.binding)
+            })
+            .transpose()
     }
 
     /// Loads both revisioned history families from one active SSH generation.
     ///
-    /// Unlike calling the bucket and digest query methods separately, this
-    /// method keeps the shared remote-history root lock across both reads, so
-    /// the active manifest cannot switch between the two families.
+    /// Both families use the generation selected in one SQLite read snapshot.
     pub fn load_remote_history_snapshot_since(
         &self,
         source_id: &NodeId,
@@ -955,14 +963,14 @@ impl SourceHistoryStore {
         since: UtcTimestamp,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<SourceHistoryRemoteSnapshot> {
-        budget.charge_source()?;
-        self.load_remote_history_snapshot_since_with_between_families_and_budget(
-            source_id,
-            redaction_profile,
-            since,
-            || {},
-            budget,
-        )
+        self.read_snapshot(|reader| {
+            reader.load_remote_history_snapshot_since_with_budget(
+                source_id,
+                redaction_profile,
+                since,
+                budget,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -974,183 +982,15 @@ impl SourceHistoryStore {
         between_families: impl FnOnce(),
     ) -> io::Result<SourceHistoryRemoteSnapshot> {
         let mut budget = SourceHistoryReadBudget::for_query();
-        budget.charge_source()?;
-        self.load_remote_history_snapshot_since_with_between_families_and_budget(
-            source_id,
-            redaction_profile,
-            since,
-            between_families,
-            &mut budget,
-        )
-    }
-
-    fn load_remote_history_snapshot_since_with_between_families_and_budget(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        since: UtcTimestamp,
-        between_families: impl FnOnce(),
-        budget: &mut SourceHistoryReadBudget,
-    ) -> io::Result<SourceHistoryRemoteSnapshot> {
-        let database = self.sqlite_database().expect("SQLite history backend");
-
-        database.read(|_| {
-            self.with_source_metadata_shared(source_id, |source| {
-                require_ssh_source(source)?;
-                self.with_active_remote_history_generation(
-                    source_id,
-                    redaction_profile,
-                    |directory| {
-                        let Some(directory) = directory else {
-                            return Ok(SourceHistoryRemoteSnapshot::default());
-                        };
-                        let active_ref =
-                            self.active_remote_history_ref(source_id, redaction_profile)?;
-                        let bucket_records = self
-                            .load_source_bucket_records_from_directory_with_budget(
-                                source_id,
-                                redaction_profile,
-                                since,
-                                &directory.join(BUCKETS_DIRECTORY),
-                                budget,
-                            )?;
-                        between_families();
-                        let session_digest_records = self
-                            .load_source_session_digest_records_from_directory_with_budget(
-                                source_id,
-                                redaction_profile,
-                                since,
-                                &directory.join(DIGESTS_DIRECTORY),
-                                budget,
-                            )?;
-                        Ok(SourceHistoryRemoteSnapshot {
-                            active_ref,
-                            bucket_records,
-                            session_digest_records,
-                        })
-                    },
-                )
-            })
+        self.read_snapshot(|reader| {
+            reader.remote_snapshot(
+                source_id,
+                redaction_profile,
+                since,
+                between_families,
+                &mut budget,
+            )
         })
-    }
-
-    pub(super) fn with_active_remote_history_generation<T>(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        operation: impl FnOnce(Option<&Path>) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let database = self.sqlite_database().expect("SQLite history backend");
-
-        database.read(|connection| {
-            let directory = self
-                .sqlite_remote_active(connection, &database, source_id, redaction_profile)?
-                .map(|active| {
-                    self.sqlite_remote_generation(
-                        connection,
-                        &database,
-                        source_id,
-                        redaction_profile,
-                        &active.active_generation,
-                    )
-                    .map(|generation| {
-                        self.sqlite_remote_data_directory(source_id, redaction_profile, &generation)
-                    })
-                })
-                .transpose()?;
-            operation(directory.as_deref())
-        })
-    }
-
-    fn ensure_remote_history_generation_unfenced(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        generation: &SourceHistoryRemoteGenerationId,
-        binding: &SourceHistoryRemoteBinding,
-    ) -> io::Result<()> {
-        generation.validate()?;
-        binding.validate_namespace(source_id)?;
-        self.sqlite_ensure_remote_generation(source_id, redaction_profile, generation, binding)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_remote_history_generation_page_unfenced(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        generation: &SourceHistoryRemoteGenerationId,
-        binding: &SourceHistoryRemoteBinding,
-        require_active: bool,
-        bucket_records: &[SourceBucketRecord],
-        digest_records: &[SourceSessionDigestRecord],
-        quota_records: &[RemoteQuotaChange],
-    ) -> io::Result<RemoteHistoryPageWriteReport> {
-        generation.validate()?;
-        binding.validate_namespace(source_id)?;
-        self.sqlite_apply_remote_generation_page(
-            source_id,
-            redaction_profile,
-            generation,
-            binding,
-            require_active,
-            bucket_records,
-            digest_records,
-            quota_records,
-        )
-    }
-
-    /// Atomically applies an active page in its selected SQL generation.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_remote_history_active_page_unfenced(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        expected_active: &SourceHistoryRemoteActiveRef,
-        candidate_binding: &SourceHistoryRemoteBinding,
-        bucket_records: &[SourceBucketRecord],
-        digest_records: &[SourceSessionDigestRecord],
-        activated_at: UtcTimestamp,
-        quota_records: &[RemoteQuotaChange],
-    ) -> io::Result<RemoteHistoryPageWriteReport> {
-        expected_active.validate_namespace(source_id)?;
-        candidate_binding.validate_namespace(source_id)?;
-        self.sqlite_apply_remote_active_page(
-            source_id,
-            redaction_profile,
-            expected_active,
-            candidate_binding,
-            bucket_records,
-            digest_records,
-            activated_at,
-            quota_records,
-        )
-    }
-
-    #[cfg_attr(test, allow(clippy::too_many_arguments))]
-    fn activate_remote_history_generation_unfenced(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        expected_active: Option<&SourceHistoryRemoteActiveRef>,
-        candidate_generation: &SourceHistoryRemoteGenerationId,
-        candidate_binding: &SourceHistoryRemoteBinding,
-        activated_at: UtcTimestamp,
-        #[cfg(test)] _before_manifest: Option<&dyn Fn()>,
-    ) -> io::Result<()> {
-        candidate_generation.validate()?;
-        candidate_binding.validate_namespace(source_id)?;
-        if let Some(expected) = expected_active {
-            expected.validate_namespace(source_id)?;
-        }
-        self.sqlite_activate_remote_generation(
-            source_id,
-            redaction_profile,
-            expected_active,
-            candidate_generation,
-            candidate_binding,
-            activated_at,
-        )
     }
 
     #[cfg(test)]
@@ -1178,64 +1018,49 @@ impl SourceHistoryStore {
         Ok(())
     }
 
-    fn garbage_collect_remote_history_generation_unfenced(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        candidate: &SourceHistoryRemoteGenerationId,
-        protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
-    ) -> io::Result<RemoteHistoryGenerationGcOutcome> {
-        candidate.validate()?;
-        for generation in protected {
-            generation.validate()?;
-        }
-        self.sqlite_gc_remote_generation(source_id, redaction_profile, candidate, protected)
-    }
-
     /// Sweeps every generation not reachable from the active manifest or the
-    /// caller's complete protected set. The caller owns the higher-level
-    /// source-ingest lock; this method additionally holds the remote-history
-    /// root lock for one consistent trace-and-sweep pass.
-    fn sweep_remote_history_generations_unfenced(
+    /// caller's complete protected set. The source ingest lock protects the
+    /// caller's references while one SQL write transaction handles the sweep.
+    fn sweep_remote_history_generations_on(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         redaction_profile: RedactionProfile,
         protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
         max_work: usize,
     ) -> io::Result<RemoteHistoryGenerationSweepReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         for generation in protected {
             generation.validate()?;
         }
-        database.write(|connection| {
-            let catalog =
-                self.sqlite_remote_catalog(connection, &database, source_id, redaction_profile)?;
-            let active =
-                self.sqlite_remote_active(connection, &database, source_id, redaction_profile)?;
-            let mut report = RemoteHistoryGenerationSweepReport::default();
-            for (_, generation) in catalog {
-                let candidate = &generation.metadata.generation;
-                if protected.contains(candidate)
-                    || active
-                        .as_ref()
-                        .is_some_and(|active| &active.active_generation == candidate)
-                {
-                    report.skipped += 1;
-                } else if report.deleted >= max_work {
-                    report.remaining += 1;
-                } else if self.sqlite_gc_remote_generation(
-                    source_id,
-                    redaction_profile,
-                    candidate,
-                    protected,
-                )? == RemoteHistoryGenerationGcOutcome::Deleted
-                {
-                    report.deleted += 1;
-                }
+        let catalog =
+            self.sqlite_remote_catalog(connection, &database, source_id, redaction_profile)?;
+        let active =
+            self.sqlite_remote_active(connection, &database, source_id, redaction_profile)?;
+        let mut report = RemoteHistoryGenerationSweepReport::default();
+        for (_, generation) in catalog {
+            let candidate = &generation.metadata.generation;
+            if protected.contains(candidate)
+                || active
+                    .as_ref()
+                    .is_some_and(|active| &active.active_generation == candidate)
+            {
+                report.skipped += 1;
+            } else if report.deleted >= max_work {
+                report.remaining += 1;
+            } else if self.garbage_collect_remote_history_generation_on(
+                connection,
+                source_id,
+                redaction_profile,
+                candidate,
+                protected,
+            )? == RemoteHistoryGenerationGcOutcome::Deleted
+            {
+                report.deleted += 1;
             }
-            Ok(report)
-        })
+        }
+        Ok(report)
     }
 
     #[cfg(test)]
@@ -1246,12 +1071,15 @@ impl SourceHistoryStore {
         generation: &SourceHistoryRemoteGenerationId,
         binding: &SourceHistoryRemoteBinding,
     ) -> io::Result<()> {
-        self.ensure_remote_history_generation_unfenced(
-            source_id,
-            redaction_profile,
-            generation,
-            binding,
-        )
+        self.sqlite_database().write(|connection| {
+            self.ensure_remote_history_generation_on(
+                connection,
+                source_id,
+                redaction_profile,
+                generation,
+                binding,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -1266,16 +1094,18 @@ impl SourceHistoryStore {
         digest_records: &[SourceSessionDigestRecord],
         quota_records: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
-        self.apply_remote_history_generation_page_unfenced(
-            source_id,
-            redaction_profile,
-            generation,
-            binding,
-            false,
-            bucket_records,
-            digest_records,
-            quota_records,
-        )
+        self.sqlite_database().write(|connection| {
+            self.apply_remote_history_generation_page_on(
+                connection,
+                source_id,
+                redaction_profile,
+                generation,
+                binding,
+                bucket_records,
+                digest_records,
+                quota_records,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -1291,16 +1121,19 @@ impl SourceHistoryStore {
         activated_at: UtcTimestamp,
         quota_records: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
-        self.apply_remote_history_active_page_unfenced(
-            source_id,
-            redaction_profile,
-            expected_active,
-            candidate_binding,
-            bucket_records,
-            digest_records,
-            activated_at,
-            quota_records,
-        )
+        self.sqlite_database().write(|connection| {
+            self.apply_remote_history_active_page_on(
+                connection,
+                source_id,
+                redaction_profile,
+                expected_active,
+                candidate_binding,
+                bucket_records,
+                digest_records,
+                activated_at,
+                quota_records,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -1313,15 +1146,17 @@ impl SourceHistoryStore {
         candidate_binding: &SourceHistoryRemoteBinding,
         activated_at: UtcTimestamp,
     ) -> io::Result<()> {
-        self.activate_remote_history_generation_unfenced(
-            source_id,
-            redaction_profile,
-            expected_active,
-            candidate_generation,
-            candidate_binding,
-            activated_at,
-            None,
-        )
+        self.sqlite_database().write(|connection| {
+            self.activate_remote_history_generation_on(
+                connection,
+                source_id,
+                redaction_profile,
+                expected_active,
+                candidate_generation,
+                candidate_binding,
+                activated_at,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -1332,12 +1167,15 @@ impl SourceHistoryStore {
         candidate: &SourceHistoryRemoteGenerationId,
         protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
     ) -> io::Result<RemoteHistoryGenerationGcOutcome> {
-        self.garbage_collect_remote_history_generation_unfenced(
-            source_id,
-            redaction_profile,
-            candidate,
-            protected,
-        )
+        self.sqlite_database().write(|connection| {
+            self.garbage_collect_remote_history_generation_on(
+                connection,
+                source_id,
+                redaction_profile,
+                candidate,
+                protected,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -1348,16 +1186,20 @@ impl SourceHistoryStore {
         protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
         max_work: usize,
     ) -> io::Result<RemoteHistoryGenerationSweepReport> {
-        self.sweep_remote_history_generations_unfenced(
-            source_id,
-            redaction_profile,
-            protected,
-            max_work,
-        )
+        self.sqlite_database().write(|connection| {
+            self.sweep_remote_history_generations_on(
+                connection,
+                source_id,
+                redaction_profile,
+                protected,
+                max_work,
+            )
+        })
     }
 }
 
 impl SourceHistoryWriter<'_, '_, '_> {
+    #[cfg(test)]
     pub(crate) fn ensure_remote_history_generation(
         &self,
         source_id: &NodeId,
@@ -1366,8 +1208,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
         binding: &SourceHistoryRemoteBinding,
     ) -> io::Result<()> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.ensure_remote_history_generation_unfenced(
+        self.transaction_fenced(|store, connection| {
+            store.ensure_remote_history_generation_on(
+                connection,
                 source_id,
                 redaction_profile,
                 generation,
@@ -1377,6 +1220,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn apply_remote_history_generation_page(
         &self,
         source_id: &NodeId,
@@ -1388,13 +1232,13 @@ impl SourceHistoryWriter<'_, '_, '_> {
         quota_records: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.apply_remote_history_generation_page_unfenced(
+        self.transaction_fenced(|store, connection| {
+            store.apply_remote_history_generation_page_on(
+                connection,
                 source_id,
                 redaction_profile,
                 generation,
                 binding,
-                false,
                 bucket_records,
                 digest_records,
                 quota_records,
@@ -1402,34 +1246,36 @@ impl SourceHistoryWriter<'_, '_, '_> {
         })
     }
 
-    /// Applies one active incremental page atomically to its selected SQL generation.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_remote_history_active_page(
         &self,
         source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        expected_active: &SourceHistoryRemoteActiveRef,
-        candidate_binding: &SourceHistoryRemoteBinding,
-        bucket_records: &[SourceBucketRecord],
-        digest_records: &[SourceSessionDigestRecord],
+        redaction: RedactionProfile,
+        expected: &SourceHistoryRemoteActiveRef,
+        binding: &SourceHistoryRemoteBinding,
+        buckets: &[SourceBucketRecord],
+        digests: &[SourceSessionDigestRecord],
         activated_at: UtcTimestamp,
-        quota_records: &[RemoteQuotaChange],
+        quotas: &[RemoteQuotaChange],
     ) -> io::Result<RemoteHistoryPageWriteReport> {
-        self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.apply_remote_history_active_page_unfenced(
+        self.validate_redaction(redaction)?;
+        self.transaction_fenced(|store, connection| {
+            store.apply_remote_history_active_page_on(
+                connection,
                 source_id,
-                redaction_profile,
-                expected_active,
-                candidate_binding,
-                bucket_records,
-                digest_records,
+                redaction,
+                expected,
+                binding,
+                buckets,
+                digests,
                 activated_at,
-                quota_records,
+                quotas,
             )
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn activate_remote_history_generation(
         &self,
         source_id: &NodeId,
@@ -1440,24 +1286,22 @@ impl SourceHistoryWriter<'_, '_, '_> {
         activated_at: UtcTimestamp,
     ) -> io::Result<()> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.activate_remote_history_generation_unfenced(
+        self.transaction_fenced(|store, connection| {
+            store.activate_remote_history_generation_on(
+                connection,
                 source_id,
                 redaction_profile,
                 expected_active,
                 candidate_generation,
                 candidate_binding,
                 activated_at,
-                #[cfg(test)]
-                None,
             )
         })
     }
 
     /// Deletes one explicitly selected, unreferenced remote history
-    /// generation. Retention policy and the protected set are owned by the
-    /// caller; this method rechecks the active manifest under the exclusive
-    /// remote-history root lock and fails closed on namespace ambiguity.
+    /// generation. The caller supplies the protected set. The write transaction
+    /// rechecks the active manifest before deleting the generation.
     pub(crate) fn garbage_collect_remote_history_generation(
         &self,
         source_id: &NodeId,
@@ -1466,8 +1310,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
         protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
     ) -> io::Result<RemoteHistoryGenerationGcOutcome> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.garbage_collect_remote_history_generation_unfenced(
+        self.transaction_fenced(|store, connection| {
+            store.garbage_collect_remote_history_generation_on(
+                connection,
                 source_id,
                 redaction_profile,
                 candidate,
@@ -1479,7 +1324,6 @@ impl SourceHistoryWriter<'_, '_, '_> {
     /// Performs one bounded trace-and-sweep pass. The caller must hold the
     /// source-wide ingest lock and supply the complete generation protection
     /// set from every binding namespace for this source/redaction pair.
-    #[allow(dead_code)] // Called by the ingest bridge once the v0.4 runtime is wired.
     pub(crate) fn sweep_remote_history_generations(
         &self,
         source_id: &NodeId,
@@ -1488,8 +1332,9 @@ impl SourceHistoryWriter<'_, '_, '_> {
         max_work: usize,
     ) -> io::Result<RemoteHistoryGenerationSweepReport> {
         self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store| {
-            store.sweep_remote_history_generations_unfenced(
+        self.transaction_fenced(|store, connection| {
+            store.sweep_remote_history_generations_on(
+                connection,
                 source_id,
                 redaction_profile,
                 protected,
@@ -1532,6 +1377,104 @@ fn validate_binding_does_not_roll_back(
         ));
     }
     Ok(())
+}
+
+impl SourceHistoryReader<'_> {
+    pub(crate) fn load_remote_history_projection_revision(
+        &self,
+        source: &NodeId,
+        redaction: RedactionProfile,
+    ) -> io::Result<u64> {
+        let database = self.store.sqlite_database();
+        let connection = self.connection;
+
+        let key = database.namespace(
+            &self
+                .store
+                .source_directory(source)
+                .join(redaction.directory_name())
+                .join(REMOTE_PUBLICATION_REVISION_FILE),
+        )?;
+        Ok(database::state::<u64>(connection, &key)?.unwrap_or(0))
+    }
+    pub(crate) fn active_remote_history_ref(
+        &self,
+        source_id: &NodeId,
+        redaction_profile: RedactionProfile,
+    ) -> io::Result<Option<SourceHistoryRemoteActiveRef>> {
+        self.store
+            .active_remote_history_ref_on(self.connection, source_id, redaction_profile)
+    }
+    pub(crate) fn load_remote_history_snapshot_since_with_budget(
+        &self,
+        source_id: &NodeId,
+        redaction_profile: RedactionProfile,
+        since: UtcTimestamp,
+        budget: &mut SourceHistoryReadBudget,
+    ) -> io::Result<SourceHistoryRemoteSnapshot> {
+        self.remote_snapshot(source_id, redaction_profile, since, || {}, budget)
+    }
+    fn remote_snapshot(
+        &self,
+        source_id: &NodeId,
+        redaction_profile: RedactionProfile,
+        since: UtcTimestamp,
+        between_families: impl FnOnce(),
+        budget: &mut SourceHistoryReadBudget,
+    ) -> io::Result<SourceHistoryRemoteSnapshot> {
+        budget.charge_source()?;
+        require_ssh_source(&self.store.sqlite_source_metadata(
+            self.connection,
+            source_id,
+            None,
+        )?)?;
+        let Some((active, directory)) =
+            self.active_remote_generation(source_id, redaction_profile)?
+        else {
+            return Ok(SourceHistoryRemoteSnapshot::default());
+        };
+        let bucket_records = self.store.sqlite_bucket_records(
+            self.connection,
+            redaction_profile,
+            since,
+            &directory.join(BUCKETS_DIRECTORY),
+            budget,
+        )?;
+        between_families();
+        let session_digest_records = self.store.sqlite_digest_records(
+            self.connection,
+            source_id,
+            since,
+            &directory.join(DIGESTS_DIRECTORY),
+            budget,
+        )?;
+        Ok(SourceHistoryRemoteSnapshot {
+            active_ref: Some(active),
+            bucket_records,
+            session_digest_records,
+        })
+    }
+
+    pub(super) fn active_remote_generation(
+        &self,
+        source: &NodeId,
+        redaction: RedactionProfile,
+    ) -> io::Result<Option<(SourceHistoryRemoteActiveRef, PathBuf)>> {
+        let db = self.store.sqlite_database();
+        let Some((active, generation)) =
+            self.store
+                .sqlite_active_generation(self.connection, &db, source, redaction)?
+        else {
+            return Ok(None);
+        };
+        let directory = self
+            .store
+            .sqlite_remote_data_directory(source, redaction, &generation);
+        Ok(Some((
+            SourceHistoryRemoteActiveRef::new(active.active_generation, active.binding)?,
+            directory,
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -1903,7 +1846,7 @@ mod tests {
                 .unwrap(),
             RemoteHistoryGenerationGcOutcome::SkippedActive
         );
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         db.read(|connection| {
             history.sqlite_remote_generation(connection, &db, &source, redaction, &active)
         })
@@ -1921,7 +1864,7 @@ mod tests {
                 .unwrap(),
             RemoteHistoryGenerationGcOutcome::SkippedProtected
         );
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         db.read(|connection| {
             history.sqlite_remote_generation(
                 connection,
@@ -2076,7 +2019,7 @@ mod tests {
             .unwrap();
         assert_eq!(report, RemoteHistoryPageWriteReport::default());
 
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         let persisted = db
             .read(|connection| {
                 history.sqlite_remote_generation(connection, &db, &source, redaction, &generation)
@@ -2482,14 +2425,14 @@ mod tests {
         );
         assert_eq!(
             history
-                .apply_remote_history_generation_page_unfenced(
+                .apply_remote_history_active_page(
                     &source,
                     redaction,
-                    &staged,
+                    &SourceHistoryRemoteActiveRef::new(staged.clone(), binding.clone()).unwrap(),
                     &binding,
-                    true,
                     &[bucket(at(12, 15), 2)],
                     &[],
+                    at(12, 15),
                     &[],
                 )
                 .unwrap_err()
@@ -2578,7 +2521,7 @@ mod tests {
         assert_eq!(after.active_ref.as_ref(), Some(&active));
         assert_eq!(bucket_total(&after.bucket_records[0]), 20);
         assert_eq!(digest_total(&after.session_digest_records[0]), 20);
-        let db = history.sqlite_database().unwrap();
+        let db = history.sqlite_database();
         assert_eq!(
             db.read(|connection| history
                 .sqlite_remote_catalog(connection, &db, &source, redaction)

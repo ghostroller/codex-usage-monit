@@ -18,7 +18,7 @@ use std::str::FromStr;
 use crate::domain::TokenUsage;
 use crate::domain::{ApiCostAmount, PicoUsd};
 #[cfg(test)]
-use crate::history::HistoryStore;
+use crate::history::ObservationBuffer;
 use crate::history::{HistoryData, LocalHalfHourBucket, WeeklyLocalPoint};
 #[cfg(test)]
 use crate::history::{LocalProjectUsageGroup, LocalUsageGroup, QuotaPoint};
@@ -31,8 +31,8 @@ use crate::project_mapping::{ProjectMappingProjection, ProjectMappingStore};
 use crate::source_history::UsageEventFact;
 use crate::source_history::{
     AccountHistoryData, ActiveFactSet, RedactionProfile, SessionUsageMetrics, SourceBucketChange,
-    SourceHistoryReadBudget, SourceHistoryRemoteActiveRef, SourceHistoryStore, SourceKind,
-    SourceMetadata, SourceSessionDigest, SourceSessionDigestChange,
+    SourceHistoryReadBudget, SourceHistoryReader, SourceHistoryRemoteActiveRef, SourceHistoryStore,
+    SourceKind, SourceMetadata, SourceSessionDigest, SourceSessionDigestChange,
 };
 use crate::source_identity::{NodeId, SourceIdentity};
 #[cfg(test)]
@@ -71,6 +71,8 @@ pub const SOURCE_SELECTION_EXCLUDED_WARNING: &str = "source_selection_excluded_f
 pub const PROJECT_MAPPING_PARTIAL_WARNING: &str = "project_mapping_partial";
 pub const PROJECT_MAPPING_UNAVAILABLE_WARNING: &str = "project_mapping_unavailable";
 pub const REMOTE_MODEL_CATALOG_MISMATCH_WARNING: &str = "remote_model_catalog_fingerprint_mismatch";
+/// Account quota failed; independently reconciled usage remains usable.
+pub const ACCOUNT_QUOTA_UNAVAILABLE_WARNING: &str = "account_quota_history_unavailable";
 /// Weekly projection failed; independently reconciled buckets and quota remain usable.
 pub const WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING: &str =
     "weekly_history_projection_unavailable";
@@ -202,17 +204,10 @@ impl HistorySourceSelectionStatus {
     }
 }
 
-/// Backend that durably owned the namespace for this query result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnifiedHistoryBackend {
-    V2,
-}
-
 /// One ownership-consistent history projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnifiedHistorySnapshot {
     pub history: HistoryData,
-    pub backend: UnifiedHistoryBackend,
     pub ownership_epoch: u64,
     pub source_selection: HistorySourceSelection,
     pub source_selection_status: HistorySourceSelectionStatus,
@@ -337,8 +332,7 @@ fn load_project_mapping_projection(store: &ProjectMappingStore) -> LoadedProject
     }
 }
 
-/// Detached account result, separate from the selected usage result. The compatibility
-/// adapter deliberately keeps quota failures fatal to the existing report projection.
+/// Account-wide quota can fail independently of the selected usage and replica proof.
 pub(crate) struct HistoryQueryResult {
     pub account_quota: io::Result<AccountHistoryData>,
     pub usage: io::Result<UnifiedHistorySnapshot>,
@@ -346,8 +340,24 @@ pub(crate) struct HistoryQueryResult {
 
 impl HistoryQueryResult {
     pub fn into_snapshot(self) -> io::Result<UnifiedHistorySnapshot> {
-        self.account_quota?;
-        self.usage
+        match (self.account_quota, self.usage) {
+            (Ok(_), usage) => usage,
+            (Err(quota), Err(usage)) => {
+                if SourceHistoryReadBudget::is_exhaustion(&quota) {
+                    Err(quota)
+                } else {
+                    Err(usage)
+                }
+            }
+            (Err(error), Ok(mut snapshot)) => {
+                snapshot
+                    .history
+                    .warnings
+                    .push(format!("{ACCOUNT_QUOTA_UNAVAILABLE_WARNING}: {error}"));
+                snapshot.history.warnings.sort();
+                Ok(snapshot)
+            }
+        }
     }
 }
 
@@ -398,7 +408,7 @@ impl HistoryQueryContext {
 
 fn query_inputs(
     ownership: &HistoryOwnershipStore,
-    source_history: &SourceHistoryStore,
+    source_history: &SourceHistoryReader<'_>,
     mapping: LoadedProjectMappingProjection,
     local_identity: Option<&SourceIdentity>,
 ) -> io::Result<QueryInputs> {
@@ -495,16 +505,10 @@ fn query_with_context(
         // All source inputs, quota and replica reconciliation use one SQL read
         // snapshot. An external ownership/mapping change starts a fresh snapshot
         // on retry, while the request's budget remains shared across attempts.
-        let database = source_history.sqlite_database().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "history query requires SQLite storage",
-            )
-        })?;
-        let result = database.read(|_| {
+        let result = source_history.read_snapshot(|reader| {
             query_with_context_attempt(
                 ownership,
-                source_history,
+                reader,
                 &mapping,
                 local_identity,
                 bound_local_source_id,
@@ -525,7 +529,7 @@ fn query_with_context(
 #[allow(clippy::too_many_arguments)]
 fn query_with_context_attempt(
     ownership: &HistoryOwnershipStore,
-    source_history: &SourceHistoryStore,
+    source_history: &SourceHistoryReader<'_>,
     mapping: &impl Fn() -> LoadedProjectMappingProjection,
     local_identity: Option<&SourceIdentity>,
     bound_local_source_id: Option<&NodeId>,
@@ -564,23 +568,20 @@ fn query_with_context_attempt(
         .as_ref()
         .expect("quota initialized for this attempt")
         .account;
-    let usage = match account {
-        Ok(account) => load_v2_history_since(
-            &V2HistoryQuery {
-                query_redaction: ownership.redaction_profile(),
-                backfill_epoch: before.ownership.epoch(),
-                store: source_history,
-                project_mapping: &before.mapping,
-                bound_local_source_id,
-                selection,
-                since,
-                metadata: &before.metadata,
-                account,
-            },
-            &mut context.budget,
-        ),
-        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-    };
+    let usage = load_v2_history_since(
+        &V2HistoryQuery {
+            query_redaction: ownership.redaction_profile(),
+            backfill_epoch: before.ownership.epoch(),
+            store: source_history,
+            project_mapping: &before.mapping,
+            bound_local_source_id,
+            selection,
+            since,
+            metadata: &before.metadata,
+            account: account.as_ref().ok(),
+        },
+        &mut context.budget,
+    );
     // Metadata and revision probes cannot change within this attempt's SQL
     // snapshot. Ownership and mappings live outside SQL, so read both again
     // before delivery. The caller releases this snapshot before any retry.
@@ -605,7 +606,6 @@ fn query_with_context_attempt(
             let read = read.expect("unstable query retried above");
             UnifiedHistorySnapshot {
                 history: read.history,
-                backend: UnifiedHistoryBackend::V2,
                 ownership_epoch: before.ownership.epoch(),
                 source_selection: selection.clone(),
                 source_selection_status: read.source_selection_status,
@@ -818,7 +818,7 @@ fn annotate_model_catalog_uncovered_tokens(
 }
 
 fn load_account_quota(
-    store: &SourceHistoryStore,
+    store: &SourceHistoryReader<'_>,
     metadata: &[SourceMetadata],
     query_redaction: RedactionProfile,
     evidence_since: UtcTimestamp,
@@ -883,13 +883,13 @@ fn load_account_quota(
 struct V2HistoryQuery<'a> {
     query_redaction: RedactionProfile,
     backfill_epoch: u64,
-    store: &'a SourceHistoryStore,
+    store: &'a SourceHistoryReader<'a>,
     project_mapping: &'a LoadedProjectMappingProjection,
     bound_local_source_id: Option<&'a NodeId>,
     selection: &'a HistorySourceSelection,
     since: UtcTimestamp,
     metadata: &'a [SourceMetadata],
-    account: &'a AccountHistoryData,
+    account: Option<&'a AccountHistoryData>,
 }
 
 /// Returns `None` when source policy changed during the read.
@@ -1137,39 +1137,23 @@ fn load_v2_history_since_inner(
         return Ok(None);
     }
 
-    let metadata_trace = process_trace_log().span(
-        "history.v2.metadata_load",
-        TraceFields::new().label("phase", "after"),
-    );
-    let metadata_result = store.list_source_metadata();
-    match &metadata_result {
-        Ok(metadata) => metadata_trace.finish(
-            TraceOutcome::Ok,
-            TraceFields::new().usize("sourceCount", metadata.len()),
-        ),
-        Err(_) => metadata_trace.finish(TraceOutcome::Error, TraceFields::new()),
-    }
-    let mut metadata_after = metadata_result?;
-    metadata_after.sort_by(|left, right| left.source_id().as_str().cmp(right.source_id().as_str()));
-    if metadata_before != metadata_after.as_slice() {
-        return Ok(None);
-    }
-
     included_sources.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     redaction_skipped_sources.sort_by(|left, right| left.as_str().cmp(right.as_str()));
 
     // Weekly schedules are a separate projection. A resource/allocation failure
     // here must not discard account quota or independently reconcilable buckets.
-    let (weekly_cycle_resets, mut weekly_warning) =
-        match canonical_weekly_resets(&slices, &account.quota_points) {
-            Ok(resets) => (Some(resets), None),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "{WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING}: {error}"
-                )),
-            ),
-        };
+    let (weekly_cycle_resets, mut weekly_warning) = match account
+        .map(|account| canonical_weekly_resets(&slices, &account.quota_points))
+        .transpose()
+    {
+        Ok(resets) => (resets, None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "{WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING}: {error}"
+            )),
+        ),
+    };
     let mut replica_report = LogicalReplicaReport::default();
     if matches!(selection, HistorySourceSelection::AllIncluded) {
         // Preserve the reset-cycle interpretation from the physical inputs.
@@ -1250,8 +1234,8 @@ fn load_v2_history_since_inner(
     );
     let mut history = HistoryData {
         quota_points: account
-            .quota_points
-            .iter()
+            .into_iter()
+            .flat_map(|account| &account.quota_points)
             .filter(|point| point.observed_at >= since)
             .cloned()
             .collect(),
@@ -1416,7 +1400,6 @@ mod tests {
     fn persisted_history_records(store: &SourceHistoryStore) -> Vec<(String, String, Vec<u8>)> {
         store
             .sqlite_database()
-            .unwrap()
             .read(|connection| {
                 let mut statement = connection
                     .prepare(
@@ -1447,7 +1430,7 @@ mod tests {
                 HistorySourceSelection::AllIncluded,
                 HistorySourceSelection::Local(identity.node_id().clone()),
             ] {
-                let (result, stats) = store.sqlite_database().unwrap().measure_io(|| {
+                let (result, stats) = store.sqlite_database().measure_io(|| {
                     aggregation::with_weekly_projection_budget(limit, || {
                         load_unified_history_since_selected(
                             &ownership,
@@ -1493,8 +1476,8 @@ mod tests {
         assert_eq!(recovered.history, expected.history);
     }
 
-    #[test]
-    fn sqlite_weekly_projection_failure_still_deduplicates_replica_buckets() {
+    fn replicated_usage_with_quota()
+    -> (tempfile::TempDir, HistoryOwnershipStore, SourceHistoryStore) {
         let directory = tempfile::tempdir().unwrap();
         let (ownership, store) = stores(
             &directory.path().join("state"),
@@ -1517,6 +1500,12 @@ mod tests {
         store
             .record_account_points(&[quota(at(2, 9, 0), at(8, 0, 0))])
             .unwrap();
+        (directory, ownership, store)
+    }
+
+    #[test]
+    fn sqlite_weekly_projection_failure_still_deduplicates_replica_buckets() {
+        let (_directory, ownership, store) = replicated_usage_with_quota();
         let persisted = persisted_history_records(&store);
         for limit in [0, 1] {
             let history = aggregation::with_weekly_projection_budget(limit, || {
@@ -1539,6 +1528,100 @@ mod tests {
             );
             assert_eq!(persisted_history_records(&store), persisted);
         }
+    }
+
+    #[test]
+    fn unreadable_quota_recovers_without_losing_exact_or_deduplicated_usage() {
+        let (_directory, ownership, store) = replicated_usage_with_quota();
+        let persisted = persisted_history_records(&store);
+        // Corrupt only the account payload. Both physical replicas remain readable.
+        let db = store.sqlite_database();
+        let namespace = persisted
+            .iter()
+            .find(|(_, _, bytes)| {
+                serde_json::from_slice::<crate::history::QuotaPoint>(bytes).is_ok()
+            })
+            .unwrap()
+            .0
+            .clone();
+        db.write(|connection| {
+            let count = connection
+                .execute(
+                    "UPDATE history_records SET payload=?1 WHERE namespace=?2",
+                    rusqlite::params![b"invalid", namespace],
+                )
+                .map_err(crate::source_history::database::sql_error)?;
+            assert_eq!(count, 1);
+            Ok(())
+        })
+        .unwrap();
+        let damaged = persisted_history_records(&store);
+        let mut context = HistoryQueryContext::new(at(2, 0, 0));
+        let local: NodeId = SOURCE_A.parse().unwrap();
+        let exact = HistorySourceSelection::Local(local.clone());
+        for selection in [&HistorySourceSelection::AllIncluded, &exact] {
+            let read = query_with_context(
+                &ownership,
+                &store,
+                LoadedProjectMappingProjection::default,
+                None,
+                Some(&local),
+                selection,
+                &mut context,
+            )
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+            assert!(read.source_selection_status.is_applied());
+            assert!(read.history.quota_points.is_empty());
+            assert!(!read.history.weekly_projection_available());
+            assert!(read.history.weekly_local_points.is_empty());
+            assert_eq!(read.history.half_hour_buckets.len(), 1);
+            assert_eq!(
+                read.history.half_hour_buckets[0].token_usage.total_tokens,
+                10
+            );
+            assert_eq!(read.history.half_hour_buckets[0].project_groups.len(), 1);
+            assert_eq!(
+                read.history
+                    .warnings
+                    .iter()
+                    .filter(|w| w.starts_with(ACCOUNT_QUOTA_UNAVAILABLE_WARNING))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(context.quota_loads, 2);
+        assert_eq!(persisted_history_records(&store), damaged);
+        let original_quota = persisted
+            .iter()
+            .find(|(ns, _, _)| *ns == namespace)
+            .unwrap();
+        db.write(|connection| {
+            connection
+                .execute(
+                    "UPDATE history_records SET payload=?1 WHERE namespace=?2 AND record_key=?3",
+                    rusqlite::params![original_quota.2, namespace, original_quota.1],
+                )
+                .map_err(crate::source_history::database::sql_error)?;
+            Ok(())
+        })
+        .unwrap();
+        let recovered = query_with_context(
+            &ownership,
+            &store,
+            LoadedProjectMappingProjection::default,
+            None,
+            Some(&local),
+            &exact,
+            &mut context,
+        )
+        .unwrap()
+        .into_snapshot()
+        .unwrap()
+        .history;
+        assert_eq!(recovered.quota_points.len(), 1);
+        assert!(recovered.weekly_projection_available());
     }
 
     #[test]
@@ -1572,7 +1655,7 @@ mod tests {
     #[test]
     fn request_context_reads_sql_inputs_once_within_a_bounded_read_budget() {
         let (_directory, ownership, store, identity) = query_observation_fixture();
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         let (result, stats) = database.measure_io(|| {
             query_with_context(
@@ -1600,11 +1683,13 @@ mod tests {
         assert_eq!(stats.connection_opens, 1, "{stats:?}");
         assert_eq!(stats.write_connection_opens, 0, "{stats:?}");
         assert_eq!(stats.existence_checks, 0, "{stats:?}");
-        // One outer read, four SQL input probes, quota, four local family
-        // reads, the existing metadata recheck and the backfill marker.
-        assert!(
-            stats.calls <= 12,
-            "query exceeded its read budget: {stats:?}"
+        assert_eq!(
+            stats.calls, 1,
+            "all query families use the outer read: {stats:?}"
+        );
+        assert_eq!(
+            stats.rejected_reentries, 0,
+            "no family reenters a hidden connection: {stats:?}"
         );
         assert!(!database.is_transaction_active());
     }
@@ -1618,7 +1703,7 @@ mod tests {
             let mapping_store =
                 ProjectMappingStore::new(directory.path().join("config/project-mappings.json"));
             let calls = Cell::new(0);
-            let database = store.sqlite_database().unwrap();
+            let database = store.sqlite_database();
             let selection = HistorySourceSelection::Local(identity.node_id().clone());
             let mut context = HistoryQueryContext::new(at(2, 0, 0));
             let (result, stats) = database.measure_io(|| {
@@ -1784,7 +1869,7 @@ mod tests {
 
     #[test]
     fn sqlite_independent_gc_invalidates_request_and_projection_cache() {
-        use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+        use crate::history_runtime::HistoryRuntime;
 
         fn complete_gc_pass(
             writer: &crate::source_history::SourceHistoryWriter<'_, '_, '_>,
@@ -1821,10 +1906,7 @@ mod tests {
             half_hour_buckets: vec![bucket(starts_at, 10, "local")],
             ..HistoryObservation::default()
         });
-        assert!(matches!(
-            runtime.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(runtime.flush_staged().unwrap().is_some());
         let selection = HistorySourceSelection::Local(runtime.source_identity().node_id().clone());
         let before = crate::history_application::history_projection_revision(&runtime, &selection)
             .unwrap()
@@ -2035,7 +2117,7 @@ mod tests {
             SourceIdentityStore::at_path(directory.path().join("identity").join("source.json"))
                 .load_or_create()
                 .unwrap();
-        store.sqlite_database().unwrap().write(|_| Ok(())).unwrap();
+        store.sqlite_database().write(|_| Ok(())).unwrap();
         activate_v2(&ownership);
         let starts_at = at(2, 10, 0);
         let first_quota = quota(at(2, 9, 0), at(8, 0, 0));
@@ -2103,28 +2185,31 @@ mod tests {
             .unwrap();
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         store
-            .sqlite_database()
-            .unwrap()
-            .read(|_| {
+            .read_snapshot(|reader| {
                 // Pin a snapshot after reservation 2 but before its data commit.
                 // The writer then commits successfully while this snapshot retains
                 // quota/data 1 and the independent high-water mark 2.
-                assert_eq!(store.list_source_metadata()?.len(), 1);
+                assert_eq!(reader.list_source_metadata()?.len(), 1);
                 publish_tx.send(()).unwrap();
                 assert_eq!(writer.join().unwrap(), 2);
                 assert_eq!(
-                    store.load_local_observation_revision(&identity, RedactionProfile::Redacted)?,
+                    store.sqlite_local_reserved_revision(
+                        reader.connection,
+                        &identity,
+                        RedactionProfile::Redacted,
+                    )?,
                     2
                 );
-                let previous = query_with_context(
+                let previous = query_with_context_attempt(
                     &ownership,
-                    &store,
-                    LoadedProjectMappingProjection::default,
+                    reader,
+                    &LoadedProjectMappingProjection::default,
                     Some(&identity),
                     Some(identity.node_id()),
                     &HistorySourceSelection::AllIncluded,
                     &mut context,
                 )?
+                .expect("stable ownership and mapping")
                 .into_snapshot()?;
                 assert_eq!(previous.history.quota_points, vec![first_quota]);
                 assert_eq!(
@@ -2164,7 +2249,7 @@ mod tests {
 
     #[test]
     fn sqlite_other_privacy_commits_invalidate_local_query_and_projection_cache() {
-        use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+        use crate::history_runtime::HistoryRuntime;
 
         let directory = tempfile::tempdir().unwrap();
         let history_root = directory.path().join("state/history-v1");
@@ -2187,10 +2272,7 @@ mod tests {
         let mut preview = HistoryRuntime::new(history_root.clone(), &codex_home, false).unwrap();
         preview.ensure_v2_active().unwrap();
         preview.stage(&observation(10, "preview-only"));
-        assert!(matches!(
-            preview.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(preview.flush_staged().unwrap().is_some());
         assert!(preview.ensure_v2_active().unwrap().is_sqlite_backend());
         let local_id = preview.source_identity().node_id().clone();
         let profile = preview.profile_id().clone();
@@ -2211,10 +2293,7 @@ mod tests {
         assert_eq!(redacted.source_identity().node_id(), &local_id);
         redacted.ensure_v2_active().unwrap();
         redacted.stage(&observation(20, "redacted-history"));
-        assert!(matches!(
-            redacted.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(redacted.flush_staged().unwrap().is_some());
         let active = redacted.ensure_v2_active().unwrap();
         assert!(active.is_sqlite_backend());
         assert_eq!(active.state(), HistoryOwnershipState::V2Active);
@@ -2283,10 +2362,7 @@ mod tests {
         next.observed_at += Duration::minutes(1);
         next.quota_points = vec![next_quota.clone()];
         redacted.stage(&next);
-        assert!(matches!(
-            redacted.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(redacted.flush_staged().unwrap().is_some());
         let projection_after =
             crate::history_application::history_projection_revision(&preview, &selection)
                 .unwrap()
@@ -2332,6 +2408,16 @@ mod tests {
         store
             .record_account_points(&[quota(at(2, 9, 0), at(8, 0, 0))])
             .unwrap();
+        store
+            .record_source_bucket_changes(
+                local.source_id(),
+                RedactionProfile::Redacted,
+                &[
+                    SourceBucketRecord::upsert(1, bucket(at(2, 9, 0), 10, observed('a').as_str()))
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
         activate_v2(&ownership);
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         context.budget = SourceHistoryReadBudget::with_limits(0, 100, 100);
@@ -2345,12 +2431,15 @@ mod tests {
             &mut context,
         )
         .unwrap();
-        assert!(failed.account_quota.is_err());
-        let error = failed.into_snapshot().unwrap_err();
-        assert!(
-            SourceHistoryReadBudget::is_exhaustion(&error),
-            "compatibility must retain the typed quota error"
-        );
+        assert!(SourceHistoryReadBudget::is_exhaustion(
+            failed.account_quota.as_ref().unwrap_err()
+        ));
+        assert!(SourceHistoryReadBudget::is_exhaustion(
+            failed.usage.as_ref().unwrap_err()
+        ));
+        assert!(SourceHistoryReadBudget::is_exhaustion(
+            &failed.into_snapshot().unwrap_err()
+        ));
         let mut context = HistoryQueryContext::new(at(2, 0, 0));
         context.budget = SourceHistoryReadBudget::with_limits(u64::MAX, 100, 0);
         let failed = query_with_context(
@@ -2797,7 +2886,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 let (fingerprint, project_fingerprint) =
-                    crate::source_export::canonical_fact_fingerprints_for_test(
+                    crate::session_evidence::canonical_fact_fingerprints_for_test(
                         digest.replica(),
                         digest.range_start(),
                         digest.range_end(),
@@ -2975,7 +3064,7 @@ mod tests {
         prepare_state_root(root);
         fs::create_dir_all(codex_home).unwrap();
         let redact = redaction == RedactionProfile::Redacted;
-        let staging = HistoryStore::memory_only(codex_home, redact);
+        let staging = ObservationBuffer::new(None, codex_home, redact);
         let profile_text = if redact {
             staging.namespace().strip_suffix("-redacted").unwrap()
         } else {
@@ -2994,7 +3083,7 @@ mod tests {
         source_id: &NodeId,
         redaction: RedactionProfile,
     ) {
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let namespace = database
             .namespace(&store.source_buckets_directory(source_id, redaction))
             .unwrap();
@@ -5495,7 +5584,6 @@ mod tests {
             .unwrap();
 
         let result = load_unified_history_since(&ownership, &source_history, at(2, 0, 0)).unwrap();
-        assert_eq!(result.backend, UnifiedHistoryBackend::V2);
         assert_eq!(result.ownership_epoch, active.epoch());
         assert_eq!(result.included_sources.len(), 2);
         assert_eq!(result.history.quota_points.len(), 1);
@@ -6095,7 +6183,7 @@ mod tests {
             &directory.path().join("codex"),
             RedactionProfile::PreviewEnabled,
         );
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let lease = ownership.acquire_writer_lease().unwrap();
         ownership.initialize_v1_active(&lease).unwrap();
         let previous = initialized_manifest(&ownership).unwrap();
@@ -6283,14 +6371,21 @@ mod tests {
             HistorySourceSelection::Local(local_id.clone()),
             HistorySourceSelection::Remote(remote.source_id().clone()),
         ] {
-            let read = load_unified_history_since_selected(
-                &ownership,
-                &store,
-                &local_id,
-                &selection,
-                at(2, 0, 0),
-            )
-            .unwrap();
+            let (result, stats) = store.sqlite_database().measure_io(|| {
+                load_unified_history_since_selected(
+                    &ownership,
+                    &store,
+                    &local_id,
+                    &selection,
+                    at(2, 0, 0),
+                )
+            });
+            let read = result.unwrap();
+            assert_eq!(
+                stats.calls, 1,
+                "{selection:?} must read quota, SSH history and revisions on a single snapshot: {stats:?}"
+            );
+            assert_eq!(stats.rejected_reentries, 0, "{selection:?}: {stats:?}");
             assert_eq!(read.history.quota_points.len(), 2);
             assert_eq!(read.history.quota_points[0].observed_at, newer.observed_at);
             assert_eq!(read.history.quota_points[0].remaining_percent, 64.8);
@@ -6335,7 +6430,7 @@ mod tests {
             RedactionProfile::Redacted,
         );
         activate_v2(&ownership);
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         fs::remove_file(database.path()).unwrap();
         assert_eq!(
             load_unified_history_since(&ownership, &store, at(2, 0, 0))
@@ -6343,6 +6438,6 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
-        assert!(!store.sqlite_database().unwrap().exists().unwrap());
+        assert!(!store.sqlite_database().exists().unwrap());
     }
 }

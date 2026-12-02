@@ -75,15 +75,12 @@ impl SourceHistoryWriter<'_, '_, '_> {
                 "v2 history writer authority does not match the published remote redaction profile",
             ));
         }
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
-            database.write(|_| {
-                let result = store
-                    .publish_remote_source_redaction_profile_unfenced(source_id, target_profile)?;
+            database.write(|connection| {
+                let result =
+                    store.publish_redaction_profile_on(connection, source_id, target_profile)?;
                 self.validate()?;
                 Ok(result)
             })
@@ -96,17 +93,12 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         source_id: &NodeId,
     ) -> io::Result<SourceRedactionRetirementStatus> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
-            database.write(|_| {
-                let status = store.retry_remote_source_redaction_retirement_unfenced(
-                    source_id,
-                    self.redaction_profile(),
-                )?;
+            database.write(|connection| {
+                let status =
+                    store.retry_retirement_on(connection, source_id, self.redaction_profile())?;
                 self.validate()?;
                 Ok(status)
             })
@@ -115,77 +107,40 @@ impl SourceHistoryWriter<'_, '_, '_> {
 }
 
 impl SourceHistoryStore {
-    fn publish_remote_source_redaction_profile_unfenced(
+    fn publish_redaction_profile_on(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         target_profile: RedactionProfile,
     ) -> io::Result<(SourceMetadata, SourceRedactionRetirementStatus)> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
-        database.write(|connection| {
-            let mut metadata = self.load_source_metadata(source_id)?;
-            require_remote_source(&metadata)?;
-            let marker_key =
-                database.namespace(&retirement_marker_path(&self.source_directory(source_id)))?;
-            let marker = sqlite_retirement_marker(self, connection, source_id, &marker_key)?;
-            let retiring = target_profile == RedactionProfile::Redacted
-                && (metadata.aggregate_redaction_profile() == RedactionProfile::PreviewEnabled
-                    || marker.is_some()
-                    || sqlite_preview_exists(self, &database, connection, source_id)?);
-            if retiring && marker.is_none() {
-                database::set_state(
-                    connection,
-                    &marker_key,
-                    &SourceRedactionRetirementMarker::preview_to_redacted(
-                        self.profile_id.clone(),
-                        source_id.clone(),
-                    ),
-                )?;
-            }
-            if metadata.aggregate_redaction_profile() != target_profile {
-                metadata = self.update_source_metadata_unfenced(source_id, |metadata| {
-                    metadata.set_aggregate_redaction_profile(target_profile);
-                    Ok(())
-                })?;
-            }
-            let status = if retiring {
-                let namespace = database.namespace(
-                    &self
-                        .source_directory(source_id)
-                        .join(RedactionProfile::PreviewEnabled.directory_name()),
-                )?;
-                source_purge::delete_sqlite_namespace_tree(connection, &namespace)?;
-                database::delete_state(connection, &marker_key)?;
-                SourceRedactionRetirementStatus::Complete
-            } else {
-                SourceRedactionRetirementStatus::NotRequired
-            };
-            Ok((metadata, status))
-        })
-    }
-
-    fn retry_remote_source_redaction_retirement_unfenced(
-        &self,
-        source_id: &NodeId,
-        writer_profile: RedactionProfile,
-    ) -> io::Result<SourceRedactionRetirementStatus> {
-        if writer_profile != RedactionProfile::Redacted {
-            return Ok(SourceRedactionRetirementStatus::NotRequired);
+        let mut metadata = self.sqlite_source_metadata(connection, source_id, None)?;
+        require_remote_source(&metadata)?;
+        let marker_key =
+            database.namespace(&retirement_marker_path(&self.source_directory(source_id)))?;
+        let marker = sqlite_retirement_marker(self, connection, source_id, &marker_key)?;
+        let retiring = target_profile == RedactionProfile::Redacted
+            && (metadata.aggregate_redaction_profile() == RedactionProfile::PreviewEnabled
+                || marker.is_some()
+                || sqlite_preview_exists(self, &database, connection, source_id)?);
+        if retiring && marker.is_none() {
+            database::set_state(
+                connection,
+                &marker_key,
+                &SourceRedactionRetirementMarker::preview_to_redacted(
+                    self.profile_id.clone(),
+                    source_id.clone(),
+                ),
+            )?;
         }
-        let database = self.sqlite_database().expect("SQLite history backend");
-
-        database.write(|connection| {
-            let metadata = self.load_source_metadata(source_id)?;
-            require_remote_source(&metadata)?;
-            let marker_key =
-                database.namespace(&retirement_marker_path(&self.source_directory(source_id)))?;
-            let marker = sqlite_retirement_marker(self, connection, source_id, &marker_key)?;
-            if metadata.aggregate_redaction_profile() != RedactionProfile::Redacted {
-                return Ok(SourceRedactionRetirementStatus::Pending);
-            }
-            if marker.is_none() && !sqlite_preview_exists(self, &database, connection, source_id)? {
-                return Ok(SourceRedactionRetirementStatus::NotRequired);
-            }
+        if metadata.aggregate_redaction_profile() != target_profile {
+            metadata = self.sqlite_update_source_metadata(connection, source_id, |metadata| {
+                metadata.set_aggregate_redaction_profile(target_profile);
+                Ok(())
+            })?;
+        }
+        let status = if retiring {
             let namespace = database.namespace(
                 &self
                     .source_directory(source_id)
@@ -193,13 +148,48 @@ impl SourceHistoryStore {
             )?;
             source_purge::delete_sqlite_namespace_tree(connection, &namespace)?;
             database::delete_state(connection, &marker_key)?;
-            Ok(SourceRedactionRetirementStatus::Complete)
-        })
+            SourceRedactionRetirementStatus::Complete
+        } else {
+            SourceRedactionRetirementStatus::NotRequired
+        };
+        Ok((metadata, status))
+    }
+
+    fn retry_retirement_on(
+        &self,
+        connection: &rusqlite::Connection,
+        source_id: &NodeId,
+        writer_profile: RedactionProfile,
+    ) -> io::Result<SourceRedactionRetirementStatus> {
+        if writer_profile != RedactionProfile::Redacted {
+            return Ok(SourceRedactionRetirementStatus::NotRequired);
+        }
+        let database = self.sqlite_database();
+
+        let metadata = self.sqlite_source_metadata(connection, source_id, None)?;
+        require_remote_source(&metadata)?;
+        let marker_key =
+            database.namespace(&retirement_marker_path(&self.source_directory(source_id)))?;
+        let marker = sqlite_retirement_marker(self, connection, source_id, &marker_key)?;
+        if metadata.aggregate_redaction_profile() != RedactionProfile::Redacted {
+            return Ok(SourceRedactionRetirementStatus::Pending);
+        }
+        if marker.is_none() && !sqlite_preview_exists(self, &database, connection, source_id)? {
+            return Ok(SourceRedactionRetirementStatus::NotRequired);
+        }
+        let namespace = database.namespace(
+            &self
+                .source_directory(source_id)
+                .join(RedactionProfile::PreviewEnabled.directory_name()),
+        )?;
+        source_purge::delete_sqlite_namespace_tree(connection, &namespace)?;
+        database::delete_state(connection, &marker_key)?;
+        Ok(SourceRedactionRetirementStatus::Complete)
     }
 
     #[cfg(test)]
     pub(crate) fn queue_preview_retirement_for_test(&self, source_id: &NodeId) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         let key = database.namespace(&retirement_marker_path(&self.source_directory(source_id)))?;
         database.write(|connection| {
@@ -356,10 +346,12 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 store
-                    .retry_remote_source_redaction_retirement_unfenced(
+                    .sqlite_database()
+                    .write(|connection| store.retry_retirement_on(
+                        connection,
                         &source,
                         RedactionProfile::Redacted
-                    )
+                    ))
                     .unwrap(),
                 SourceRedactionRetirementStatus::Pending
             );
@@ -390,7 +382,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let preview = database
             .namespace(
                 &store
@@ -422,10 +414,12 @@ mod tests {
         store.queue_preview_retirement_for_test(&source).unwrap();
         assert_eq!(
             store
-                .retry_remote_source_redaction_retirement_unfenced(
+                .sqlite_database()
+                .write(|connection| store.retry_retirement_on(
+                    connection,
                     &source,
                     RedactionProfile::Redacted
-                )
+                ))
                 .unwrap(),
             SourceRedactionRetirementStatus::Pending
         );
@@ -436,8 +430,9 @@ mod tests {
                 .is_some()
         );
         database
-            .write(|_| {
-                store.publish_remote_source_redaction_profile_unfenced(
+            .write(|connection| {
+                store.publish_redaction_profile_on(
+                    connection,
                     &source,
                     RedactionProfile::Redacted,
                 )?;
@@ -458,7 +453,10 @@ mod tests {
                 .is_some()
         );
         let (metadata, status) = store
-            .publish_remote_source_redaction_profile_unfenced(&source, RedactionProfile::Redacted)
+            .sqlite_database()
+            .write(|connection| {
+                store.publish_redaction_profile_on(connection, &source, RedactionProfile::Redacted)
+            })
             .unwrap();
         assert_eq!(status, SourceRedactionRetirementStatus::Complete);
         assert!(metadata.detached());
@@ -487,10 +485,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .retry_remote_source_redaction_retirement_unfenced(
+                .sqlite_database()
+                .write(|connection| store.retry_retirement_on(
+                    connection,
                     &source,
                     RedactionProfile::Redacted
-                )
+                ))
                 .unwrap(),
             SourceRedactionRetirementStatus::NotRequired
         );

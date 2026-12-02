@@ -23,12 +23,6 @@ pub(super) fn observe_next_revision_read(ready: std::sync::mpsc::Sender<()>) {
     REVISION_READER_READY.with(|slot| *slot.borrow_mut() = Some(ready));
 }
 
-fn database(store: &SourceHistoryStore) -> io::Result<HistoryDatabase> {
-    store
-        .sqlite_database()
-        .ok_or_else(|| invalid_data("local SQLite operation requires a SQLite history store"))
-}
-
 fn revision_key(
     database: &HistoryDatabase,
     store: &SourceHistoryStore,
@@ -119,7 +113,7 @@ pub(super) fn record_observation(
     digests: &[SourceSessionDigest],
     digest_scan_complete: bool,
 ) -> io::Result<LocalObservationWriteReport> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     if database.is_transaction_active() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -161,8 +155,8 @@ pub(super) fn record_observation(
     // Resolve bounded existing records and prepare semantic differences before
     // taking the data writer, while the source lock preserves their ordering.
     let (buckets, weekly, bucket_tombstones, weekly_tombstones, digests, digest_tombstones) =
-        database.read(|_| {
-            let source_exists = match store.load_source_metadata(identity.node_id()) {
+        database.read(|connection| {
+            let source_exists = match store.sqlite_source_metadata(connection, identity.node_id(), None) {
                 Ok(source) => {
                     if source.kind() != SourceKind::Local || source.display_label() != display_label {
                         return Err(invalid_data(
@@ -176,6 +170,7 @@ pub(super) fn record_observation(
             };
             let (buckets, weekly, bucket_tombstones, weekly_tombstones) = build_records(
                 store,
+                connection,
                 identity,
                 redaction,
                 observation,
@@ -185,6 +180,7 @@ pub(super) fn record_observation(
             )?;
             let (digests, digest_tombstones) = build_session_digest_records(
                 store,
+                connection,
                 identity,
                 redaction,
                 observation,
@@ -208,16 +204,24 @@ pub(super) fn record_observation(
                 "local observation committed revision is not older than its publication",
             ));
         }
-        prepare_local_metadata(store, identity, display_label, redaction)?;
-        let account = store.record_account_points_unfenced(&observation.quota_points)?;
+        prepare_local_metadata(store, connection, identity, display_label, redaction)?;
+        let account = store.sqlite_record_account_points(connection, &observation.quota_points)?;
         #[cfg(test)]
         fail_after_local_observation_stage("account")?;
-        let bucket_history =
-            store.record_source_bucket_changes_unfenced(identity.node_id(), redaction, &buckets)?;
+        let bucket_history = store.sqlite_record_bucket_changes(
+            connection,
+            redaction,
+            &store.source_buckets_directory(identity.node_id(), redaction),
+            &buckets,
+        )?;
         #[cfg(test)]
         fail_after_local_observation_stage("buckets")?;
-        let weekly_history =
-            store.record_source_weekly_changes_unfenced(identity.node_id(), redaction, &weekly)?;
+        let weekly_history = store.sqlite_record_weekly_changes(
+            connection,
+            identity.node_id(),
+            redaction,
+            &weekly,
+        )?;
         #[cfg(test)]
         fail_after_local_observation_stage("weekly")?;
         // Prepared records include reconciliation tombstones. Only a truly
@@ -226,16 +230,17 @@ pub(super) fn record_observation(
         let digest_history = if digests.is_empty() {
             SourceHistoryWriteReport::default()
         } else {
-            store.record_source_session_digest_changes_unfenced(
+            store.sqlite_record_digest_changes(
+                connection,
                 identity.node_id(),
-                redaction,
+                &store.source_digests_directory(identity.node_id(), redaction),
                 &digests,
             )?
         };
         #[cfg(test)]
         fail_after_local_observation_stage("session_digests")?;
         writer.validate()?;
-        publish_local_metadata(store, identity, display_label, redaction)?;
+        publish_local_metadata(store, connection, identity, display_label, redaction)?;
         #[cfg(test)]
         fail_after_local_observation_stage("metadata")?;
         write_revision(
@@ -274,7 +279,7 @@ pub(super) fn raise_revision_floor(
     redaction: RedactionProfile,
     floor: u64,
 ) -> io::Result<u64> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     let lock_directory = store.source_directory(identity.node_id());
     store.prepare_private_directory(&lock_directory)?;
     let lock = open_lock_file(&lock_directory, STATE_LOCK)?;
@@ -302,15 +307,16 @@ pub(super) fn load_revision(
     identity: &SourceIdentity,
     redaction: RedactionProfile,
 ) -> io::Result<u64> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     if !database.exists()? {
         return Ok(0);
     }
     let directory = store.source_directory(identity.node_id());
+    let read = |connection: &rusqlite::Connection| {
+        store.sqlite_local_reserved_revision(connection, identity, redaction)
+    };
     if !store.private_directory_exists(&directory)? {
-        let key = revision_key(&database, store, identity.node_id(), redaction)?;
-        return database
-            .read(|connection| read_revision(connection, &key, store, identity, redaction));
+        return database.read(read);
     }
     #[cfg(test)]
     REVISION_READER_READY.with(|slot| {
@@ -320,52 +326,37 @@ pub(super) fn load_revision(
     });
     let lock = open_lock_file(&directory, STATE_LOCK)?;
     let _lock = lock_shared(lock, &directory, STATE_LOCK)?;
-    let key = revision_key(&database, store, identity.node_id(), redaction)?;
-    database.read(|connection| read_revision(connection, &key, store, identity, redaction))
+    database.read(read)
 }
 
-pub(super) fn load_projection_revision(
-    store: &SourceHistoryStore,
-    identity: &SourceIdentity,
-    redaction: RedactionProfile,
-) -> io::Result<u64> {
-    let database = database(store)?;
+impl SourceHistoryStore {
+    pub(crate) fn sqlite_local_reserved_revision(
+        &self,
+        connection: &rusqlite::Connection,
+        identity: &SourceIdentity,
+        redaction: RedactionProfile,
+    ) -> io::Result<u64> {
+        let key = revision_key(&self.sqlite_database(), self, identity.node_id(), redaction)?;
+        read_revision(connection, &key, self, identity, redaction)
+    }
 
-    database
-        .read_if_exists(|connection| {
-            let key = committed_key(&database, store, identity.node_id(), redaction)?;
-            let high_water_key = revision_key(&database, store, identity.node_id(), redaction)?;
-            let high_water =
-                read_revision(connection, &high_water_key, store, identity, redaction)?;
-            let published = read_revision(connection, &key, store, identity, redaction)?;
-            if published > high_water {
-                return Err(invalid_data(
-                    "local observation committed revision exceeds its high-water",
-                ));
-            }
-            Ok(published)
-        })
-        .map(|value| value.unwrap_or_default())
-}
-
-pub(super) fn load_snapshot(
-    store: &SourceHistoryStore,
-    source: &NodeId,
-    redaction: RedactionProfile,
-    since: UtcTimestamp,
-    include_digests: bool,
-    budget: &mut SourceHistoryReadBudget,
-) -> io::Result<LocalObservationSnapshot> {
-    database(store)?.read(|_| {
-        budget.charge_source()?;
-        store.load_local_observation_snapshot_unlocked(
-            source,
-            redaction,
-            since,
-            include_digests,
-            budget,
-        )
-    })
+    pub(crate) fn sqlite_local_projection_revision(
+        &self,
+        connection: &rusqlite::Connection,
+        identity: &SourceIdentity,
+        redaction: RedactionProfile,
+    ) -> io::Result<u64> {
+        let database = self.sqlite_database();
+        let key = committed_key(&database, self, identity.node_id(), redaction)?;
+        let high_water = self.sqlite_local_reserved_revision(connection, identity, redaction)?;
+        let published = read_revision(connection, &key, self, identity, redaction)?;
+        if published > high_water {
+            return Err(invalid_data(
+                "local observation committed revision exceeds its high-water",
+            ));
+        }
+        Ok(published)
+    }
 }
 
 pub(super) fn mark_backfill(
@@ -374,7 +365,7 @@ pub(super) fn mark_backfill(
     completed_at: UtcTimestamp,
     complete: bool,
 ) -> io::Result<V2SummaryBackfillAttempt> {
-    let database = database(store)?;
+    let database = store.sqlite_database();
     let redaction = writer.redaction_profile();
     let epoch = writer.authority.expected_manifest().epoch();
     let key = marker_key(&database, store, redaction)?;
@@ -411,26 +402,29 @@ pub(super) fn mark_backfill(
     })
 }
 
-pub(super) fn load_backfill(
-    store: &SourceHistoryStore,
-    redaction: RedactionProfile,
-    epoch: u64,
-) -> io::Result<Option<V2SummaryBackfillAttempt>> {
-    let database = database(store)?;
-
-    database
-        .read_if_exists(|connection| {
-            let key = marker_key(&database, store, redaction)?;
-            let Some(marker) =
-                sqlite_state_bounded::<BackfillMarker>(connection, &key, MAX_STATE_BYTES, None)?
-            else {
-                return Ok(None);
-            };
-            validate_marker(store, redaction, epoch, &marker)?;
-            Ok(Some(V2SummaryBackfillAttempt {
-                completed_at: marker.completed_at,
-                complete: marker.complete,
-            }))
-        })
-        .map(|value| value.flatten())
+impl SourceHistoryStore {
+    pub(crate) fn sqlite_backfill_attempt(
+        &self,
+        connection: &rusqlite::Connection,
+        redaction: RedactionProfile,
+        epoch: u64,
+    ) -> io::Result<Option<V2SummaryBackfillAttempt>> {
+        if epoch <= 1 {
+            return Err(invalid_data(
+                "v2 summary backfill marker requires a cutover ownership epoch",
+            ));
+        }
+        let database = self.sqlite_database();
+        let key = marker_key(&database, self, redaction)?;
+        let Some(marker) =
+            sqlite_state_bounded::<BackfillMarker>(connection, &key, MAX_STATE_BYTES, None)?
+        else {
+            return Ok(None);
+        };
+        validate_marker(self, redaction, epoch, &marker)?;
+        Ok(Some(V2SummaryBackfillAttempt {
+            completed_at: marker.completed_at,
+            complete: marker.complete,
+        }))
+    }
 }

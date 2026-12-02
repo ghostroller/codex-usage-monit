@@ -24,8 +24,9 @@ impl SourceHistoryStore {
 
     /// Retains validated server samples independently from a new remote bootstrap.
     /// The initialization caller holds the ownership leases and outer SQL transaction.
-    pub(crate) fn save_retained_remote_quota_points_unfenced(
+    pub(crate) fn save_retained_remote_quota_points_on(
         &self,
+        connection: &rusqlite::Connection,
         source: &NodeId,
         redaction: RedactionProfile,
         points: &[QuotaPoint],
@@ -33,39 +34,42 @@ impl SourceHistoryStore {
         for point in points {
             validate_account_quota_point(point)?;
         }
-        let database = self.sqlite_database().expect("SQLite history backend");
-        database.write(|connection| {
-            if self.load_source_metadata(source)?.kind() != SourceKind::Ssh {
-                return Err(invalid_data("retained remote quota requires an SSH source"));
+        let database = self.sqlite_database();
+        if self
+            .sqlite_source_metadata(connection, source, None)?
+            .kind()
+            != SourceKind::Ssh
+        {
+            return Err(invalid_data("retained remote quota requires an SSH source"));
+        }
+        let namespace =
+            database.namespace(&self.retained_remote_quota_directory(source, redaction))?;
+        let mut changed = false;
+        for point in points {
+            let key = sqlite_quota_key(point)?;
+            let previous: Option<QuotaPoint> = sqlite_record(connection, &namespace, &key)?;
+            if let Some(previous) = &previous {
+                validate_account_quota_point(previous)?;
             }
-            let namespace =
-                database.namespace(&self.retained_remote_quota_directory(source, redaction))?;
-            let mut changed = false;
-            for point in points {
-                let key = sqlite_quota_key(point)?;
-                let previous: Option<QuotaPoint> = sqlite_record(connection, &namespace, &key)?;
-                if let Some(previous) = &previous {
-                    validate_account_quota_point(previous)?;
-                }
-                if previous.as_ref() == Some(point) {
-                    continue;
-                }
-                database::put_record(
-                    connection,
-                    &namespace,
-                    &key,
-                    point.observed_at.timestamp_millis(),
-                    point,
-                )?;
-                changed = true;
+            if previous.as_ref() == Some(point) {
+                continue;
             }
-            if changed {
-                self.advance_remote_history_projection_revision(connection, source, redaction)?;
-            }
-            Ok(())
-        })
+            database::put_record(
+                connection,
+                &namespace,
+                &key,
+                point.observed_at.timestamp_millis(),
+                point,
+            )?;
+            changed = true;
+        }
+        if changed {
+            self.advance_remote_history_projection_revision(connection, source, redaction)?;
+        }
+        Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn load_remote_quota_since_with_budget(
         &self,
         source: &NodeId,
@@ -73,40 +77,8 @@ impl SourceHistoryStore {
         since: UtcTimestamp,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<Vec<QuotaPoint>> {
-        budget.charge_source()?;
-        self.with_source_metadata_shared(source, |metadata| {
-            if metadata.kind() != SourceKind::Ssh {
-                return Err(invalid_data("remote quota requires an SSH source"));
-            }
-            let database = self.sqlite_database().expect("SQLite history backend");
-            database.read(|connection| {
-                let namespace =
-                    database.namespace(&self.retained_remote_quota_directory(source, redaction))?;
-                let mut points: Vec<QuotaPoint> =
-                    database::records(connection, &namespace, since.timestamp_millis(), budget)?;
-                points.retain(|point| point.observed_at >= since);
-                for point in &points {
-                    validate_account_quota_point(point)?;
-                }
-                let mut index = account_quota_point_index(&points)?;
-                self.with_active_remote_history_generation(source, redaction, |directory| {
-                    if let Some(directory) = directory {
-                        for point in
-                            read_remote_quota(self, source, redaction, directory, since, budget)?
-                        {
-                            apply_account_quota_point(&mut points, &mut index, point.to_local())?;
-                        }
-                    }
-                    points.sort_by(|a, b| {
-                        a.observed_at
-                            .cmp(&b.observed_at)
-                            .then_with(|| a.limit_id.cmp(&b.limit_id))
-                            .then(a.duration_mins.cmp(&b.duration_mins))
-                            .then(a.resets_at.cmp(&b.resets_at))
-                    });
-                    Ok(points)
-                })
-            })
+        self.read_snapshot(|reader| {
+            reader.load_remote_quota_since_with_budget(source, redaction, since, budget)
         })
     }
 
@@ -164,6 +136,65 @@ impl RemoteQuotaHistory {
     }
 }
 
+impl SourceHistoryReader<'_> {
+    pub(crate) fn load_remote_quota_since_with_budget(
+        &self,
+        source: &NodeId,
+        redaction: RedactionProfile,
+        since: UtcTimestamp,
+        budget: &mut SourceHistoryReadBudget,
+    ) -> io::Result<Vec<QuotaPoint>> {
+        budget.charge_source()?;
+        if self
+            .store
+            .sqlite_source_metadata(self.connection, source, None)?
+            .kind()
+            != SourceKind::Ssh
+        {
+            return Err(invalid_data("remote quota requires an SSH source"));
+        }
+        let database = self.store.sqlite_database();
+        let namespace = database.namespace(
+            &self
+                .store
+                .retained_remote_quota_directory(source, redaction),
+        )?;
+        let mut points: Vec<QuotaPoint> = database::records(
+            self.connection,
+            &namespace,
+            since.timestamp_millis(),
+            budget,
+        )?;
+        points.retain(|point| point.observed_at >= since);
+        for point in &points {
+            validate_account_quota_point(point)?;
+        }
+        let mut index = account_quota_point_index(&points)?;
+        if let Some((_, directory)) = self.active_remote_generation(source, redaction)? {
+            for point in read_remote_quota_on(
+                self.connection,
+                self.store,
+                source,
+                redaction,
+                &directory,
+                since,
+                budget,
+            )? {
+                apply_account_quota_point(&mut points, &mut index, point.to_local())?;
+            }
+        }
+        points.sort_by(|a, b| {
+            a.observed_at
+                .cmp(&b.observed_at)
+                .then_with(|| a.limit_id.cmp(&b.limit_id))
+                .then(a.duration_mins.cmp(&b.duration_mins))
+                .then(a.resets_at.cmp(&b.resets_at))
+        });
+        Ok(points)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn read_remote_quota(
     store: &SourceHistoryStore,
     source: &NodeId,
@@ -172,41 +203,55 @@ pub(super) fn read_remote_quota(
     since: UtcTimestamp,
     budget: &mut SourceHistoryReadBudget,
 ) -> io::Result<Vec<crate::remote_quota::RemoteQuotaPoint>> {
-    let path = directory.join(REMOTE_QUOTA_FILE);
-    let database = store.sqlite_database().expect("SQLite history backend");
-
-    database.read(|connection| {
-        let namespace = database.namespace(&path)?;
-        let Some(header) = database::state::<RemoteQuotaHistory>(connection, &namespace)? else {
-            return Ok(Vec::new());
-        };
-        validate_sqlite_quota_header(&header, store, source, redaction)?;
-        let days: Vec<RemoteQuotaDay> = database::records(
-            connection,
-            &namespace,
-            since.utc_day_start().timestamp_millis(),
-            budget,
-        )?;
-        if days.len() > MAX_REMOTE_QUOTA_DAYS {
-            return Err(invalid_data("remote SQL quota day count exceeds its bound"));
-        }
-        let mut points = Vec::new();
-        for day in days {
-            day.validate()?;
-            // The SQL day row already consumed one record budget unit.
-            budget.charge_records(day.points.len().saturating_sub(1))?;
-            points.extend(
-                day.points
-                    .into_iter()
-                    .filter(|point| point.observed_at >= since),
-            );
-        }
-        Ok(points)
+    store.sqlite_database().read(|connection| {
+        read_remote_quota_on(
+            connection, store, source, redaction, directory, since, budget,
+        )
     })
 }
 
-pub(super) fn apply_remote_quota(
+pub(super) fn read_remote_quota_on(
+    connection: &rusqlite::Connection,
     store: &SourceHistoryStore,
+    source: &NodeId,
+    redaction: RedactionProfile,
+    directory: &Path,
+    since: UtcTimestamp,
+    budget: &mut SourceHistoryReadBudget,
+) -> io::Result<Vec<crate::remote_quota::RemoteQuotaPoint>> {
+    let database = store.sqlite_database();
+    let path = directory.join(REMOTE_QUOTA_FILE);
+    let namespace = database.namespace(&path)?;
+    let Some(header) = database::state::<RemoteQuotaHistory>(connection, &namespace)? else {
+        return Ok(Vec::new());
+    };
+    validate_sqlite_quota_header(&header, store, source, redaction)?;
+    let days: Vec<RemoteQuotaDay> = database::records(
+        connection,
+        &namespace,
+        since.utc_day_start().timestamp_millis(),
+        budget,
+    )?;
+    if days.len() > MAX_REMOTE_QUOTA_DAYS {
+        return Err(invalid_data("remote SQL quota day count exceeds its bound"));
+    }
+    let mut points = Vec::new();
+    for day in days {
+        day.validate()?;
+        // The SQL day row already consumed one record budget unit.
+        budget.charge_records(day.points.len().saturating_sub(1))?;
+        points.extend(
+            day.points
+                .into_iter()
+                .filter(|point| point.observed_at >= since),
+        );
+    }
+    Ok(points)
+}
+
+pub(super) fn apply_remote_quota_on(
+    store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     source: &NodeId,
     redaction: RedactionProfile,
     directory: &Path,
@@ -235,67 +280,77 @@ pub(super) fn apply_remote_quota(
         days: BTreeMap::new(),
     };
     let path = directory.join(REMOTE_QUOTA_FILE);
-    let database = store.sqlite_database().expect("SQLite history backend");
+    let database = store.sqlite_database();
 
-    database.write(|connection| {
-        let key = database.namespace(&path)?;
-        let mut header =
-            database::state::<RemoteQuotaHistory>(connection, &key)?.unwrap_or_else(empty);
-        validate_sqlite_quota_header(&header, store, source, redaction)?;
-        let mut budget =
-            SourceHistoryReadBudget::with_limits(MAX_REMOTE_QUOTA_BYTES, usize::MAX, usize::MAX);
-        let days: Vec<RemoteQuotaDay> = database::records(connection, &key, i64::MIN, &mut budget)?;
-        let mut present = BTreeMap::new();
-        let mut sizes = BTreeMap::new();
-        for day in days {
-            day.validate()?;
-            if present.insert(day.day, day.clone()).is_some() {
-                return Err(invalid_data("duplicate remote SQL quota day"));
-            }
+    let key = database.namespace(&path)?;
+    let mut header = database::state::<RemoteQuotaHistory>(connection, &key)?.unwrap_or_else(empty);
+    validate_sqlite_quota_header(&header, store, source, redaction)?;
+    let mut budget =
+        SourceHistoryReadBudget::with_limits(MAX_REMOTE_QUOTA_BYTES, usize::MAX, usize::MAX);
+    let days: Vec<RemoteQuotaDay> = database::records(connection, &key, i64::MIN, &mut budget)?;
+    let mut present = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    for day in days {
+        day.validate()?;
+        if present.insert(day.day, day.clone()).is_some() {
+            return Err(invalid_data("duplicate remote SQL quota day"));
+        }
+        sizes.insert(
+            day.day,
+            serde_json::to_vec(&day)
+                .map_err(|error| invalid_data(error.to_string()))?
+                .len() as u64,
+        );
+    }
+    let mut changed = false;
+    for change in changes {
+        if change.sequence.get() <= header.last_sequence {
+            continue;
+        }
+        if change.quota.points.is_empty() {
+            changed |= present.remove(&change.quota.day).is_some();
+            sizes.remove(&change.quota.day);
+            database::delete_record(connection, &key, &change.quota.day.to_string())?;
+        } else {
+            changed |= present.get(&change.quota.day) != Some(&change.quota);
+            present.insert(change.quota.day, change.quota.clone());
             sizes.insert(
-                day.day,
-                serde_json::to_vec(&day)
+                change.quota.day,
+                serde_json::to_vec(&change.quota)
                     .map_err(|error| invalid_data(error.to_string()))?
                     .len() as u64,
             );
+            put_sqlite_quota_day(connection, &key, &change.quota)?;
         }
-        let mut changed = false;
-        for change in changes {
-            if change.sequence.get() <= header.last_sequence {
-                continue;
-            }
-            if change.quota.points.is_empty() {
-                changed |= present.remove(&change.quota.day).is_some();
-                sizes.remove(&change.quota.day);
-                database::delete_record(connection, &key, &change.quota.day.to_string())?;
-            } else {
-                changed |= present.get(&change.quota.day) != Some(&change.quota);
-                present.insert(change.quota.day, change.quota.clone());
-                sizes.insert(
-                    change.quota.day,
-                    serde_json::to_vec(&change.quota)
-                        .map_err(|error| invalid_data(error.to_string()))?
-                        .len() as u64,
-                );
-                put_sqlite_quota_day(connection, &key, &change.quota)?;
-            }
-            header.last_sequence = change.sequence.get();
-        }
-        if present.len() > MAX_REMOTE_QUOTA_DAYS {
-            return Err(invalid_data("remote SQL quota day count exceeds its bound"));
-        }
-        if sizes
-            .values()
-            .copied()
-            .try_fold(0_u64, u64::checked_add)
-            .is_none_or(|bytes| bytes > MAX_REMOTE_QUOTA_BYTES)
-        {
-            return Err(invalid_data(
-                "remote SQL quota payload exceeds its byte bound",
-            ));
-        }
-        database::set_state(connection, &key, &header)?;
-        Ok(changed)
+        header.last_sequence = change.sequence.get();
+    }
+    if present.len() > MAX_REMOTE_QUOTA_DAYS {
+        return Err(invalid_data("remote SQL quota day count exceeds its bound"));
+    }
+    if sizes
+        .values()
+        .copied()
+        .try_fold(0_u64, u64::checked_add)
+        .is_none_or(|bytes| bytes > MAX_REMOTE_QUOTA_BYTES)
+    {
+        return Err(invalid_data(
+            "remote SQL quota payload exceeds its byte bound",
+        ));
+    }
+    database::set_state(connection, &key, &header)?;
+    Ok(changed)
+}
+
+#[cfg(test)]
+fn apply_remote_quota(
+    store: &SourceHistoryStore,
+    source: &NodeId,
+    redaction: RedactionProfile,
+    directory: &Path,
+    changes: &[RemoteQuotaChange],
+) -> io::Result<bool> {
+    store.sqlite_database().write(|connection| {
+        apply_remote_quota_on(store, connection, source, redaction, directory, changes)
     })
 }
 
@@ -346,10 +401,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let store = SourceHistoryStore::new_sqlite(
-            root.path().to_owned(),
-            "0123456789abcdef".parse().unwrap(),
-        );
+        let store =
+            SourceHistoryStore::new(root.path().to_owned(), "0123456789abcdef".parse().unwrap());
         let source: NodeId = "node-11111111111111111111111111111111".parse().unwrap();
         let directory = store.profile_directory().join("quota-test");
         let base = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
@@ -418,7 +471,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(points, second.quota.points);
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         db.read(|connection| {
             let key = db.namespace(&directory.join(REMOTE_QUOTA_FILE))?;
             let header: RemoteQuotaHistory = database::state(connection, &key)?.unwrap();
@@ -560,11 +613,15 @@ mod tests {
             provenance: Provenance::ServerSnapshot,
         };
         store
-            .save_retained_remote_quota_points_unfenced(
-                &source,
-                redaction,
-                std::slice::from_ref(&point),
-            )
+            .sqlite_database()
+            .write(|connection| {
+                store.save_retained_remote_quota_points_on(
+                    connection,
+                    &source,
+                    redaction,
+                    std::slice::from_ref(&point),
+                )
+            })
             .unwrap();
         let load = |profile| {
             store
@@ -647,7 +704,7 @@ mod tests {
             .unwrap()
             .purge_detached_ssh_source(&source)
             .unwrap();
-        let db = store.sqlite_database().unwrap();
+        let db = store.sqlite_database();
         assert!(
             db.read(|connection| database::records::<QuotaPoint>(
                 connection,
@@ -696,18 +753,26 @@ mod tests {
         let old = point(base - crate::time::Duration::days(40));
         let recent = point(base);
         store
-            .save_retained_remote_quota_points_unfenced(
-                &source,
-                RedactionProfile::PreviewEnabled,
-                &[old],
-            )
+            .sqlite_database()
+            .write(|connection| {
+                store.save_retained_remote_quota_points_on(
+                    connection,
+                    &source,
+                    RedactionProfile::PreviewEnabled,
+                    &[old],
+                )
+            })
             .unwrap();
         store
-            .save_retained_remote_quota_points_unfenced(
-                &source,
-                RedactionProfile::Redacted,
-                std::slice::from_ref(&recent),
-            )
+            .sqlite_database()
+            .write(|connection| {
+                store.save_retained_remote_quota_points_on(
+                    connection,
+                    &source,
+                    RedactionProfile::Redacted,
+                    std::slice::from_ref(&recent),
+                )
+            })
             .unwrap();
         let before = store
             .load_remote_history_projection_revision(&source, RedactionProfile::PreviewEnabled)
@@ -736,11 +801,15 @@ mod tests {
             vec![recent.clone()]
         );
         store
-            .save_retained_remote_quota_points_unfenced(
-                &source,
-                RedactionProfile::PreviewEnabled,
-                std::slice::from_ref(&recent),
-            )
+            .sqlite_database()
+            .write(|connection| {
+                store.save_retained_remote_quota_points_on(
+                    connection,
+                    &source,
+                    RedactionProfile::PreviewEnabled,
+                    std::slice::from_ref(&recent),
+                )
+            })
             .unwrap();
         let lease = ownership.acquire_writer_lease().unwrap();
         let authority = ownership.authorize_v2_write(&lease, &manifest).unwrap();

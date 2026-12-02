@@ -3,47 +3,27 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, BufReader, Read, Write};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt as _;
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle as _;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt as _;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
-use serde_json::{Map, Value, json};
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-#[cfg(windows)]
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-};
-
 use crate::bounded_io::{BoundedLine, read_bounded_line};
+use crate::bounded_process::{CommandPipe, NonblockingPipe};
 use crate::config::CollectConfig;
 use crate::domain::{
     AccountSnapshot, AccountTokenUsage, CreditsSnapshot, DailyTokenBucket, LimitBucket,
     LimitWindow, Provenance, RateLimitResetCredit, RateLimitResetCreditsSnapshot,
 };
+use crate::process_tree::{ProcessTree, TreeOwnership, with_cleanup};
 use crate::startup::StartupTrace;
 use crate::time::UtcTimestamp;
 use crate::trace::{TraceFields, TraceLog, TraceOutcome};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Map, Value, json};
 
 const INITIALIZE_ID: u64 = 1;
 const RATE_LIMITS_ID: u64 = 2;
@@ -72,12 +52,6 @@ enum ReaderEvent {
     Message(Value),
     Malformed(String),
     Eof,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReaderTask {
-    Stdout,
-    Stderr,
 }
 
 #[derive(Default)]
@@ -212,7 +186,6 @@ impl ProtocolWarnings {
 }
 
 struct ChildGuard {
-    child: Child,
     process_tree: ProcessTree,
     startup_trace: StartupTrace,
     trace_log: TraceLog,
@@ -228,14 +201,14 @@ impl ChildGuard {
         // Own the spans here rather than in `Drop`: normal callers explicitly
         // reap before reader-thread cleanup, so a Drop-owned span only measured
         // a later no-op. This boundary now includes process-group/Job
-        // termination and the blocking wait which actually reaps the child.
+        // termination and observation of the actual reap.
         let shutdown_span = self.startup_trace.span("app_server.shutdown");
         let shutdown_trace = self
             .trace_log
             .span_with("app_server.process.shutdown", TraceFields::new);
-        let terminate_error = self.process_tree.terminate(&mut self.child).err();
-        let wait_error = self.child.wait().map(|_| ()).err();
-        self.reaped = true;
+        let terminate_error = self.process_tree.terminate().err();
+        let wait_error = self.process_tree.reap().err();
+        self.reaped = wait_error.is_none();
 
         let error_kind = shutdown_error_kind(terminate_error.is_some(), wait_error.is_some());
         if let Some(error_kind) = error_kind {
@@ -282,238 +255,6 @@ fn combine_shutdown_errors(
         (Some(error), None) => error,
         (None, Some(error)) => error,
         (None, None) => io::Error::other("app-server cleanup failed without an error"),
-    }
-}
-
-#[cfg(unix)]
-struct ProcessTree {
-    process_group: libc::pid_t,
-}
-
-#[cfg(unix)]
-fn configure_process_tree(command: &mut Command) {
-    command.process_group(0);
-}
-
-#[cfg(unix)]
-fn attach_process_tree(child: &mut Child) -> io::Result<ProcessTree> {
-    Ok(ProcessTree {
-        process_group: child.id() as libc::pid_t,
-    })
-}
-
-#[cfg(unix)]
-impl ProcessTree {
-    fn terminate(&mut self, child: &mut Child) -> io::Result<()> {
-        // Every ordinary wrapper and descendant inherits this group. Killing
-        // it also closes stdout/stderr copies held outside the direct child.
-        let killed_group = unsafe { libc::kill(-self.process_group, libc::SIGKILL) } == 0;
-        if killed_group {
-            return Ok(());
-        }
-
-        let group_error = io::Error::last_os_error();
-        // Darwin returns EPERM when an unreaped zombie leader is the group's
-        // only remaining member. Observe its exit without releasing the PID
-        // before accepting that case; real permission failures stay visible.
-        #[cfg(target_vendor = "apple")]
-        if group_error.raw_os_error() == Some(libc::EPERM) && child_exited_without_reaping(child)? {
-            return Ok(());
-        }
-        if child.try_wait()?.is_none() {
-            // The child can finish between the status probe and this signal.
-            // ChildGuard still waits afterward to reap it in either case.
-            if let Err(error) = child.kill()
-                && error.raw_os_error() != Some(libc::ESRCH)
-            {
-                return Err(error);
-            }
-        }
-        // ESRCH proves the group is gone; a successful direct-child fallback
-        // also covers a child whose exit was still in flight at the probe.
-        // Other group failures remain observable even when the direct-child
-        // fallback succeeded because descendants may have escaped cleanup.
-        if group_error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(group_error)
-        }
-    }
-}
-
-#[cfg(all(unix, target_vendor = "apple"))]
-fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
-    loop {
-        // SAFETY: waitid initializes this buffer for the owned child. WNOWAIT
-        // retains its waitable exit and reserves the numeric PID until the
-        // caller has completed process-group cleanup and reaps it.
-        let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut information,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            // SAFETY: si_pid is initialized for an exit event and remains
-            // zero when the nonblocking observation reports no event.
-            return Ok(unsafe { information.si_pid() } != 0);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-#[cfg(windows)]
-struct ProcessTree {
-    job: HANDLE,
-}
-
-#[cfg(windows)]
-fn configure_process_tree(command: &mut Command) {
-    command.creation_flags(CREATE_SUSPENDED);
-}
-
-#[cfg(windows)]
-fn attach_process_tree(child: &mut Child) -> io::Result<ProcessTree> {
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let configured = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    if configured == 0 {
-        let error = io::Error::last_os_error();
-        unsafe {
-            CloseHandle(job);
-        }
-        return Err(error);
-    }
-
-    let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast()) };
-    if assigned == 0 {
-        let error = io::Error::last_os_error();
-        unsafe {
-            CloseHandle(job);
-        }
-        return Err(error);
-    }
-    let process_tree = ProcessTree { job };
-    resume_suspended_child(child)?;
-    Ok(process_tree)
-}
-
-#[cfg(windows)]
-fn resume_suspended_child(child: &Child) -> io::Result<()> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let result = (|| {
-        let mut entry = THREADENTRY32 {
-            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-            ..THREADENTRY32::default()
-        };
-        let mut has_entry = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-        let mut resumed_threads = 0_usize;
-        while has_entry {
-            if entry.th32OwnerProcessID == child.id() {
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if thread.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                let resume_result = unsafe { ResumeThread(thread) };
-                unsafe {
-                    CloseHandle(thread);
-                }
-                if resume_result == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                resumed_threads = resumed_threads.saturating_add(1);
-            }
-            has_entry = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-        }
-        if resumed_threads == 0 {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "could not find the suspended app-server primary thread",
-            ))
-        } else {
-            Ok(())
-        }
-    })();
-    unsafe {
-        CloseHandle(snapshot);
-    }
-    result
-}
-
-#[cfg(windows)]
-impl ProcessTree {
-    fn terminate(&mut self, child: &mut Child) -> io::Result<()> {
-        let mut errors = Vec::new();
-        let mut job_terminated = false;
-        if !self.job.is_null() {
-            // Close is also a kill-on-close fallback if explicit termination
-            // races with process shutdown, but retain both API failures so the
-            // trace does not report a false successful cleanup.
-            if unsafe { TerminateJobObject(self.job, 1) } == 0 {
-                errors.push(("job_terminate", io::Error::last_os_error()));
-            } else {
-                job_terminated = true;
-            }
-            if unsafe { CloseHandle(self.job) } == 0 {
-                errors.push(("job_close", io::Error::last_os_error()));
-            } else {
-                self.job = std::ptr::null_mut();
-            }
-        }
-        if !job_terminated {
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    if let Err(error) = child.kill() {
-                        errors.push(("child_kill", error));
-                    }
-                }
-                Err(error) => errors.push(("child_status", error)),
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            let kind = errors[0].1.kind();
-            let detail = errors
-                .into_iter()
-                .map(|(stage, error)| format!("{stage}: {error}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            Err(io::Error::new(kind, detail))
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        if !self.job.is_null() {
-            unsafe {
-                CloseHandle(self.job);
-            }
-        }
     }
 }
 
@@ -1079,7 +820,7 @@ fn fetch_account_snapshot_inner(
     if let Some(path) = config.app_server_path.as_deref() {
         command.env("PATH", path);
     }
-    configure_process_tree(&mut command);
+    TreeOwnership::Owned.configure(&mut command);
     let program = command.get_program().to_owned();
     let spawn_result = command
         .arg("app-server")
@@ -1090,7 +831,7 @@ fn fetch_account_snapshot_inner(
         .spawn()
         .map_err(|error| app_server_spawn_error(&program, error))
         .context("failed to spawn `codex app-server`");
-    let mut spawned_child = match spawn_result {
+    let spawned_child = match spawn_result {
         Ok(child) => {
             process_trace.finish_with(TraceOutcome::Ok, TraceFields::new);
             child
@@ -1112,14 +853,12 @@ fn fetch_account_snapshot_inner(
     let containment_trace = config
         .trace_log
         .span_with("app_server.process.attach", TraceFields::new);
-    let process_tree = match attach_process_tree(&mut spawned_child) {
+    let process_tree = match TreeOwnership::Owned.attach(spawned_child) {
         Ok(process_tree) => {
             containment_trace.finish_with(TraceOutcome::Ok, TraceFields::new);
             process_tree
         }
         Err(source) => {
-            let _ = spawned_child.kill();
-            let _ = spawned_child.wait();
             containment_trace.finish_with(TraceOutcome::Error, || {
                 TraceFields::new().label("errorKind", "process_isolation")
             });
@@ -1140,31 +879,34 @@ fn fetch_account_snapshot_inner(
             TraceFields::new().duration_ms("timeoutMs", config.app_server_timeout)
         });
     let mut child = ChildGuard {
-        child: spawned_child,
         process_tree,
         startup_trace: config.startup_trace.clone(),
         trace_log: config.trace_log.clone(),
         reaped: false,
     };
+    let (readers, reader_done) = PipeReaders::new();
     let io_setup = (|| {
         let stdin = child
-            .child
-            .stdin
-            .take()
+            .process_tree
+            .take_stdin()
             .context("codex app-server did not expose stdin")
             .map_err(|error| ("stdin_pipe", error))?;
         let stdout = child
-            .child
-            .stdout
-            .take()
+            .process_tree
+            .take_stdout()
             .context("codex app-server did not expose stdout")
             .map_err(|error| ("stdout_pipe", error))?;
         let stderr = child
-            .child
-            .stderr
-            .take()
+            .process_tree
+            .take_stderr()
             .context("codex app-server did not expose stderr")
             .map_err(|error| ("stderr_pipe", error))?;
+        let stdout = readers
+            .pipe(stdout)
+            .map_err(|error| ("stdout_pipe", error.into()))?;
+        let stderr = readers
+            .pipe(stderr)
+            .map_err(|error| ("stderr_pipe", error.into()))?;
         Ok((stdin, stdout, stderr))
     })();
     let (stdin, stdout, stderr) = match io_setup {
@@ -1183,30 +925,35 @@ fn fetch_account_snapshot_inner(
             io_trace.finish_with(TraceOutcome::Error, || {
                 TraceFields::new().label("errorKind", error_kind)
             });
-            let cleanup_failed = child.terminate_and_reap().is_err();
+            let cleanup = child.terminate_and_reap();
             total_span.finish(format!("status=error kind={error_kind}"));
             operation_trace.finish_with(TraceOutcome::Error, || {
                 TraceFields::new()
                     .label("errorKind", error_kind)
-                    .bool("cleanupFailed", cleanup_failed)
+                    .bool("cleanupFailed", cleanup.is_err())
             });
-            return Err(error);
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup) => {
+                    Err(error.context(format!("app-server pipe setup failed; cleanup: {cleanup}")))
+                }
+            };
         }
     };
 
     let (reader_tx, reader_rx) = mpsc::sync_channel(APP_SERVER_READER_QUEUE);
-    let (reader_done_tx, reader_done_rx) = mpsc::channel();
-    let stdout_done_tx = reader_done_tx.clone();
-    let stdout_reader = thread::spawn(move || {
-        read_stdout(stdout, reader_tx);
-        let _ = stdout_done_tx.send(ReaderTask::Stdout);
+    let stdout_done = reader_done.clone();
+    thread::spawn(move || {
+        let _ = stdout_done.send(read_stdout_with_limit(
+            stdout,
+            reader_tx,
+            APP_SERVER_MAX_FRAME_BYTES,
+        ));
     });
-
     let stderr_output = Arc::new(Mutex::new(String::new()));
     let stderr_writer = Arc::clone(&stderr_output);
-    let stderr_reader = thread::spawn(move || {
-        capture_stderr(stderr, stderr_writer);
-        let _ = reader_done_tx.send(ReaderTask::Stderr);
+    thread::spawn(move || {
+        let _ = reader_done.send(capture_stderr(stderr, stderr_writer));
     });
     let mut stdin = stdin;
     let mut protocol_warnings = ProtocolWarnings::default();
@@ -1422,7 +1169,7 @@ fn fetch_account_snapshot_inner(
     drop(stdin);
     let cleanup_result = child.terminate_and_reap();
     drop(reader_rx);
-    finish_reader_threads(stdout_reader, stderr_reader, reader_done_rx);
+    let cleanup_result = with_cleanup(cleanup_result, readers.finish());
     drop(child);
     let snapshot_partial = result.as_ref().is_ok_and(|snapshot| {
         !snapshot.warnings.is_empty()
@@ -1462,39 +1209,119 @@ fn fetch_account_snapshot_inner(
             fields
         }
     });
-    result
+    match (result, cleanup_result) {
+        (Ok(mut snapshot), Err(cleanup)) => {
+            snapshot
+                .warnings
+                .push(format!("app-server process cleanup failed: {cleanup}"));
+            Ok(snapshot)
+        }
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "app-server operation and process cleanup failed: {cleanup}"
+        ))),
+        (result, Ok(())) => result,
+    }
 }
 
-fn finish_reader_threads(
-    stdout_reader: thread::JoinHandle<()>,
-    stderr_reader: thread::JoinHandle<()>,
-    reader_done_rx: mpsc::Receiver<ReaderTask>,
-) {
-    let deadline = Instant::now()
-        .checked_add(APP_SERVER_READER_JOIN_GRACE)
-        .unwrap_or_else(Instant::now);
-    let mut stdout_done = false;
-    let mut stderr_done = false;
-    while !stdout_done || !stderr_done {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        match reader_done_rx.recv_timeout(remaining) {
-            Ok(ReaderTask::Stdout) => stdout_done = true,
-            Ok(ReaderTask::Stderr) => stderr_done = true,
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
-        }
+/// Workers acknowledge completion only after their function has dropped its pipe.
+struct PipeReaders {
+    stop: Arc<AtomicBool>,
+    done: mpsc::Receiver<io::Result<()>>,
+}
+
+impl PipeReaders {
+    fn new() -> (Self, mpsc::Sender<io::Result<()>>) {
+        let (done_tx, done) = mpsc::channel();
+        (
+            Self {
+                stop: Arc::new(AtomicBool::new(false)),
+                done,
+            },
+            done_tx,
+        )
     }
 
-    // Joining only threads that announced completion keeps ordinary shutdown
-    // deterministic. A custom wrapper can deliberately move a pipe-owning
-    // descendant outside our process group; detaching that blocked reader is
-    // safer than allowing an external process to defeat the RPC timeout.
-    if stdout_done {
-        let _ = stdout_reader.join();
+    fn pipe<R: CommandPipe>(&self, reader: R) -> io::Result<AppServerPipe<R>> {
+        Ok(AppServerPipe {
+            pipe: NonblockingPipe::new(reader)?,
+            stop: Arc::clone(&self.stop),
+        })
     }
-    if stderr_done {
-        let _ = stderr_reader.join();
+
+    /// Allow ordinary EOF first. If an inherited writer keeps the pipe open,
+    /// stop the readers and check their acknowledgements under a second deadline.
+    fn finish(self) -> io::Result<()> {
+        let mut result = Ok(());
+        let mut remaining = 2;
+        for cancel in [false, true] {
+            if cancel {
+                self.stop.store(true, Ordering::Release);
+                result = with_cleanup(
+                    result,
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "app-server pipe workers did not finish within the cleanup grace",
+                    )),
+                );
+            }
+            let deadline = Instant::now() + APP_SERVER_READER_JOIN_GRACE;
+            while remaining > 0 {
+                match self
+                    .done
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(outcome) => {
+                        result = with_cleanup(result, outcome);
+                        remaining -= 1;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return with_cleanup(
+                            result,
+                            Err(io::Error::other(
+                                "app-server pipe worker stopped without acknowledging cleanup",
+                            )),
+                        );
+                    }
+                }
+            }
+            if remaining == 0 {
+                return result;
+            }
+        }
+        with_cleanup(
+            result,
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "app-server pipe workers did not acknowledge cancellation",
+            )),
+        )
+    }
+}
+
+impl Drop for PipeReaders {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+struct AppServerPipe<R> {
+    pipe: NonblockingPipe<R>,
+    stop: Arc<AtomicBool>,
+}
+
+impl<R: CommandPipe> Read for AppServerPipe<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while !self.stop.load(Ordering::Acquire) {
+            match self.pipe.read(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -2222,15 +2049,11 @@ fn push_protocol_warning(warnings: &mut ProtocolWarnings, warning: String) {
     warnings.push(warning);
 }
 
-fn read_stdout(stdout: impl Read, sender: mpsc::SyncSender<ReaderEvent>) {
-    read_stdout_with_limit(stdout, sender, APP_SERVER_MAX_FRAME_BYTES);
-}
-
 fn read_stdout_with_limit(
     stdout: impl Read,
     sender: mpsc::SyncSender<ReaderEvent>,
     max_frame_bytes: usize,
-) {
+) -> io::Result<()> {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
@@ -2268,19 +2091,20 @@ fn read_stdout_with_limit(
                     "failed to read codex app-server stdout: {error}"
                 )));
                 let _ = sender.send(ReaderEvent::Eof);
-                break;
+                return Err(error);
             }
         }
     }
+    Ok(())
 }
 
-fn capture_stderr(mut stderr: impl Read, output: Arc<Mutex<String>>) {
+fn capture_stderr(mut stderr: impl Read, output: Arc<Mutex<String>>) -> io::Result<()> {
     let mut captured = Vec::new();
     let mut buffer = [0_u8; 1024];
     loop {
-        match stderr.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
+        match stderr.read(&mut buffer)? {
+            0 => return Ok(()),
+            count => {
                 let available = STDERR_LIMIT.saturating_sub(captured.len());
                 captured.extend_from_slice(&buffer[..count.min(available)]);
                 if let Ok(mut destination) = output.lock() {
@@ -2923,11 +2747,75 @@ sleep 5
     }
 
     #[test]
+    fn reader_cleanup_reports_held_pipes_and_closes_both_readers() {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut helper = crate::bounded_process::tests::fixture_command("hang", directory.path());
+        let (readers, done) = super::PipeReaders::new();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut writers = Vec::new();
+        for stream in ["stdout", "stderr"] {
+            let (read, mut write) = std::io::pipe().unwrap();
+            write.write_all(b"x").unwrap();
+            let duplicate = std::process::Stdio::from(write.try_clone().unwrap());
+            if stream == "stdout" {
+                helper.stdout(duplicate);
+            } else {
+                helper.stderr(duplicate);
+            }
+            writers.push(write);
+            let mut reader = readers.pipe(read).unwrap();
+            let ready = ready_tx.clone();
+            let done = done.clone();
+            thread::spawn(move || {
+                let result = (|| {
+                    let mut byte = [0];
+                    reader.read_exact(&mut byte)?;
+                    ready.send(byte).unwrap();
+                    std::io::copy(&mut reader, &mut std::io::sink())?;
+                    Ok(())
+                })();
+                drop(reader);
+                let _ = done.send(result);
+            });
+        }
+        // The independent process keeps writer handles after the RPC owner exits.
+        // Its own containment guarantees cleanup if an assertion fails.
+        super::TreeOwnership::Owned.configure(&mut helper);
+        let mut escaped = super::TreeOwnership::Owned
+            .attach(helper.spawn().unwrap())
+            .unwrap();
+        drop(helper);
+        drop(done);
+        for _ in 0..2 {
+            assert_eq!(
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                *b"x"
+            );
+        }
+        let error = readers.finish().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!error.to_string().contains("acknowledge"), "{error}");
+        assert!(!escaped.exited().unwrap());
+        for mut writer in writers {
+            assert!(
+                writer.write_all(b"after cleanup").is_err(),
+                "the reader must close even while another process owns the write end"
+            );
+        }
+        escaped.terminate_and_reap().unwrap();
+    }
+
+    #[test]
     fn stdout_reader_drains_an_oversized_frame_and_recovers() {
         let input = format!("{}\n{{\"id\":7}}\n", "x".repeat(64));
         let (sender, receiver) = mpsc::sync_channel(4);
 
-        read_stdout_with_limit(Cursor::new(input), sender, 16);
+        read_stdout_with_limit(Cursor::new(input), sender, 16).unwrap();
 
         match receiver.recv().unwrap() {
             ReaderEvent::Malformed(message) => assert!(message.contains("oversized")),
@@ -3003,7 +2891,7 @@ sleep 5
 
         let started = Instant::now();
         drop(receiver);
-        reader.join().unwrap();
+        reader.join().unwrap().unwrap();
 
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -3015,7 +2903,7 @@ sleep 5
 
         use crate::startup::StartupTrace;
 
-        use super::{ChildGuard, attach_process_tree, configure_process_tree};
+        use super::{ChildGuard, TreeOwnership};
 
         let mut command = Command::new("sh");
         command
@@ -3023,11 +2911,10 @@ sleep 5
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        configure_process_tree(&mut command);
-        let mut child = command.spawn().unwrap();
-        let process_tree = attach_process_tree(&mut child).unwrap();
+        TreeOwnership::Owned.configure(&mut command);
+        let child = command.spawn().unwrap();
+        let process_tree = TreeOwnership::Owned.attach(child).unwrap();
         let mut child = ChildGuard {
-            child,
             process_tree,
             startup_trace: StartupTrace::default(),
             trace_log: TraceLog::default(),
@@ -3041,7 +2928,7 @@ sleep 5
             let result = unsafe {
                 libc::waitid(
                     libc::P_PID,
-                    child.child.id(),
+                    child.process_tree.id(),
                     &mut information,
                     libc::WEXITED | libc::WNOWAIT,
                 )
@@ -3056,7 +2943,70 @@ sleep 5
         child.terminate_and_reap().unwrap();
 
         assert!(child.reaped);
-        assert!(child.child.try_wait().unwrap().unwrap().success());
+        assert!(child.process_tree.reap().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_timeout_reaps_wrapper_outside_its_still_occupied_original_group() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::thread;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let wrapper = temp.path().join("codex-wrapper");
+        fs::write(
+            &wrapper,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, signal, socket
+parent_group = os.getpgid(os.getppid())
+descendant = os.fork()
+signal.alarm(12)
+if descendant:
+    os.setpgid(0, parent_group)
+connection = socket.create_connection(('127.0.0.1', {}))
+while True:
+    signal.pause()
+"#,
+                listener.local_addr().unwrap().port()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = CollectConfig {
+            codex_bin: Some(wrapper),
+            ..CollectConfig::default()
+        };
+        let mut connections = Vec::new();
+        let mut cleanup_started = None;
+        let result = super::fetch_account_snapshot_inner(&config, None, |_| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while connections.len() < 2 {
+                match listener.accept() {
+                    Ok((socket, _)) => connections.push(socket),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        anyhow::ensure!(Instant::now() < deadline, "wrapper handshake timed out");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            cleanup_started = Some(Instant::now());
+            Ok(Instant::now())
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        assert!(cleanup_started.unwrap().elapsed() < Duration::from_secs(2));
+        for mut socket in connections {
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[cfg(unix)]
@@ -3066,31 +3016,30 @@ sleep 5
 
         use crate::startup::StartupTrace;
 
-        use super::{ChildGuard, attach_process_tree};
+        use super::{ChildGuard, TreeOwnership};
 
         // Inherit the parent's group so no process group exists at the child
         // PID. Keep stdin open to hold the direct child alive for the fallback.
-        let mut child = Command::new("sh")
+        let child = Command::new("sh")
             .args(["-c", "while IFS= read -r request; do :; done"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let process_tree = attach_process_tree(&mut child).unwrap();
+        let process_tree = TreeOwnership::Owned.attach(child).unwrap();
         let mut child = ChildGuard {
-            child,
             process_tree,
             startup_trace: StartupTrace::default(),
             trace_log: TraceLog::default(),
             reaped: false,
         };
-        assert!(child.child.try_wait().unwrap().is_none());
+        assert!(!child.process_tree.exited().unwrap());
 
         child.terminate_and_reap().unwrap();
 
         assert!(child.reaped);
-        assert!(child.child.try_wait().unwrap().is_some());
+        assert!(child.process_tree.reap().is_ok());
     }
 
     #[cfg(unix)]
@@ -3102,19 +3051,18 @@ sleep 5
 
         use crate::startup::StartupTrace;
 
-        use super::{ChildGuard, attach_process_tree, configure_process_tree};
+        use super::{ChildGuard, TreeOwnership};
 
         let mut command = Command::new("sh");
         command
             .args(["-c", "sleep 5 & echo ready; wait"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        configure_process_tree(&mut command);
+        TreeOwnership::Owned.configure(&mut command);
         let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let process_tree = attach_process_tree(&mut child).unwrap();
+        let process_tree = TreeOwnership::Owned.attach(child).unwrap();
         let mut child = ChildGuard {
-            child,
             process_tree,
             startup_trace: StartupTrace::default(),
             trace_log: crate::trace::TraceLog::default(),
@@ -3133,85 +3081,6 @@ sleep 5
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(remainder.is_empty());
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn reader_cleanup_is_bounded_when_a_process_outside_the_group_keeps_the_pipe_open() {
-        use std::io::{BufRead, BufReader, Read};
-        use std::os::fd::OwnedFd;
-        use std::os::unix::net::UnixStream;
-        use std::process::{Command, Stdio};
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        use crate::startup::StartupTrace;
-
-        use super::{
-            ChildGuard, ReaderTask, attach_process_tree, configure_process_tree,
-            finish_reader_threads,
-        };
-
-        let (read_pipe, write_pipe) = UnixStream::pair().unwrap();
-        let primary_stdout: OwnedFd = write_pipe.try_clone().unwrap().into();
-        let escaped_stdout: OwnedFd = write_pipe.try_clone().unwrap().into();
-
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "echo ready; sleep 5"])
-            .stdout(Stdio::from(primary_stdout))
-            .stderr(Stdio::null());
-        configure_process_tree(&mut command);
-        let mut primary = command.spawn().unwrap();
-        let process_tree = attach_process_tree(&mut primary).unwrap();
-        let mut primary = ChildGuard {
-            child: primary,
-            process_tree,
-            startup_trace: StartupTrace::default(),
-            trace_log: crate::trace::TraceLog::default(),
-            reaped: false,
-        };
-
-        // This sibling models a custom wrapper that moved a descendant to a
-        // different process group while leaving the app-server pipe inherited.
-        let mut escaped = Command::new("sh")
-            .args(["-c", "sleep 5"])
-            .stdout(Stdio::from(escaped_stdout))
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        drop(write_pipe);
-
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let stdout_done_tx = done_tx.clone();
-        let stdout_reader = thread::spawn(move || {
-            let mut reader = BufReader::new(read_pipe);
-            let mut ready = String::new();
-            reader.read_line(&mut ready).unwrap();
-            let _ = ready_tx.send(ready);
-            let mut remainder = Vec::new();
-            let _ = reader.read_to_end(&mut remainder);
-            let _ = stdout_done_tx.send(ReaderTask::Stdout);
-        });
-        let stderr_reader = thread::spawn(move || {
-            let _ = done_tx.send(ReaderTask::Stderr);
-        });
-        assert_eq!(
-            ready_rx
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .trim(),
-            "ready"
-        );
-
-        let started = Instant::now();
-        primary.terminate_and_reap().unwrap();
-        finish_reader_threads(stdout_reader, stderr_reader, done_rx);
-
-        assert!(started.elapsed() < Duration::from_secs(1));
-        let _ = escaped.kill();
-        let _ = escaped.wait();
-    }
 }
 
 #[cfg(all(test, windows))]
@@ -3227,7 +3096,7 @@ mod tests {
     use crate::startup::StartupTrace;
 
     use super::{
-        ChildGuard, app_server_spawn_error, attach_process_tree, configure_process_tree,
+        ChildGuard, TreeOwnership, app_server_spawn_error,
         resolve_automatic_windows_codex_cli_with_installed,
     };
 
@@ -3280,12 +3149,11 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        configure_process_tree(&mut command);
+        TreeOwnership::Owned.configure(&mut command);
         let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let process_tree = attach_process_tree(&mut child).unwrap();
+        let process_tree = TreeOwnership::Owned.attach(child).unwrap();
         let mut child = ChildGuard {
-            child,
             process_tree,
             startup_trace: StartupTrace::default(),
             trace_log: crate::trace::TraceLog::default(),

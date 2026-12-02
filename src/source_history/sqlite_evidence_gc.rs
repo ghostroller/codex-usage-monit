@@ -160,16 +160,8 @@ fn raw_state(
     Ok(Some(payload.to_vec()))
 }
 
-fn candidate_namespace(
-    store: &SourceHistoryStore,
-    database: &database::HistoryDatabase,
-    source: &NodeId,
-    redaction: RedactionProfile,
-    job: &FactJob,
-) -> io::Result<String> {
+fn candidate_namespace(source: &NodeId, redaction: RedactionProfile, job: &FactJob) -> String {
     generation_namespace(
-        store,
-        database,
         source,
         redaction,
         &job.expected.thread_shard_key,
@@ -202,28 +194,17 @@ fn validate_job(
         ));
     }
     validate_sorted_unique_days(&job.seen_days.iter().copied().collect::<Vec<_>>())?;
-    let database = store.sqlite_database().expect("SQLite backend");
-    if job.key
-        != super::manifest_key(
-            store,
-            &database,
-            source,
-            redaction,
-            &job.expected.thread_shard_key,
-        )?
-    {
+    if job.key != super::manifest_key(source, redaction, &job.expected.thread_shard_key) {
         return Err(invalid_data(
             "GC candidate manifest key does not match its namespace",
         ));
     }
     let original = generation_namespace(
-        store,
-        &database,
         source,
         redaction,
         &job.expected.thread_shard_key,
         &job.expected.active_generation,
-    )?;
+    );
     if job.retire_namespace.is_none()
         && job
             .cursor
@@ -256,16 +237,14 @@ pub(super) fn exempt_namespace(
         return Ok(None);
     };
     validate_job(store, source, redaction, &job)?;
-    let candidate = candidate_namespace(store, database, source, redaction, &job)?;
+    let candidate = candidate_namespace(source, redaction, &job);
     if let Some(namespace) = &job.retire_namespace {
         let original = generation_namespace(
-            store,
-            database,
             source,
             redaction,
             &job.expected.thread_shard_key,
             &job.expected.active_generation,
-        )?;
+        );
         if namespace != &candidate && namespace != &original {
             return Err(invalid_data("GC retirement namespace is invalid"));
         }
@@ -276,39 +255,36 @@ pub(super) fn exempt_namespace(
 }
 
 pub(crate) fn prepare_gc_evidence_unit(
-    store: &SourceHistoryStore,
+    reader: &SourceHistoryReader<'_>,
     source: &NodeId,
     redaction: RedactionProfile,
     cutoff: UtcTimestamp,
     trusted_at: UtcTimestamp,
     budget: &mut Budget,
 ) -> io::Result<PreparedEvidenceGc> {
-    let database = store.sqlite_database().expect("SQLite backend");
+    let store = reader.store;
+    let connection = reader.connection;
+    let database = store.sqlite_database();
     let key = progress_key(store, &database, source, redaction)?;
     let metadata_key =
         database.namespace(&store.source_directory(source).join(SOURCE_METADATA_FILE))?;
-    let metadata_bytes = database
-        .read(|connection| raw_state(connection, &metadata_key, budget))?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "GC source was removed during preparation",
-            )
-        })?;
+    let metadata_bytes = raw_state(connection, &metadata_key, budget)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "GC source was removed during preparation",
+        )
+    })?;
     if metadata_bytes.len() as u64 > MAX_METADATA_FILE_BYTES {
         return Err(invalid_data("GC source metadata exceeds its size limit"));
     }
     let envelope: SourceMetadataEnvelope =
         serde_json::from_slice(&metadata_bytes).map_err(|e| invalid_data(e.to_string()))?;
     store.validate_sqlite_source_metadata(envelope, source)?;
-    let expected = database.read(|connection| {
-        let bytes = raw_state(connection, &key, budget)?;
-        bytes
-            .map(|bytes| {
-                serde_json::from_slice::<Progress>(&bytes).map_err(|e| invalid_data(e.to_string()))
-            })
-            .transpose()
-    })?;
+    let expected = raw_state(connection, &key, budget)?
+        .map(|bytes| {
+            serde_json::from_slice::<Progress>(&bytes).map_err(|e| invalid_data(e.to_string()))
+        })
+        .transpose()?;
     let mut next = expected.clone().unwrap_or(Progress {
         cutoff,
         trusted_at,
@@ -343,16 +319,14 @@ pub(crate) fn prepare_gc_evidence_unit(
     );
     match next.phase {
         Phase::Digests => {
-            let (rows, complete) = database.read(|connection| {
-                sqlite_gc::scan_family(
-                    connection,
-                    Some(&root),
-                    &mut next.cursor,
-                    None,
-                    budget,
-                    |namespace| namespace.ends_with("/digests"),
-                )
-            })?;
+            let (rows, complete) = sqlite_gc::scan_family(
+                connection,
+                Some(&root),
+                &mut next.cursor,
+                None,
+                budget,
+                |namespace| namespace.ends_with("/digests"),
+            )?;
             let mut deletion = Vec::new();
             for row in rows {
                 if next.digest_namespace.as_ref() != Some(&row.cursor.namespace) {
@@ -411,15 +385,29 @@ pub(crate) fn prepare_gc_evidence_unit(
                     database
                         .namespace(&store.source_fact_manifests_directory(source, redaction))?
                 );
-                let selected = database.read(|connection| {
+                let selected = {
                     use rusqlite::OptionalExtension;
-                    let query = format!("SELECT state_key,payload FROM history_state WHERE {} AND state_key>?1 ORDER BY state_key LIMIT 1", sqlite_gc::prefix_predicate("state_key", &prefix));
-                    connection.query_row(&query, [&next.state_cursor], |row| {
-                        let bytes = row.get_ref(1)?.as_blob().map_err(|error| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Blob, Box::new(error)))?;
-                        if bytes.len() as u64 > MAX_FACT_MANIFEST_BYTES { return Err(rusqlite::Error::InvalidQuery); }
-                        Ok((row.get::<_, String>(0)?, bytes.to_vec()))
-                    }).optional().map_err(database::sql_error)
-                })?;
+                    let query = format!(
+                        "SELECT state_key,payload FROM history_state WHERE {} AND state_key>?1 ORDER BY state_key LIMIT 1",
+                        sqlite_gc::prefix_predicate("state_key", &prefix)
+                    );
+                    connection
+                        .query_row(&query, [&next.state_cursor], |row| {
+                            let bytes = row.get_ref(1)?.as_blob().map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    1,
+                                    rusqlite::types::Type::Blob,
+                                    Box::new(error),
+                                )
+                            })?;
+                            if bytes.len() as u64 > MAX_FACT_MANIFEST_BYTES {
+                                return Err(rusqlite::Error::InvalidQuery);
+                            }
+                            Ok((row.get::<_, String>(0)?, bytes.to_vec()))
+                        })
+                        .optional()
+                        .map_err(database::sql_error)
+                }?;
                 if let Some((manifest_key, bytes)) = selected {
                     if bytes.len() as u64 > MAX_FACT_MANIFEST_BYTES {
                         return Err(invalid_data("GC fact manifest exceeds its size limit"));
@@ -436,13 +424,7 @@ pub(crate) fn prepare_gc_evidence_unit(
                         &manifest.thread_shard_key,
                     )?;
                     if manifest_key
-                        != super::manifest_key(
-                            store,
-                            &database,
-                            source,
-                            redaction,
-                            &manifest.thread_shard_key,
-                        )?
+                        != super::manifest_key(source, redaction, &manifest.thread_shard_key)
                     {
                         return Err(invalid_data(
                             "GC active manifest key does not match its shard",
@@ -471,12 +453,11 @@ pub(crate) fn prepare_gc_evidence_unit(
                 }
             } else {
                 let job = next.job.as_mut().expect("fact GC job");
-                let candidate = candidate_namespace(store, &database, source, redaction, job)?;
+                let candidate = candidate_namespace(source, redaction, job);
                 if let Some(retired) = &job.retire_namespace {
                     let predicate = format!("namespace={}", sqlite_gc::sql_string(retired));
-                    let (rows, complete) = database.read(|connection| {
-                        sqlite_gc::read_rows(connection, &predicate, None, budget)
-                    })?;
+                    let (rows, complete) =
+                        sqlite_gc::read_rows(connection, &predicate, None, budget)?;
                     action = Action::Delete(rows);
                     if complete {
                         if !job.cancelled {
@@ -485,15 +466,12 @@ pub(crate) fn prepare_gc_evidence_unit(
                         next.job = None;
                     }
                 } else {
-                    let current = database.read(|connection| {
-                        let bytes = raw_state(connection, &job.key, budget)?;
-                        bytes
-                            .map(|bytes| {
-                                serde_json::from_slice::<ActiveFactManifest>(&bytes)
-                                    .map_err(|e| invalid_data(e.to_string()))
-                            })
-                            .transpose()
-                    })?;
+                    let current = raw_state(connection, &job.key, budget)?
+                        .map(|bytes| {
+                            serde_json::from_slice::<ActiveFactManifest>(&bytes)
+                                .map_err(|e| invalid_data(e.to_string()))
+                        })
+                        .transpose()?;
                     if current.as_ref() != Some(&job.expected) {
                         // A normal facts publication won the CAS while this job
                         // was idle. Retire the invisible candidate and revisit.
@@ -501,22 +479,18 @@ pub(crate) fn prepare_gc_evidence_unit(
                         job.cancelled = true;
                     } else {
                         let original = generation_namespace(
-                            store,
-                            &database,
                             source,
                             redaction,
                             &job.expected.thread_shard_key,
                             &job.expected.active_generation,
-                        )?;
+                        );
                         let predicate = format!("namespace={}", sqlite_gc::sql_string(&original));
-                        let (rows, complete) = database.read(|connection| {
-                            sqlite_gc::read_rows(
-                                connection,
-                                &predicate,
-                                job.cursor.as_ref(),
-                                budget,
-                            )
-                        })?;
+                        let (rows, complete) = sqlite_gc::read_rows(
+                            connection,
+                            &predicate,
+                            job.cursor.as_ref(),
+                            budget,
+                        )?;
                         job.cursor = rows.last().map(|r| r.cursor.clone()).or(job.cursor.clone());
                         let mut retained = Vec::new();
                         for row in rows {
@@ -613,11 +587,17 @@ pub(crate) fn prepare_gc_evidence_unit(
                 "{}/",
                 database.namespace(&store.source_fact_staging_directory(source, redaction))?
             );
-            let selected = database.read(|connection| {
+            let selected = {
                 use rusqlite::OptionalExtension;
-                let query = format!("SELECT state_key FROM history_state WHERE {} AND substr(state_key,-11)='/batch.json' AND state_key>?1 ORDER BY state_key LIMIT 1", sqlite_gc::prefix_predicate("state_key", &prefix));
-                connection.query_row(&query, [&next.state_cursor], |row| row.get::<_,String>(0)).optional().map_err(database::sql_error)
-            })?;
+                let query = format!(
+                    "SELECT state_key FROM history_state WHERE {} AND substr(state_key,-11)='/batch.json' AND state_key>?1 ORDER BY state_key LIMIT 1",
+                    sqlite_gc::prefix_predicate("state_key", &prefix)
+                );
+                connection
+                    .query_row(&query, [&next.state_cursor], |row| row.get::<_, String>(0))
+                    .optional()
+                    .map_err(database::sql_error)
+            }?;
             if let Some(batch_key) = selected {
                 let batch_name = batch_key
                     .strip_prefix(&prefix)
@@ -626,8 +606,7 @@ pub(crate) fn prepare_gc_evidence_unit(
                 let batch_id = batch_name
                     .parse::<FactBatchId>()
                     .map_err(|e| invalid_data(e.to_string()))?;
-                let descriptor_bytes = database
-                    .read(|connection| raw_state(connection, &batch_key, budget))?
+                let descriptor_bytes = raw_state(connection, &batch_key, budget)?
                     .ok_or_else(|| invalid_data("GC staged descriptor disappeared"))?;
                 if descriptor_bytes.len() as u64 > MAX_FACT_MANIFEST_BYTES {
                     return Err(invalid_data("GC staged descriptor exceeds its size limit"));
@@ -645,17 +624,9 @@ pub(crate) fn prepare_gc_evidence_unit(
                     redaction,
                     &batch_id,
                 )?;
-                let timestamp_key = staged_key(
-                    store,
-                    &database,
-                    source,
-                    redaction,
-                    &batch_id,
-                    "staged-at.json",
-                )?;
-                let timestamp_bytes = database
-                    .read(|connection| raw_state(connection, &timestamp_key, budget))?
-                    .ok_or_else(|| {
+                let timestamp_key = staged_key(source, redaction, &batch_id, "staged-at.json");
+                let timestamp_bytes =
+                    raw_state(connection, &timestamp_key, budget)?.ok_or_else(|| {
                         invalid_data("staged fact batch has no central staging timestamp")
                     })?;
                 let timestamp: UtcTimestamp = serde_json::from_slice(&timestamp_bytes)
@@ -665,21 +636,13 @@ pub(crate) fn prepare_gc_evidence_unit(
                         .checked_sub_signed(Duration::hours(FACT_STAGING_TTL_HOURS))
                         .unwrap_or(UtcTimestamp::MIN)
                 {
-                    let publication_key = staged_key(
-                        store,
-                        &database,
-                        source,
-                        redaction,
-                        &batch_id,
-                        STAGED_PUBLICATION_FILE,
-                    )?;
+                    let publication_key =
+                        staged_key(source, redaction, &batch_id, STAGED_PUBLICATION_FILE);
                     let mut deletion = vec![
                         (batch_key.clone(), descriptor_bytes),
                         (timestamp_key, timestamp_bytes),
                     ];
-                    if let Some(bytes) = database
-                        .read(|connection| raw_state(connection, &publication_key, budget))?
-                    {
+                    if let Some(bytes) = raw_state(connection, &publication_key, budget)? {
                         deletion.push((publication_key, bytes));
                     }
                     action = Action::DeleteStates(deletion);
@@ -699,13 +662,11 @@ pub(crate) fn prepare_gc_evidence_unit(
                 if let Some(cursor) = next.cursor.as_ref().filter(|c| c.sort_time != i64::MAX) {
                     Some(cursor.namespace.clone())
                 } else {
-                    let namespace = database.read(|connection| {
-                        sqlite_gc::next_namespace(
-                            connection,
-                            Some(&prefix),
-                            next.cursor.as_ref().map_or("", |c| c.namespace.as_str()),
-                        )
-                    })?;
+                    let namespace = sqlite_gc::next_namespace(
+                        connection,
+                        Some(&prefix),
+                        next.cursor.as_ref().map_or("", |c| c.namespace.as_str()),
+                    )?;
                     if let Some(namespace) = &namespace {
                         budget.charge(namespace.len())?;
                         next.cursor = Some(RowCursor {
@@ -729,10 +690,8 @@ pub(crate) fn prepare_gc_evidence_unit(
                 let generation = generation_name
                     .parse::<FactBatchId>()
                     .map_err(|e| invalid_data(e.to_string()))?;
-                let manifest_key =
-                    super::manifest_key(store, &database, source, redaction, &shard)?;
-                let active_bytes =
-                    database.read(|connection| raw_state(connection, &manifest_key, budget))?;
+                let manifest_key = super::manifest_key(source, redaction, &shard);
+                let active_bytes = raw_state(connection, &manifest_key, budget)?;
                 let active = active_bytes
                     .as_ref()
                     .map(|bytes| {
@@ -751,16 +710,8 @@ pub(crate) fn prepare_gc_evidence_unit(
                         &shard,
                     )?;
                 }
-                let descriptor_key = staged_key(
-                    store,
-                    &database,
-                    source,
-                    redaction,
-                    &generation,
-                    STAGED_BATCH_FILE,
-                )?;
-                let staged_bytes =
-                    database.read(|connection| raw_state(connection, &descriptor_key, budget))?;
+                let descriptor_key = staged_key(source, redaction, &generation, STAGED_BATCH_FILE);
+                let staged_bytes = raw_state(connection, &descriptor_key, budget)?;
                 let staged = staged_bytes
                     .as_ref()
                     .map(|bytes| {
@@ -796,9 +747,8 @@ pub(crate) fn prepare_gc_evidence_unit(
                     });
                 } else {
                     let predicate = format!("namespace={}", sqlite_gc::sql_string(&namespace));
-                    let (rows, complete) = database.read(|connection| {
-                        sqlite_gc::read_rows(connection, &predicate, next.cursor.as_ref(), budget)
-                    })?;
+                    let (rows, complete) =
+                        sqlite_gc::read_rows(connection, &predicate, next.cursor.as_ref(), budget)?;
                     if complete {
                         next.cursor = Some(RowCursor {
                             namespace,

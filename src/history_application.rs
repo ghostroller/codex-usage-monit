@@ -3,10 +3,14 @@
 //! Preparation owns staging, persistence and initialization. Queries accept an
 //! already prepared runtime and never collect, synchronize, initialize or flush.
 
+pub(crate) mod interactive;
+
 use crate::config::CollectConfig;
 use crate::domain::{Provenance, TaskRecord};
-use crate::history::{HistoryData, HistoryObservation, HistoryStore, SummaryBackfillAttempt};
-use crate::history_ownership::{HistoryOwnershipState, OwnershipManifestStatus};
+use crate::history::{HistoryData, HistoryObservation, ObservationBuffer, SummaryBackfillAttempt};
+use crate::history_ownership::{
+    HistoryOwnershipManifest, HistoryOwnershipState, HistoryWriterLease, OwnershipManifestStatus,
+};
 use crate::history_profile_lease::{
     HistoryProfileLeaseGuard, TryHistoryProfileLease, try_acquire_history_profile_lease,
 };
@@ -14,16 +18,17 @@ use crate::history_query::{
     HistoryQueryContext, HistorySourceSelection, HistorySourceSelector,
     SOURCE_SELECTION_UNAVAILABLE_WARNING, UnifiedHistorySnapshot,
 };
-use crate::history_runtime::{HistoryRuntime, HistoryRuntimeWriteReport};
+use crate::history_runtime::HistoryRuntime;
 use crate::perf::HistoryMetrics;
 use crate::service::{
-    TryRecorderInstanceLock, default_status_file, incompatible_recorder_for_cutover,
-    try_acquire_recorder_instance_lock,
+    RecorderInstanceLockGuard, TryRecorderInstanceLock, default_status_file,
+    incompatible_recorder_for_cutover, try_acquire_recorder_instance_lock,
 };
+use crate::session_evidence::LocalSessionDigestEvidence;
 use crate::snapshot::{CollectionResult, collect_snapshot};
-use crate::source_export::LocalSessionDigestEvidence;
 use crate::source_history::{
-    RedactionProfile, SourceHistoryRemoteActiveRef, SourceKind, SourceMetadata,
+    LocalObservationWriteReport, RedactionProfile, SourceHistoryRemoteActiveRef, SourceKind,
+    SourceMetadata,
 };
 use crate::summary_report::{
     history_view_since, retain_summary_backfill_evidence_buckets, summary_backfill_config,
@@ -41,7 +46,7 @@ pub(crate) enum ReportHistoryStore {
         profile_lease: Option<HistoryProfileLeaseGuard>,
     },
     MemoryFallback {
-        store: Box<HistoryStore>,
+        store: Box<ObservationBuffer>,
     },
 }
 
@@ -105,6 +110,111 @@ pub(crate) fn acquire_runtime_profile_lease(
     }
 }
 
+/// Proof that the recorder singleton, global service gate, and exact ownership
+/// writer are still held after the legacy recorder and service checks.
+pub(crate) struct VerifiedHistoryCutover<'a> {
+    writer: HistoryWriterLease,
+    _recorder: &'a RecorderInstanceLockGuard,
+    _service_gate: RecorderInstanceLockGuard,
+}
+
+impl VerifiedHistoryCutover<'_> {
+    pub(crate) fn writer(&self) -> &HistoryWriterLease {
+        &self.writer
+    }
+}
+
+pub(crate) fn activate_history(runtime: &HistoryRuntime) -> io::Result<HistoryOwnershipManifest> {
+    activate_history_with(runtime, || {
+        match try_acquire_recorder_instance_lock(runtime.history_root())? {
+            TryRecorderInstanceLock::Acquired(guard) => Ok(guard),
+            TryRecorderInstanceLock::Busy => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "SQLite history initialization deferred while another recorder owns this state",
+            )),
+        }
+    })
+}
+
+pub(crate) fn activate_history_with_recorder(
+    runtime: &HistoryRuntime,
+    recorder: &RecorderInstanceLockGuard,
+) -> io::Result<HistoryOwnershipManifest> {
+    activate_history_with(runtime, || Ok(recorder))
+}
+
+fn activate_history_with<G: std::borrow::Borrow<RecorderInstanceLockGuard>>(
+    runtime: &HistoryRuntime,
+    acquire_recorder: impl FnOnce() -> io::Result<G>,
+) -> io::Result<HistoryOwnershipManifest> {
+    let writer = runtime.ownership().acquire_writer_lease()?;
+    let status = runtime.activation_status()?;
+    if let OwnershipManifestStatus::Initialized(manifest) = &status
+        && manifest.is_sqlite_backend()
+        && manifest.state() == HistoryOwnershipState::V2Active
+    {
+        return Ok(manifest.clone());
+    }
+    let recorder = acquire_recorder()?;
+    let recorder = recorder.borrow();
+    recorder.validate_for_history(runtime.history_root())?;
+    if let Some(status) = incompatible_recorder_for_cutover(
+        &default_status_file(runtime.history_root()),
+        runtime.namespace(),
+        UtcTimestamp::now(),
+    )? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "SQLite history initialization deferred while legacy recorder pid {} may still be active",
+                status.pid
+            ),
+        ));
+    }
+    #[cfg(test)]
+    let root = runtime
+        .service_coordination_root_override
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(crate::service::service_coordination_root)?;
+    #[cfg(not(test))]
+    let root = crate::service::service_coordination_root()?;
+    let service_gate = match crate::service::try_acquire_service_cutover_shared_at(&root)? {
+        TryRecorderInstanceLock::Acquired(guard) => guard,
+        TryRecorderInstanceLock::Busy => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "history cutover is deferred while the current-user service registration is changing",
+            ));
+        }
+    };
+    crate::service::ensure_no_recorder_cutover_blocker_at(&root)?;
+    let observe = || {
+        crate::service::current_user_service_definition_observation()
+            .map_err(|error| io::Error::other(format!("{error:#}")))
+    };
+    #[cfg(test)]
+    let observation = runtime
+        .service_definition_observation_override
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(observe)?;
+    #[cfg(not(test))]
+    let observation = observe()?;
+    crate::service::ensure_service_definition_is_trusted_at(&root, observation)?;
+    #[cfg(test)]
+    if let Some((entered, resume)) = runtime.cutover_pause_after_blocker_check.as_ref() {
+        entered.wait();
+        resume.wait();
+    }
+    let proof = VerifiedHistoryCutover {
+        writer,
+        _recorder: recorder,
+        _service_gate: service_gate,
+    };
+    runtime.activate_prevalidated(status, &proof)
+}
+
 pub(crate) fn runtime_requires_sqlite_initialization(runtime: &HistoryRuntime) -> io::Result<bool> {
     Ok(match runtime.ownership().load_manifest()? {
         OwnershipManifestStatus::Uninitialized => true,
@@ -121,12 +231,7 @@ pub(crate) fn runtime_history_write_permitted(runtime: &HistoryRuntime) -> io::R
             if manifest.state() == HistoryOwnershipState::V2Active
                 && manifest.is_sqlite_backend() =>
         {
-            let database = runtime.source_history().sqlite_database().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "history runtime is not bound to SQLite",
-                )
-            })?;
+            let database = runtime.source_history().sqlite_database();
             crate::sqlite_history_initialization::validate_receipt(&database, &manifest)?;
             Ok(true)
         }
@@ -318,7 +423,7 @@ pub(crate) fn stage_calls() -> usize {
 }
 
 pub(crate) fn query_runtime_history(
-    runtime: &mut HistoryRuntime,
+    runtime: &HistoryRuntime,
     selection: &HistorySourceSelection,
     since: UtcTimestamp,
     context: Option<&mut HistoryQueryContext>,
@@ -330,9 +435,9 @@ pub(crate) fn query_runtime_history(
                 "history request query range changed",
             ));
         }
-        runtime.query_history_with_staged_selected(selection, context)
+        runtime.query_history_selected(selection, context)
     } else {
-        runtime.query_history_with_staged_selected(selection, &mut HistoryQueryContext::new(since))
+        runtime.load_unified_history_since_selected(selection, since)
     }
 }
 
@@ -393,7 +498,7 @@ fn report_history_store(
             )
         }
         Err(error) => {
-            let store = HistoryStore::memory_only(&config.codex_home, config.redact_content);
+            let store = ObservationBuffer::new(None, &config.codex_home, config.redact_content);
             (
                 ReportHistoryStore::MemoryFallback {
                     store: Box::new(store),
@@ -410,7 +515,7 @@ fn prepare_report_history_runtime(runtime: &mut HistoryRuntime) -> Vec<String> {
     let mut warnings = Vec::new();
     match runtime_requires_sqlite_initialization(runtime) {
         Ok(false) => {
-            if let Err(error) = runtime.refresh_active_sqlite_backend() {
+            if let Err(error) = runtime.validate_active_sqlite_receipt() {
                 warnings.push(format!(
                     "active history storage could not be verified: {error}"
                 ));
@@ -466,7 +571,7 @@ fn prepare_report_history_runtime(runtime: &mut HistoryRuntime) -> Vec<String> {
             ));
         }
         Ok(None) => {
-            if let Err(error) = runtime.ensure_v2_active() {
+            if let Err(error) = activate_history_with_recorder(runtime, &_cutover_guard) {
                 warnings.push(format!("SQLite history initialization failed: {error}"));
             }
         }
@@ -487,10 +592,10 @@ fn prepare_report_history_runtime(runtime: &mut HistoryRuntime) -> Vec<String> {
 
 pub(crate) fn apply_runtime_write_metrics(
     metrics: &mut HistoryMetrics,
-    write_result: &io::Result<Option<HistoryRuntimeWriteReport>>,
+    write_result: &io::Result<Option<LocalObservationWriteReport>>,
 ) {
     match write_result {
-        Ok(Some(HistoryRuntimeWriteReport::V2(report))) => {
+        Ok(Some(report)) => {
             metrics.shards_written = u64::try_from(
                 report
                     .account
@@ -535,14 +640,13 @@ pub(crate) fn report_history_observation(
 
 pub(crate) fn merge_runtime_history_write_result(
     history: &mut HistoryData,
-    write_result: &io::Result<Option<HistoryRuntimeWriteReport>>,
+    write_result: &io::Result<Option<LocalObservationWriteReport>>,
     operation: &str,
 ) {
-    match write_result {
-        Ok(Some(HistoryRuntimeWriteReport::V2(_))) | Ok(None) => {}
-        Err(error) => history
+    if let Err(error) = write_result {
+        history
             .warnings
-            .push(format!("{operation} failed: {error}")),
+            .push(format!("{operation} failed: {error}"));
     }
 }
 
@@ -665,7 +769,7 @@ pub(crate) fn backfill_summary_history_selected(
             history
         }
         ReportHistoryStore::MemoryFallback { store } => {
-            store.stage_full_observation(&observation);
+            store.stage(&observation);
             memory_history_for_source_selector(store.load_since_with_staged(since), source_selector)
         }
     };
@@ -750,26 +854,18 @@ pub(crate) fn history_projection_revision(
     ) {
         return Ok(None);
     }
-    let database = runtime.source_history().sqlite_database().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "history runtime is not bound to SQLite",
-        )
-    })?;
     // All SQL stamps and source policy belong to one short read snapshot.
-    // Facade reads retain their path/permission checks but share this open
-    // connection instead of opening a database for every individual stamp.
     // SQL inputs cannot change within this snapshot, so read them only once.
     // Ownership and project mappings live outside SQL: read both before and
     // after, validating the activation receipt against each manifest. Nothing
     // writes or collects while this snapshot is held, and it ends before the
     // caller's usage query, cache delivery or next observation commit.
-    database.read(|_| {
-        let Some(before) = history_projection_external_inputs(runtime)? else {
+    runtime.source_history().read_snapshot(|reader| {
+        let Some(before) = history_projection_external_inputs(runtime, reader)? else {
             return Ok(None);
         };
-        let revision = history_projection_sql_revision(runtime, selection, &before)?;
-        let Some(after) = history_projection_external_inputs(runtime)? else {
+        let revision = history_projection_sql_revision(runtime, reader, selection, &before)?;
+        let Some(after) = history_projection_external_inputs(runtime, reader)? else {
             return Ok(None);
         };
         Ok((before == after).then_some(revision))
@@ -790,6 +886,7 @@ struct HistoryProjectionExternalInputs {
 
 fn history_projection_external_inputs(
     runtime: &HistoryRuntime,
+    reader: &crate::source_history::SourceHistoryReader<'_>,
 ) -> io::Result<Option<HistoryProjectionExternalInputs>> {
     let ownership = runtime.ownership().load_manifest()?;
     if !matches!(
@@ -800,13 +897,7 @@ fn history_projection_external_inputs(
         return Ok(None);
     }
     if let OwnershipManifestStatus::Initialized(manifest) = &ownership {
-        let database = runtime.source_history().sqlite_database().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "history runtime is not bound to SQLite",
-            )
-        })?;
-        crate::sqlite_history_initialization::validate_receipt(&database, manifest)?;
+        crate::sqlite_history_initialization::validate_receipt_on(reader.connection, manifest)?;
     }
     let project_mapping_revision = match runtime.project_mapping_store().load() {
         Ok(mappings) => mappings.revision(),
@@ -821,15 +912,14 @@ fn history_projection_external_inputs(
 
 fn history_projection_sql_revision(
     runtime: &HistoryRuntime,
+    reader: &crate::source_history::SourceHistoryReader<'_>,
     selection: &HistorySourceSelection,
     external_inputs: &HistoryProjectionExternalInputs,
 ) -> io::Result<HistoryProjectionRevision> {
-    let local_observation_revision = runtime
-        .source_history()
-        .load_local_observation_projection_revision(
-            runtime.source_identity(),
-            runtime.redaction_profile(),
-        )?;
+    let local_observation_revision = reader.load_local_observation_projection_revision(
+        runtime.source_identity(),
+        runtime.redaction_profile(),
+    )?;
     #[cfg(test)]
     PROJECTION_REVISION_READ_HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().take() {
@@ -843,14 +933,11 @@ fn history_projection_sql_revision(
         RedactionProfile::Redacted => RedactionProfile::PreviewEnabled,
         RedactionProfile::PreviewEnabled => RedactionProfile::Redacted,
     };
-    let other_local_observation_revision = runtime
-        .source_history()
-        .load_local_observation_projection_revision(runtime.source_identity(), redaction)?;
-    let garbage_collection_revision = runtime
-        .source_history()
-        .load_history_gc_projection_revision()?;
-    let facts_revision = runtime.source_history().load_facts_projection_revision()?;
-    let mut metadata = runtime.source_history().list_source_metadata()?;
+    let other_local_observation_revision =
+        reader.load_local_observation_projection_revision(runtime.source_identity(), redaction)?;
+    let garbage_collection_revision = reader.load_history_gc_projection_revision()?;
+    let facts_revision = reader.load_facts_projection_revision()?;
+    let mut metadata = reader.list_source_metadata()?;
     metadata.sort_by(|left, right| left.source_id().as_str().cmp(right.source_id().as_str()));
     let selected = metadata.into_iter().filter(|source| {
         let usage_selected = match selection {
@@ -871,16 +958,14 @@ fn history_projection_sql_revision(
                     && source.aggregate_redaction_profile() == RedactionProfile::PreviewEnabled);
             let (active, publication_revision) = if remote_selected {
                 (
-                    runtime.source_history().active_remote_history_ref(
+                    reader.active_remote_history_ref(
                         source.source_id(),
                         source.aggregate_redaction_profile(),
                     )?,
-                    runtime
-                        .source_history()
-                        .load_remote_history_projection_revision(
-                            source.source_id(),
-                            source.aggregate_redaction_profile(),
-                        )?,
+                    reader.load_remote_history_projection_revision(
+                        source.source_id(),
+                        source.aggregate_redaction_profile(),
+                    )?,
                 )
             } else {
                 (None, 0)
@@ -955,7 +1040,7 @@ mod tests {
         let active = runtime.ensure_v2_active().unwrap();
         let observed_at = UtcTimestamp::parse_from_rfc3339("2026-10-03T10:00:00Z").unwrap();
         record_projection_observation(&runtime, observed_at);
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         let (revision, reads) = database.measure_io(|| {
             history_projection_revision(&runtime, &HistorySourceSelection::AllIncluded)
         });
@@ -978,12 +1063,13 @@ mod tests {
         assert_eq!(revision.sources[0].1, None);
         assert_eq!(revision.sources[0].2, 0);
         assert_eq!(reads.connection_opens, 1, "{reads:?}");
-        // One outer read, both receipt fences, and five SQL input reads.
-        // Count actual database calls so another full probe cannot hide behind
-        // the same connection; elapsed time is not part of this contract.
-        assert!(
-            reads.calls <= 8,
-            "projection revision exceeded its read budget: {reads:?}"
+        assert_eq!(
+            reads.calls, 1,
+            "both receipt fences and the stamps must use the query connection: {reads:?}"
+        );
+        assert_eq!(
+            reads.rejected_reentries, 0,
+            "the revision probe must not reenter database.read: {reads:?}"
         );
         assert_eq!(
             reads.existence_checks, 0,
@@ -1025,7 +1111,6 @@ mod tests {
             !runtime
                 .source_history()
                 .sqlite_database()
-                .unwrap()
                 .is_transaction_active()
         );
         assert!(
@@ -1104,7 +1189,6 @@ mod tests {
             !runtime
                 .source_history()
                 .sqlite_database()
-                .unwrap()
                 .is_transaction_active(),
             "the cache probe must release its read snapshot"
         );
@@ -1164,7 +1248,7 @@ mod tests {
     #[test]
     fn projection_revision_does_not_initialize_or_recreate_a_database() {
         let (_directory, mut runtime) = projection_runtime();
-        let database = runtime.source_history().sqlite_database().unwrap();
+        let database = runtime.source_history().sqlite_database();
         assert!(!database.path().exists());
         assert!(
             history_projection_revision(&runtime, &HistorySourceSelection::AllIncluded)

@@ -363,7 +363,7 @@ fn prepare_version(root: &Path, account_sid: &str) -> Result<MachineVersion> {
         !bytes.is_empty() && bytes.len() as u64 <= MAX_BINARY,
         "machine_binary_invalid: executable too large"
     );
-    let info = crate::remote_agent_manager::AgentInfo::local();
+    let info = crate::release::BuildIdentity::local();
     let sha256 = digest(&bytes);
     let versions = root.join("versions");
     security::create_directory(&versions, account_sid)?;
@@ -383,7 +383,7 @@ fn prepare_version(root: &Path, account_sid: &str) -> Result<MachineVersion> {
         Duration::from_secs(30),
         MAX_METADATA as usize,
     )?;
-    let actual: crate::remote_agent_manager::AgentInfo = serde_json::from_slice(&output.stdout)
+    let actual: crate::release::BuildIdentity = serde_json::from_slice(&output.stdout)
         .context("machine_candidate_invalid: identity is unavailable")?;
     ensure!(
         output.status.success()
@@ -728,7 +728,7 @@ fn prepare_upgrade(
     target: &MachineVersion,
     was_running: bool,
 ) -> Result<()> {
-    crate::update::ensure_not_downgrade(
+    crate::release::ensure_not_downgrade(
         &target.version,
         &target.build_id,
         &receipt.minimum_updater_version,
@@ -825,7 +825,7 @@ pub fn install(options: MachineInstallOptions, password_stdin: bool) -> Result<M
     };
     let selected = prepare_version(&root, &account_sid)?;
     if let Some(previous) = previous {
-        crate::update::ensure_not_downgrade(
+        crate::release::ensure_not_downgrade(
             &selected.version,
             &selected.build_id,
             &previous.minimum_updater_version,

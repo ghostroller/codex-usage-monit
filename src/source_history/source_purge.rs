@@ -3,7 +3,6 @@
 //! records, metadata and the claim are then removed in one transaction.
 
 use std::io;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -68,14 +67,11 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         source_id: &NodeId,
     ) -> io::Result<()> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
-            database.write(|_| {
-                store.prepare_detached_ssh_source_for_purge_unfenced(source_id)?;
+            database.write(|connection| {
+                store.prepare_purge_on(connection, source_id)?;
                 self.validate()
             })
         })
@@ -87,14 +83,11 @@ impl SourceHistoryWriter<'_, '_, '_> {
         &self,
         source_id: &NodeId,
     ) -> io::Result<SourceHistoryPurgeReport> {
-        let database = self
-            .store
-            .sqlite_database()
-            .expect("SQLite history backend");
+        let database = self.store.sqlite_database();
 
         self.fenced(|store| {
-            database.write(|_| {
-                let report = store.purge_detached_ssh_source_unfenced(source_id)?;
+            database.write(|connection| {
+                let report = store.purge_on(connection, source_id)?;
                 self.validate()?;
                 Ok(report)
             })
@@ -107,7 +100,7 @@ impl SourceHistoryStore {
     /// claimed before a crash. Callers that mutate the allowlist must hold the
     /// remotes config lock before entering this source lock.
     pub(crate) fn ensure_source_not_pending_purge(&self, source_id: &NodeId) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
         if !database.exists()? {
             return Ok(());
@@ -123,54 +116,56 @@ impl SourceHistoryStore {
         })
     }
 
-    fn prepare_detached_ssh_source_for_purge_unfenced(&self, source_id: &NodeId) -> io::Result<()> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+    fn prepare_purge_on(
+        &self,
+        connection: &rusqlite::Connection,
+        source_id: &NodeId,
+    ) -> io::Result<()> {
+        let database = self.sqlite_database();
 
-        database.write(|connection| {
-            let marker = sqlite_purge_marker(self, &database, connection, source_id)?;
-            require_sqlite_purge_eligible(self, source_id, marker.is_some())?;
-            if marker.is_none() {
-                let key = database.namespace(
-                    &self
-                        .source_directory(source_id)
-                        .join(SOURCE_PURGE_MARKER_FILE),
-                )?;
-                database::set_state(
-                    connection,
-                    &key,
-                    &SourcePurgeMarker::ssh(self.profile_id.clone(), source_id.clone()),
-                )?;
-            }
-            Ok(())
-        })
+        let marker = sqlite_purge_marker(self, &database, connection, source_id)?;
+        require_sqlite_purge_eligible(self, connection, source_id, marker.is_some())?;
+        if marker.is_none() {
+            let key = database.namespace(
+                &self
+                    .source_directory(source_id)
+                    .join(SOURCE_PURGE_MARKER_FILE),
+            )?;
+            database::set_state(
+                connection,
+                &key,
+                &SourcePurgeMarker::ssh(self.profile_id.clone(), source_id.clone()),
+            )?;
+        }
+        Ok(())
     }
 
-    fn purge_detached_ssh_source_unfenced(
+    fn purge_on(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
     ) -> io::Result<SourceHistoryPurgeReport> {
-        let database = self.sqlite_database().expect("SQLite history backend");
+        let database = self.sqlite_database();
 
-        database.write(|connection| {
-            // A pre-existing claim is validated even though the source
-            // subtree and claim can now be removed in one transaction.
-            let marker = sqlite_purge_marker(self, &database, connection, source_id)?;
-            require_sqlite_purge_eligible(self, source_id, marker.is_some())?;
-            let namespace = database.namespace(&self.source_directory(source_id))?;
-            delete_sqlite_namespace_tree(connection, &namespace)?;
-            Ok(SourceHistoryPurgeReport {
-                resumed_claim: marker.is_some(),
-            })
+        // A pre-existing claim is validated even though the source
+        // subtree and claim can now be removed in one transaction.
+        let marker = sqlite_purge_marker(self, &database, connection, source_id)?;
+        require_sqlite_purge_eligible(self, connection, source_id, marker.is_some())?;
+        let namespace = database.namespace(&self.source_directory(source_id))?;
+        delete_sqlite_namespace_tree(connection, &namespace)?;
+        Ok(SourceHistoryPurgeReport {
+            resumed_claim: marker.is_some(),
         })
     }
 }
 
 fn require_sqlite_purge_eligible(
     store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     source_id: &NodeId,
     claimed: bool,
 ) -> io::Result<()> {
-    let metadata = match store.load_source_metadata(source_id) {
+    let metadata = match store.sqlite_source_metadata(connection, source_id, None) {
         Ok(metadata) => metadata,
         // A validated SQL claim can outlive its source metadata. The
         // irreversible SSH claim still authorizes finishing its removal.
@@ -238,23 +233,18 @@ pub(super) fn delete_sqlite_namespace_tree(
 
 pub(super) fn reject_source_metadata_update_during_purge(
     store: &SourceHistoryStore,
-    _directory: &Path,
+    connection: &rusqlite::Connection,
     source_id: &NodeId,
 ) -> io::Result<()> {
-    let database = store.sqlite_database().expect("SQLite history backend");
+    let database = store.sqlite_database();
 
-    if !database.exists()? {
-        return Ok(());
+    if sqlite_purge_marker(store, &database, connection, source_id)?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "source metadata cannot change while an irreversible purge is pending",
+        ));
     }
-    database.read(|connection| {
-        if sqlite_purge_marker(store, &database, connection, source_id)?.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "source metadata cannot change while an irreversible purge is pending",
-            ));
-        }
-        Ok(())
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -286,7 +276,8 @@ mod tests {
         let (_directory, store, remote) = fixture();
         save_source(&store, &remote, SourceKind::Ssh, false);
         let error = store
-            .purge_detached_ssh_source_unfenced(&remote)
+            .sqlite_database()
+            .write(|connection| store.purge_on(connection, &remote))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(store.load_source_metadata(&remote).is_ok());
@@ -294,7 +285,8 @@ mod tests {
         let local: NodeId = OTHER.parse().unwrap();
         save_source(&store, &local, SourceKind::Local, true);
         let error = store
-            .purge_detached_ssh_source_unfenced(&local)
+            .sqlite_database()
+            .write(|connection| store.purge_on(connection, &local))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(store.load_source_metadata(&local).is_ok());
@@ -306,7 +298,8 @@ mod tests {
         save_source(&store, &remote, SourceKind::Ssh, true);
 
         store
-            .prepare_detached_ssh_source_for_purge_unfenced(&remote)
+            .sqlite_database()
+            .write(|connection| store.prepare_purge_on(connection, &remote))
             .unwrap();
         assert!(store.ensure_source_not_pending_purge(&remote).is_err());
         let error = store
@@ -318,7 +311,10 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(store.load_source_metadata(&remote).unwrap().detached());
 
-        store.purge_detached_ssh_source_unfenced(&remote).unwrap();
+        store
+            .sqlite_database()
+            .write(|connection| store.purge_on(connection, &remote))
+            .unwrap();
         assert_eq!(
             store.load_source_metadata(&remote).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -328,14 +324,12 @@ mod tests {
     #[test]
     fn sqlite_purge_claim_survives_restart_and_removal_is_atomic_and_source_scoped() {
         let (_directory, legacy, remote) = fixture();
-        let store = SourceHistoryStore::new_sqlite(
-            legacy.state_root().to_owned(),
-            legacy.profile_id().clone(),
-        );
+        let store =
+            SourceHistoryStore::new(legacy.state_root().to_owned(), legacy.profile_id().clone());
         let other: NodeId = OTHER.parse().unwrap();
         save_source(&store, &remote, SourceKind::Ssh, true);
         save_source(&store, &other, SourceKind::Ssh, true);
-        let database = store.sqlite_database().unwrap();
+        let database = store.sqlite_database();
         let removed = database
             .namespace(
                 &store
@@ -355,12 +349,11 @@ mod tests {
             })
             .unwrap();
         store
-            .prepare_detached_ssh_source_for_purge_unfenced(&remote)
+            .sqlite_database()
+            .write(|connection| store.prepare_purge_on(connection, &remote))
             .unwrap();
-        let restarted = SourceHistoryStore::new_sqlite(
-            store.state_root().to_owned(),
-            store.profile_id().clone(),
-        );
+        let restarted =
+            SourceHistoryStore::new(store.state_root().to_owned(), store.profile_id().clone());
         assert_eq!(
             restarted
                 .ensure_source_not_pending_purge(&remote)
@@ -379,8 +372,8 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         let error = database
-            .write(|_| {
-                restarted.purge_detached_ssh_source_unfenced(&remote)?;
+            .write(|connection| {
+                restarted.purge_on(connection, &remote)?;
                 Err::<(), _>(io::Error::other("interrupt before purge commit"))
             })
             .unwrap_err();
@@ -388,7 +381,8 @@ mod tests {
         assert!(restarted.load_source_metadata(&remote).unwrap().detached());
         assert!(restarted.ensure_source_not_pending_purge(&remote).is_err());
         restarted
-            .purge_detached_ssh_source_unfenced(&remote)
+            .sqlite_database()
+            .write(|connection| restarted.purge_on(connection, &remote))
             .unwrap();
         assert_eq!(
             restarted.load_source_metadata(&remote).unwrap_err().kind(),

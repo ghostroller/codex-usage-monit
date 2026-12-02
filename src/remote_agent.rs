@@ -662,14 +662,14 @@ mod tests {
             &collection.dataset.tasks,
             publication.observation(),
         );
-        let evidence = crate::source_export::materialize_local_session_digest_evidence(
+        let evidence = crate::session_evidence::materialize_local_session_digest_evidence(
             &collection.dataset.calls,
             &observation.half_hour_buckets,
             observed_at,
             true,
         )
         .unwrap();
-        crate::source_export::finalize_local_session_digests(identity, &evidence, &observation)
+        crate::session_evidence::finalize_local_session_digests(identity, &evidence, &observation)
             .unwrap()
             .into_iter()
             .filter(|digest| {

@@ -296,8 +296,7 @@ fn semantic_frames_cover_full_compact_and_diagnostic_layouts() {
         diagnostics.frame().snapshot_text()
     );
 
-    let mut settings = TuiHarness::from_fixture("normal", 80, 24, Theme::Dark);
-    settings.key(KeyCode::Char('4'));
+    let settings = TuiHarness::with_empty_settings(80, 24, Theme::Dark);
     insta::assert_snapshot!("tui_settings_dark_80x24", settings.frame().snapshot_text());
 
     for (name, width, height, theme) in [
@@ -2935,8 +2934,7 @@ fn svg_gallery_is_generated_from_the_same_semantic_frames() {
         ("version-info-dark-120x40", 120, 40, Theme::Dark),
         ("version-info-light-60x24", 60, 24, Theme::Light),
     ] {
-        let mut version = TuiHarness::from_fixture("normal", width, height, theme);
-        version.key(KeyCode::Char('4'));
+        let mut version = TuiHarness::with_empty_settings(width, height, theme);
         version.key(KeyCode::Char('?'));
         scenarios.push((name, version));
     }

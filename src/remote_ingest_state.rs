@@ -455,7 +455,7 @@ pub(crate) fn queue_remote_preview_ingest_retirement(
     source_id: &NodeId,
     writer: &SourceHistoryWriter<'_, '_, '_>,
 ) -> io::Result<RemoteIngestProfileRetirementStatus> {
-    let db = history_database(history_store)?;
+    let db = history_store.sqlite_database();
     validate_ingest_retirement_writer(history_store, writer)?;
     db.write_nowait(|connection| {
         let prefix = sqlite_ingest_source_prefix(
@@ -488,9 +488,8 @@ pub(crate) fn queue_remote_preview_ingest_retirement(
 }
 
 /// Makes one bounded, crash-recoverable cleanup pass over a queued preview
-/// ingest namespace. Metadata is checked under its stable source lock, and the
-/// caller's exact config fence plus this function's writer authority keep that
-/// decision stable while the preview ingest lock is held. A still-visible
+/// ingest namespace. Its SQL write transaction checks source metadata under
+/// the caller's exact config fence and this function's writer authority. A still-visible
 /// PreviewEnabled source is never touched even if a marker was published
 /// immediately before a process crash.
 pub(crate) fn retry_remote_preview_ingest_retirement(
@@ -498,10 +497,10 @@ pub(crate) fn retry_remote_preview_ingest_retirement(
     source_id: &NodeId,
     writer: &SourceHistoryWriter<'_, '_, '_>,
 ) -> io::Result<RemoteIngestProfileRetirementStatus> {
-    let db = history_database(history_store)?;
+    let db = history_store.sqlite_database();
     validate_ingest_retirement_writer(history_store, writer)?;
     db.write_nowait(|connection| {
-        let metadata = history_store.load_source_metadata(source_id)?;
+        let metadata = history_store.sqlite_source_metadata(connection, source_id, None)?;
         if metadata.kind() != crate::source_history::SourceKind::Ssh {
             return Err(invalid_data(
                 "remote SQL ingest retirement requires an SSH source",
@@ -550,7 +549,7 @@ pub(crate) fn purge_remote_ingest_state_for_source(
     source_id: &NodeId,
     writer: &SourceHistoryWriter<'_, '_, '_>,
 ) -> io::Result<RemoteIngestSourcePurgeReport> {
-    let db = history_database(history_store)?;
+    let db = history_store.sqlite_database();
     writer.validate_store_binding(history_store)?;
     db.write_nowait(|connection| {
         let mut report = RemoteIngestSourcePurgeReport::default();
@@ -667,7 +666,7 @@ impl RemoteDeltaIngestStateStore {
     }
 
     fn load_or_create_state(&self) -> io::Result<StoredRemoteDeltaIngestState> {
-        let db = history_database(&self.history_store)?;
+        let db = self.history_store.sqlite_database();
         if db.exists()? {
             let ready = db.read(|connection| {
                 let state: Option<StoredRemoteDeltaIngestState> =
@@ -736,9 +735,7 @@ impl RemoteDeltaIngestStateStore {
         })
     }
 
-    fn write_state(&self, state: &StoredRemoteDeltaIngestState) -> io::Result<()> {
-        let db = history_database(&self.history_store)?;
-        self.validate_namespace()?;
+    fn encode_state(&self, state: &StoredRemoteDeltaIngestState) -> io::Result<Vec<u8>> {
         state.validate(&self.binding)?;
         let encoded = serde_json::to_vec(state).map_err(|error| invalid_data(error.to_string()))?;
         if encoded.len() as u64 > MAX_INGEST_STATE_BYTES {
@@ -746,7 +743,7 @@ impl RemoteDeltaIngestStateStore {
                 "remote SQL ingest state exceeds its size bound",
             ));
         }
-        db.write(|connection| database::set_state(connection, &self.sqlite_state_key(), state))
+        Ok(encoded)
     }
 }
 
@@ -898,31 +895,6 @@ impl RemoteDeltaIngestSession<'_> {
                 "cannot start bootstrap while a page prepared page is pending",
             ));
         }
-        let active_ref = self.store.history_store.active_remote_history_ref(
-            &self.store.binding.source.node_id,
-            self.store.binding.redaction_profile,
-        )?;
-        let expected_active = active_ref
-            .as_ref()
-            .map(stored_active_ref_from_history)
-            .transpose()?;
-        if let Some(active) = &self.state.active {
-            let expected_active = expected_active.as_ref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "ingest active generation has no matching history manifest",
-                )
-            })?;
-            if expected_active.generation != active.generation
-                || expected_active.source != self.store.binding.source
-                || expected_active.revisions != self.store.binding.revisions
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "ingest active generation does not match the history manifest binding",
-                ));
-            }
-        }
         let retired_staging = self
             .state
             .bootstrap
@@ -931,24 +903,59 @@ impl RemoteDeltaIngestSession<'_> {
         let generation = RemoteHistoryGenerationId::generate()?;
         let history_generation = source_history_generation(&generation)?;
         let history_binding = source_history_binding(&self.store.binding)?;
-        writer.ensure_remote_history_generation(
-            &self.store.binding.source.node_id,
-            self.store.binding.redaction_profile,
-            &history_generation,
-            &history_binding,
-        )?;
-        let mut next = self.state.clone();
-        next.bootstrap = Some(StoredBootstrap {
-            generation: generation.clone(),
-            expected_active,
-            exact_range: None,
-            cursor: None,
-            ready_to_activate: false,
-        });
-        if let Some(retired) = &retired_staging {
-            queue_retired_generation(&mut next, retired);
-        }
-        self.publish(next)?;
+        let store = &self.store.history_store;
+        let next = store.sqlite_database().write(|connection| {
+            let active_ref = store.active_remote_history_ref_on(
+                connection,
+                &self.store.binding.source.node_id,
+                self.store.binding.redaction_profile,
+            )?;
+            let expected_active = active_ref
+                .as_ref()
+                .map(stored_active_ref_from_history)
+                .transpose()?;
+            if let Some(active) = &self.state.active {
+                let expected_active = expected_active.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "ingest active generation has no matching history manifest",
+                    )
+                })?;
+                if expected_active.generation != active.generation
+                    || expected_active.source != self.store.binding.source
+                    || expected_active.revisions != self.store.binding.revisions
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "ingest active generation does not match the history manifest binding",
+                    ));
+                }
+            }
+            store.ensure_remote_history_generation_on(
+                connection,
+                &self.store.binding.source.node_id,
+                self.store.binding.redaction_profile,
+                &history_generation,
+                &history_binding,
+            )?;
+            let mut next = self.state.clone();
+            next.bootstrap = Some(StoredBootstrap {
+                generation: generation.clone(),
+                expected_active,
+                exact_range: None,
+                cursor: None,
+                ready_to_activate: false,
+            });
+            if let Some(retired) = &retired_staging {
+                queue_retired_generation(&mut next, retired);
+            }
+            let encoded = self.store.encode_state(&next)?;
+            database::set_encoded_state(connection, &self.store.sqlite_state_key(), &encoded)?;
+            self.validate_fence()?;
+            writer.validate()?;
+            Ok(next)
+        })?;
+        self.state = next;
         if let Some(retired) = &retired_staging {
             let _ = cleanup_retired_generation_after_commit(self, writer, retired);
         }
@@ -1023,8 +1030,10 @@ impl RemoteDeltaIngestSession<'_> {
     /// Advances the cursor inside the page transaction after applying all records.
     /// Bootstrap pages advance only staging state; the final page transitions
     /// to `activation_required` while the old active generation remains intact.
-    fn mark_page_applied(&mut self, id: &PreparedRemoteDeltaPageId) -> io::Result<()> {
-        self.validate_fence()?;
+    fn state_after_page(
+        &self,
+        id: &PreparedRemoteDeltaPageId,
+    ) -> io::Result<StoredRemoteDeltaIngestState> {
         let pending = self
             .state
             .pending
@@ -1069,7 +1078,7 @@ impl RemoteDeltaIngestSession<'_> {
             }
         }
         next.pending = None;
-        self.publish(next)
+        Ok(next)
     }
 
     pub fn bootstrap_activation_required(&self) -> io::Result<Option<RemoteBootstrapActivation>> {
@@ -1085,12 +1094,10 @@ impl RemoteDeltaIngestSession<'_> {
         }))
     }
 
-    /// Commits bootstrap state inside the same transaction as generation selection.
-    fn commit_bootstrap_activation(
-        &mut self,
+    fn state_after_bootstrap_activation(
+        &self,
         activation: &RemoteBootstrapActivation,
-    ) -> io::Result<()> {
-        self.validate_fence()?;
+    ) -> io::Result<StoredRemoteDeltaIngestState> {
         if self.state.pending.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -1120,7 +1127,7 @@ impl RemoteDeltaIngestSession<'_> {
             queue_retired_generation(&mut next, &expected_active.generation);
         }
         next.bootstrap = None;
-        self.publish(next)
+        Ok(next)
     }
 
     fn prepare_target(&self, request: &DeltaRequest) -> io::Result<RemoteDeltaApplyTarget> {
@@ -1175,14 +1182,6 @@ impl RemoteDeltaIngestSession<'_> {
         ))
     }
 
-    fn publish(&mut self, next: StoredRemoteDeltaIngestState) -> io::Result<()> {
-        self.validate_fence()?;
-        self.store.write_state(&next)?;
-        self.validate_fence()?;
-        self.state = next;
-        Ok(())
-    }
-
     fn validate_history_writer(&self, writer: &SourceHistoryWriter<'_, '_, '_>) -> io::Result<()> {
         self.validate_fence()?;
         writer.validate_store_binding(&self.store.history_store)?;
@@ -1218,7 +1217,7 @@ impl RemoteDeltaIngestSession<'_> {
     fn protected_history_generations(
         &self,
     ) -> io::Result<BTreeSet<SourceHistoryRemoteGenerationId>> {
-        let db = history_database(&self.store.history_store)?;
+        let db = self.store.history_store.sqlite_database();
         db.read(|connection| {
             let states = database::states::<StoredRemoteDeltaIngestState>(
                 connection,
@@ -1262,12 +1261,11 @@ impl RemoteDeltaIngestSession<'_> {
 /// pages both verify the selected generation before updating source-owned rows.
 fn apply_remote_delta_records(
     session: &RemoteDeltaIngestSession<'_>,
-    writer: &SourceHistoryWriter<'_, '_, '_>,
+    connection: &rusqlite::Connection,
     page: &PreparedRemoteDeltaPage,
     activated_at: UtcTimestamp,
 ) -> io::Result<()> {
-    session.validate_history_writer(writer)?;
-    session.validate_pending_page(page)?;
+    let store = &session.store.history_store;
     let source_id = &session.store.binding.source.node_id;
     let redaction_profile = session.store.binding.redaction_profile;
     let binding = source_history_binding(&session.store.binding)?;
@@ -1279,7 +1277,8 @@ fn apply_remote_delta_records(
                 source_history_generation(expected_generation)?,
                 binding.clone(),
             )?;
-            writer.apply_remote_history_active_page(
+            store.apply_remote_history_active_page_on(
+                connection,
                 source_id,
                 redaction_profile,
                 &expected_active,
@@ -1300,10 +1299,7 @@ fn apply_remote_delta_records(
                 .and_then(|bootstrap| bootstrap.expected_active.as_ref())
                 .map(source_history_active_ref)
                 .transpose()?;
-            if session
-                .store
-                .history_store
-                .active_remote_history_ref(source_id, redaction_profile)?
+            if store.active_remote_history_ref_on(connection, source_id, redaction_profile)?
                 != expected
             {
                 return Err(io::Error::new(
@@ -1312,13 +1308,15 @@ fn apply_remote_delta_records(
                 ));
             }
             let generation = source_history_generation(generation)?;
-            writer.ensure_remote_history_generation(
+            store.ensure_remote_history_generation_on(
+                connection,
                 source_id,
                 redaction_profile,
                 &generation,
                 &binding,
             )?;
-            writer.apply_remote_history_generation_page(
+            store.apply_remote_history_generation_page_on(
+                connection,
                 source_id,
                 redaction_profile,
                 &generation,
@@ -1334,11 +1332,8 @@ fn apply_remote_delta_records(
 
 fn apply_remote_live_state(
     session: &RemoteDeltaIngestSession<'_>,
-    writer: &SourceHistoryWriter<'_, '_, '_>,
-    page: &PreparedRemoteDeltaPage,
+    connection: &rusqlite::Connection,
 ) -> io::Result<()> {
-    session.validate_history_writer(writer)?;
-    session.validate_pending_page(page)?;
     let pending = session
         .state
         .pending
@@ -1383,7 +1378,8 @@ fn apply_remote_live_state(
     live_partial_reasons.sort();
     live_partial_reasons.dedup();
     let live_complete = live_partial_reasons.is_empty() && warning_codes.is_empty();
-    writer.record_remote_live_state(
+    session.store.history_store.record_remote_live_state_on(
+        connection,
         &session.store.binding.source,
         &session.store.binding.revisions,
         session.store.binding.redaction_profile,
@@ -1407,27 +1403,22 @@ pub fn apply_and_commit_remote_delta_page(
     page: &PreparedRemoteDeltaPage,
     activated_at: UtcTimestamp,
 ) -> io::Result<RemoteDeltaCommitReport> {
-    let db = history_database(&session.store.history_store)?;
-    let previous = session.state.clone();
-    let result = db.write_nowait(|_| {
-        apply_and_commit_remote_delta_page_inner(session, writer, page, activated_at)
-    });
-    if result.is_err() {
-        session.state = previous;
-    }
-    result
-}
-
-fn apply_and_commit_remote_delta_page_inner(
-    session: &mut RemoteDeltaIngestSession<'_>,
-    writer: &SourceHistoryWriter<'_, '_, '_>,
-    page: &PreparedRemoteDeltaPage,
-    activated_at: UtcTimestamp,
-) -> io::Result<RemoteDeltaCommitReport> {
-    apply_remote_delta_records(session, writer, page, activated_at)?;
-    apply_remote_live_state(session, writer, page)?;
-    session.mark_page_applied(&page.id)?;
-    writer.validate()?;
+    session.validate_history_writer(writer)?;
+    session.validate_pending_page(page)?;
+    let next = session.state_after_page(&page.id)?;
+    let encoded = session.store.encode_state(&next)?;
+    session
+        .store
+        .history_store
+        .sqlite_database()
+        .write_nowait(|connection| {
+            apply_remote_delta_records(session, connection, page, activated_at)?;
+            apply_remote_live_state(session, connection)?;
+            database::set_encoded_state(connection, &session.store.sqlite_state_key(), &encoded)?;
+            session.validate_fence()?;
+            writer.validate()
+        })?;
+    session.state = next;
     Ok(RemoteDeltaCommitReport {
         cleanup: RemoteGenerationCleanup::NotRequired,
     })
@@ -1436,21 +1427,6 @@ fn apply_and_commit_remote_delta_page_inner(
 /// Atomically selects a fully applied bootstrap and commits its ingest cursor.
 /// On failure, both SQL changes and the session's state are rolled back.
 pub fn activate_remote_delta_bootstrap(
-    session: &mut RemoteDeltaIngestSession<'_>,
-    writer: &SourceHistoryWriter<'_, '_, '_>,
-    activated_at: UtcTimestamp,
-) -> io::Result<Option<RemoteBootstrapActivationReport>> {
-    let db = history_database(&session.store.history_store)?;
-    let previous = session.state.clone();
-    let result =
-        db.write_nowait(|_| activate_remote_delta_bootstrap_inner(session, writer, activated_at));
-    if result.is_err() {
-        session.state = previous;
-    }
-    result
-}
-
-fn activate_remote_delta_bootstrap_inner(
     session: &mut RemoteDeltaIngestSession<'_>,
     writer: &SourceHistoryWriter<'_, '_, '_>,
     activated_at: UtcTimestamp,
@@ -1468,15 +1444,24 @@ fn activate_remote_delta_bootstrap_inner(
         .and_then(|bootstrap| bootstrap.expected_active.as_ref())
         .map(source_history_active_ref)
         .transpose()?;
-    writer.activate_remote_history_generation(
-        &session.store.binding.source.node_id,
-        session.store.binding.redaction_profile,
-        expected_active.as_ref(),
-        &generation,
-        &candidate_binding,
-        activated_at,
-    )?;
-    session.commit_bootstrap_activation(&activation)?;
+    let next = session.state_after_bootstrap_activation(&activation)?;
+    let encoded = session.store.encode_state(&next)?;
+    let store = &session.store.history_store;
+    store.sqlite_database().write_nowait(|connection| {
+        store.activate_remote_history_generation_on(
+            connection,
+            &session.store.binding.source.node_id,
+            session.store.binding.redaction_profile,
+            expected_active.as_ref(),
+            &generation,
+            &candidate_binding,
+            activated_at,
+        )?;
+        database::set_encoded_state(connection, &session.store.sqlite_state_key(), &encoded)?;
+        session.validate_fence()?;
+        writer.validate()
+    })?;
+    session.state = next;
     let cleanup =
         expected_active
             .as_ref()
@@ -1489,7 +1474,6 @@ fn activate_remote_delta_bootstrap_inner(
                     cleanup_retired_generation_after_commit(session, writer, &retired)
                 }
             });
-    writer.validate()?;
     Ok(Some(RemoteBootstrapActivationReport {
         activation,
         cleanup,
@@ -1509,35 +1493,51 @@ fn cleanup_retired_generation_after_commit(
     {
         return RemoteGenerationCleanup::NotRequired;
     }
-    let attempt = (|| {
+    let attempt: io::Result<_> = (|| {
         session.validate_history_writer(writer)?;
         let protected = session.protected_history_generations()?;
-        writer.garbage_collect_remote_history_generation(
-            &session.store.binding.source.node_id,
-            session.store.binding.redaction_profile,
-            &source_history_generation(candidate)?,
-            &protected,
-        )
-    })();
-    match attempt {
-        Ok(outcome) => {
-            if matches!(
+        let store = &session.store.history_store;
+        let generation = source_history_generation(candidate)?;
+        let (outcome, retired) = store.sqlite_database().write(|connection| {
+            let outcome = store.garbage_collect_remote_history_generation_on(
+                connection,
+                &session.store.binding.source.node_id,
+                session.store.binding.redaction_profile,
+                &generation,
+                &protected,
+            )?;
+            let retired = matches!(
                 outcome,
                 RemoteHistoryGenerationGcOutcome::Deleted
                     | RemoteHistoryGenerationGcOutcome::NotFound
-            ) {
-                let mut next = session.state.clone();
-                next.retired_generations
-                    .retain(|generation| generation != candidate);
-                if let Err(error) = session.publish(next) {
-                    return RemoteGenerationCleanup::Deferred {
-                        error_kind: error.kind(),
-                        message: error.to_string(),
-                    };
-                }
+            );
+            if retired {
+                // A prepared page exists only in this session until it is applied.
+                // Remove the retirement from the durable cursor without publishing that page.
+                let key = session.store.sqlite_state_key();
+                let mut durable: StoredRemoteDeltaIngestState = database::state(connection, &key)?
+                    .ok_or_else(|| {
+                        invalid_data("remote ingest state disappeared before cleanup")
+                    })?;
+                durable.validate(&session.store.binding)?;
+                durable.retired_generations.retain(|item| item != candidate);
+                let encoded = session.store.encode_state(&durable)?;
+                database::set_encoded_state(connection, &key, &encoded)?;
             }
-            RemoteGenerationCleanup::Completed(outcome)
+            session.validate_fence()?;
+            writer.validate()?;
+            Ok((outcome, retired))
+        })?;
+        if retired {
+            session
+                .state
+                .retired_generations
+                .retain(|item| item != candidate);
         }
+        Ok(outcome)
+    })();
+    match attempt {
+        Ok(outcome) => RemoteGenerationCleanup::Completed(outcome),
         Err(error) => RemoteGenerationCleanup::Deferred {
             error_kind: error.kind(),
             message: error.to_string(),
@@ -1583,7 +1583,7 @@ pub fn sweep_unreferenced_remote_history_generations(
 /// complete, source-wide scan of every durable ingest binding.
 ///
 /// The writer is supplied before this function acquires the source ingest
-/// lock, enforcing the global writer -> ingest -> remote-history lock order.
+/// lock. SQL cleanup proceeds under both guards.
 /// Any unknown namespace, unreadable anchor/state, or protected reference
 /// fails closed before the history GC primitive is entered.
 pub fn garbage_collect_retired_remote_history_generation(
@@ -2489,15 +2489,6 @@ fn configure_private_open(options: &mut OpenOptions, _directory: bool) {
     }
 }
 
-fn history_database(store: &SourceHistoryStore) -> io::Result<database::HistoryDatabase> {
-    store.sqlite_database().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "central remote ingestion requires SQLite history",
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
@@ -2872,11 +2863,32 @@ mod tests {
                 .prepare_page(&req, &response, response.observed_at)
                 .unwrap();
             let previous = session.state.clone();
-            let database = history.sqlite_database().unwrap();
-            database.write(|connection| {
-                connection.execute_batch("CREATE TRIGGER fail_sqlite_live_publication BEFORE INSERT ON history_state WHEN NEW.state_key LIKE '%/remote-live.json' BEGIN SELECT RAISE(ABORT, 'injected live publication failure'); END;").map_err(io::Error::other)?;
-            let error = apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 1)).unwrap_err();
-            assert!(error.to_string().contains("injected live publication failure"));
+            let database = history.sqlite_database();
+            let live_key = database
+                .namespace(
+                    &history
+                        .source_directory(&binding.source.node_id)
+                        .join(binding.redaction_profile.directory_name())
+                        .join("remote-live.json"),
+                )
+                .unwrap();
+            database
+                .write(|connection| database::set_state(connection, &live_key, &false))
+                .unwrap();
+            let error =
+                apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 1))
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                error.to_string().contains("StoredRemoteLiveSnapshot"),
+                "{error}"
+            );
+            database
+                .write(|connection| {
+                    assert_eq!(database::state::<bool>(connection, &live_key)?, Some(false));
+                    database::delete_state(connection, &live_key)
+                })
+                .unwrap();
             assert_eq!(session.state, previous);
             assert_eq!(session.pending_page().unwrap(), Some(page.clone()));
             assert!(session.bootstrap_activation_required().unwrap().is_none());
@@ -2895,13 +2907,15 @@ mod tests {
                     .unwrap(),
                 0
             );
-                connection.execute_batch("DROP TRIGGER fail_sqlite_live_publication").map_err(io::Error::other)?;
-                Ok(())
-            }).unwrap();
-            apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 1)).unwrap();
-            activate_remote_delta_bootstrap(&mut session, writer, at(30, 4, 1))
-                .unwrap()
-                .unwrap();
+            let (page_result, io) = database.measure_io(|| {
+                apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 1))
+            });
+            page_result.unwrap();
+            assert_eq!((io.connection_opens, io.write_connection_opens), (0, 1));
+            let (activation, io) = database
+                .measure_io(|| activate_remote_delta_bootstrap(&mut session, writer, at(30, 4, 1)));
+            activation.unwrap().unwrap();
+            assert_eq!((io.connection_opens, io.write_connection_opens), (0, 1));
             assert_eq!(loaded_bucket_totals(history, &binding), vec![u64::MAX]);
             assert_eq!(
                 session
@@ -2973,7 +2987,7 @@ mod tests {
                 .active_remote_history_ref(&binding.source.node_id, binding.redaction_profile)
                 .unwrap()
                 .unwrap();
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             let stream = database
                 .read(|connection| {
                     connection
@@ -3007,13 +3021,16 @@ mod tests {
                         response.observed_at,
                     )
                     .unwrap();
-                apply_and_commit_remote_delta_page(
-                    &mut session,
-                    writer,
-                    &page,
-                    at(30, 4, sequence as u32),
-                )
-                .unwrap();
+                let (result, io) = database.measure_io(|| {
+                    apply_and_commit_remote_delta_page(
+                        &mut session,
+                        writer,
+                        &page,
+                        at(30, 4, sequence as u32),
+                    )
+                });
+                result.unwrap();
+                assert_eq!((io.connection_opens, io.write_connection_opens), (0, 1));
                 assert_eq!(loaded_bucket_totals(history, &binding), vec![sequence * 31]);
                 assert_eq!(
                     database
@@ -3111,8 +3128,8 @@ mod tests {
                 .unwrap();
                 assert_eq!(first.namespaces_removed, 1);
                 assert!(source_namespace.is_dir());
-                history_database(history)
-                    .unwrap()
+                history
+                    .sqlite_database()
                     .read(|connection| {
                         assert!(
                             database::state::<StoredRemoteDeltaIngestState>(
@@ -3293,7 +3310,7 @@ mod tests {
                     .unwrap();
                 drop(unchanged);
 
-                let database = history_database(history).unwrap();
+                let database = history.sqlite_database();
                 let live_key = database
                     .namespace(
                         &history
@@ -3531,30 +3548,101 @@ mod tests {
                     .bootstrap_activation_required()
                     .unwrap()
                     .unwrap();
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
+                let revision_key = db
+                    .namespace(
+                        &history
+                            .source_directory(&binding.source.node_id)
+                            .join(binding.redaction_profile.directory_name())
+                            .join("remote-publication-revision.json"),
+                    )
+                    .unwrap();
+                let revision = db
+                    .write(|connection| {
+                        let revision = database::state::<u64>(connection, &revision_key)?.unwrap();
+                        database::set_state(connection, &revision_key, &u64::MAX)?;
+                        Ok(revision)
+                    })
+                    .unwrap();
+                let error =
+                    activate_remote_delta_bootstrap(&mut replacement_second, writer, at(30, 4, 4))
+                        .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("remote publication revision overflow")
+                );
+                assert_eq!(loaded_bucket_totals(history, &binding), vec![10, 20]);
+                assert!(replacement_second.status().activation_required);
+                // A malformed, unrelated generation is encountered only by the post-activation sweep.
+                let extra =
+                    source_history_generation(&RemoteHistoryGenerationId::generate().unwrap())
+                        .unwrap();
+                let extra_key = db
+                    .namespace(
+                        &history
+                            .source_remote_history_generation_directory(
+                                &binding.source.node_id,
+                                binding.redaction_profile,
+                                &extra,
+                            )
+                            .join("generation.json"),
+                    )
+                    .unwrap();
                 db.write(|connection| {
-                    let key = ingest.sqlite_state_key();
-                    connection.execute_batch(&format!("CREATE TRIGGER fail_ingest_activation BEFORE INSERT ON history_state WHEN NEW.state_key = '{key}' BEGIN SELECT RAISE(ABORT, 'injected ingest activation failure'); END;")).map_err(io::Error::other)?;
-                    let error = activate_remote_delta_bootstrap(&mut replacement_second, writer, at(30, 4, 4)).unwrap_err();
-                    assert!(error.to_string().contains("injected ingest activation failure"));
-                    assert_eq!(loaded_bucket_totals(history, &binding), vec![10, 20]);
-                    assert!(replacement_second.status().activation_required);
-                    connection.execute_batch("DROP TRIGGER fail_ingest_activation").map_err(io::Error::other)?;
-                    Ok(())
-                }).unwrap();
+                    database::set_state(connection, &revision_key, &revision)?;
+                    database::set_state(connection, &extra_key, &false)
+                })
+                .unwrap();
                 drop(replacement_second);
 
                 let mut recovered = ingest.try_begin().unwrap();
                 assert!(recovered.status().activation_required);
-                let replayed =
+                let (replayed, io) = db.measure_io(|| {
                     activate_remote_delta_bootstrap(&mut recovered, writer, at(30, 4, 4))
-                        .unwrap()
-                        .unwrap();
+                });
+                let replayed = replayed.unwrap().unwrap();
                 assert_eq!(replayed.activation, ready);
-                assert_eq!(
+                assert!(matches!(
                     replayed.cleanup,
-                    RemoteGenerationCleanup::Completed(RemoteHistoryGenerationGcOutcome::Deleted)
+                    RemoteGenerationCleanup::Deferred {
+                        error_kind: io::ErrorKind::InvalidData,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    io.write_connection_opens, 2,
+                    "activation must commit before retired-generation cleanup starts"
                 );
+                drop(recovered);
+                let mut recovered = ingest.try_begin().unwrap();
+                assert_eq!(recovered.status().deferred_cleanup_count, 1);
+                assert_eq!(recovered.status().active_cursor, Some(ready.cursor));
+                assert_eq!(loaded_bucket_totals(history, &binding), vec![30, 40]);
+                db.write(|connection| database::delete_state(connection, &extra_key))
+                    .unwrap();
+                let range = export_range(at(30, 1, 0), 60);
+                let next_request = request(&binding, Some(ready.cursor), range.clone());
+                let next_response = response(
+                    &binding,
+                    range.clone(),
+                    empty_page(10, 2),
+                    payload_for(range, Vec::new(), Vec::new()),
+                );
+                let pending = recovered
+                    .prepare_page(&next_request, &next_response, next_response.observed_at)
+                    .unwrap();
+                assert_eq!(
+                    retry_deferred_remote_generation_cleanup(&mut recovered, writer).unwrap(),
+                    vec![RemoteGenerationCleanup::Completed(
+                        RemoteHistoryGenerationGcOutcome::Deleted
+                    )]
+                );
+                assert_eq!(recovered.pending_page().unwrap(), Some(pending));
+                drop(recovered);
+                let recovered = ingest.try_begin().unwrap();
+                assert!(recovered.pending_page().unwrap().is_none());
+                assert_eq!(recovered.status().deferred_cleanup_count, 0);
                 let old_key = db
                     .namespace(&first_active_directory.join("generation.json"))
                     .unwrap();
@@ -3783,8 +3871,13 @@ mod tests {
                 let mut tampered = page.clone();
                 tampered.target =
                     RemoteDeltaApplyTarget::Staging(RemoteHistoryGenerationId::generate().unwrap());
-                let error = apply_remote_delta_records(&session, writer, &tampered, at(30, 4, 0))
-                    .unwrap_err();
+                let error = apply_and_commit_remote_delta_page(
+                    &mut session,
+                    writer,
+                    &tampered,
+                    at(30, 4, 0),
+                )
+                .unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
                 assert!(error.to_string().contains("prepared page"));
                 page
@@ -3796,9 +3889,10 @@ mod tests {
             PROFILE,
             binding.redaction_profile,
             |_history, writer| {
-                let session = ingest.try_begin().unwrap();
+                let mut session = ingest.try_begin().unwrap();
                 let error =
-                    apply_remote_delta_records(&session, writer, &page, at(30, 4, 0)).unwrap_err();
+                    apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 0))
+                        .unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
                 assert!(error.to_string().contains("state root and profile"));
             },
@@ -3808,9 +3902,10 @@ mod tests {
             OTHER_PROFILE,
             binding.redaction_profile,
             |_history, writer| {
-                let session = ingest.try_begin().unwrap();
+                let mut session = ingest.try_begin().unwrap();
                 let error =
-                    apply_remote_delta_records(&session, writer, &page, at(30, 4, 0)).unwrap_err();
+                    apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 0))
+                        .unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
                 assert!(error.to_string().contains("state root and profile"));
             },
@@ -3909,7 +4004,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(loaded_bucket_totals(history, &binding), vec![40]);
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
                 let generation_namespace = db
                     .namespace(&history.source_remote_history_generation_directory(
                         &binding.source.node_id,
@@ -4034,7 +4129,7 @@ mod tests {
                     binding.redaction_profile,
                     &source_history_generation(&expired_generation).unwrap(),
                 );
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
                 let generation_key = db
                     .namespace(&expired_directory.join("generation.json"))
                     .unwrap();
@@ -4331,7 +4426,7 @@ mod tests {
                         )
                         .exists()
                 );
-                let db = history_database(history).unwrap();
+                let db = history.sqlite_database();
                 let namespace = db
                     .namespace(
                         &history
@@ -4359,7 +4454,7 @@ mod tests {
         let root = tempdir().unwrap();
         let ingest = store(root.path(), binding_with(1, 1, 60));
         drop(ingest.try_begin().unwrap());
-        let db = history_database(&ingest.history_store).unwrap();
+        let db = ingest.history_store.sqlite_database();
         db.write(|connection| {
             for window in 61..(60 + MAX_BINDING_NAMESPACES_PER_SOURCE as u32) {
                 let binding = binding_with(1, 1, window);
@@ -4665,7 +4760,7 @@ mod tests {
                         &[make_change(1, at(30, 3, 50), 80.0)],
                     )
                     .unwrap();
-                let db = history.sqlite_database().unwrap();
+                let db = history.sqlite_database();
                 let quota_namespace = db
                     .namespace(
                         &history

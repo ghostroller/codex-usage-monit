@@ -23,7 +23,9 @@ use crate::remote_bandwidth_budget::{
     RemoteBandwidthAdmission, RemoteBandwidthBudgetLevel, RemoteBandwidthBudgetPausedError,
     RemoteBandwidthBudgetStore, RemoteBandwidthReservation, RemoteBandwidthTransferKind,
 };
-use crate::remote_fact_sync::{RemoteFactSyncLimits, RemoteFactTransport, SshRemoteFactTransport};
+#[cfg(test)]
+use crate::remote_fact_sync::RemoteFactSyncLimits;
+use crate::remote_fact_sync::{RemoteFactTransport, SshRemoteFactTransport};
 use crate::remote_protocol::MIN_REMOTE_RESPONSE_ENCODED_BYTES;
 use crate::remote_source_metadata::prepare_remote_source_metadata;
 use crate::remote_sync::{
@@ -51,9 +53,7 @@ use crate::remote_transport::{
 };
 use crate::remotes_config::{RemoteHostConfig, RemotesConfig, RemotesConfigStore};
 use crate::replica_fact_followup::{
-    DeferredRemoteFactTransport, ReplicaFactFollowupReport, estimated_fact_network_bytes,
-    execute_prepared_replica_fact_followup, fact_limits_for_response_budget,
-    prepare_replica_fact_followup,
+    DeferredRemoteFactTransport, ReplicaFactFollowupReport, prepare_replica_fact_followup,
 };
 use crate::time::{Duration as SignedDuration, UtcTimestamp};
 
@@ -410,7 +410,7 @@ where
             {
                 // Verify the active database and receipt without a writer lease.
                 runtime
-                    .refresh_active_sqlite_backend()
+                    .validate_active_sqlite_receipt()
                     .map_err(RemoteSyncError::Local)?;
             }
             OwnershipManifestStatus::Initialized(_) | OwnershipManifestStatus::Uninitialized
@@ -453,7 +453,6 @@ where
         let position = prepared.preflight(UtcTimestamp::now())?;
         let transfer_kind = automatic_transfer_kind_for_position(&position);
         let budget_now = UtcTimestamp::now();
-        let fact_limits = RemoteFactSyncLimits::default();
         let reservation = match prepared
             .begin_budget_attempt(&self.bandwidth_budget, budget_now, transfer_kind, limits)
             .map_err(RemoteSyncError::Local)?
@@ -513,72 +512,18 @@ where
             selected,
             || prepare_replica_fact_followup(selected, &runtime, &fact_health, fact_started_at),
         )?;
-        let (mut followup, fact_reservation) = match prepared {
-            Err(attention) => (attention, None),
-            Ok(prepared) if !prepared.requires_remote_transport() => {
-                // Local fact materialization can scan the complete 35-day
-                // rollout domain. The executor deliberately does not retain
-                // the remotes shared lock across that work; the follow-up
-                // fences only its final activation and health mutations.
-                let followup = execute_prepared_replica_fact_followup(
-                    prepared,
-                    &self.config_store,
-                    selected,
-                    &runtime,
-                    &fact_health,
-                    &self.collect_config,
-                    &mut self.fact_transport,
-                    fact_started_at,
-                    None,
-                );
-                (followup, None)
-            }
-            Ok(prepared) => {
-                // A locally compatible fact cursor is not proof that the
-                // remote still retains it. The exporter may legitimately
-                // answer CursorExpired and restart a complete snapshot in
-                // this same bounded run, so every automatic remote fact
-                // exchange is admitted at the bulk threshold. This prevents
-                // an expired cursor from tunnelling a snapshot through the
-                // incremental soft-cap policy.
-                let fact_transfer_kind = automatic_fact_transfer_kind();
-                match self.bandwidth_budget.begin_sync_attempt(
-                    selected.host().id(),
-                    Some(&expected_source.node_id),
-                    fact_started_at,
-                    fact_transfer_kind,
-                    fact_limits.max_response_bytes,
-                    fact_limits.max_exchanges_per_run(),
-                ) {
-                    Err(_) => (ReplicaFactFollowupReport::local_state_attention(), None),
-                    Ok(RemoteBandwidthAdmission::Paused(_)) => {
-                        (ReplicaFactFollowupReport::resource_attention(), None)
-                    }
-                    Ok(RemoteBandwidthAdmission::Granted(fact_reservation)) => {
-                        match fact_reservation.granted_response_bytes() {
-                            Err(_) => (
-                                ReplicaFactFollowupReport::local_state_attention(),
-                                Some(fact_reservation),
-                            ),
-                            Ok(granted) => (
-                                execute_prepared_replica_fact_followup(
-                                    prepared,
-                                    &self.config_store,
-                                    selected,
-                                    &runtime,
-                                    &fact_health,
-                                    &self.collect_config,
-                                    &mut self.fact_transport,
-                                    fact_started_at,
-                                    fact_limits_for_response_budget(granted),
-                                ),
-                                Some(fact_reservation),
-                            ),
-                        }
-                    }
-                }
-            }
-        };
+        let (mut followup, fact_reservation) = crate::remote_sync_attempt::execute_budgeted_facts(
+            prepared,
+            &self.config_store,
+            selected,
+            &runtime,
+            &fact_health,
+            &self.collect_config,
+            &mut self.fact_transport,
+            &self.bandwidth_budget,
+            fact_started_at,
+            automatic_fact_transfer_kind(),
+        );
         let fact_completed_at = UtcTimestamp::now();
         let fact_process_containment =
             followup.error_category() == Some(RemoteSyncErrorCategory::ProcessContainment);
@@ -656,27 +601,12 @@ fn settle_automatic_fact_attempt_before_final_fence(
     config_store: &RemotesConfigStore,
     selected: &RemoteSyncHostSnapshot,
 ) -> Result<(), RemoteSyncError> {
-    if let Some(reservation) = reservation {
-        let completed_at = completed_at.max(reservation.started_at());
-        let settlement = if !followup.network_may_have_started() {
-            Some(
-                bandwidth_budget
-                    .cancel_attempt(reservation, completed_at)
-                    .map(|_| ()),
-            )
-        } else if followup.error_category().is_none() {
-            Some(estimated_fact_network_bytes(followup).and_then(|actual| {
-                bandwidth_budget
-                    .complete_attempt(reservation, completed_at, actual)
-                    .map(|_| ())
-            }))
-        } else {
-            None
-        };
-        if settlement.is_some_and(|result| result.is_err()) {
-            followup.mark_local_state_attention();
-        }
-    }
+    crate::remote_sync_attempt::settle_budgeted_facts(
+        bandwidth_budget,
+        reservation,
+        followup,
+        completed_at,
+    );
     ensure_automatic_selection_current(config_store, selected)
 }
 

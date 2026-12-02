@@ -175,15 +175,13 @@ impl SourceHistoryWriter<'_, '_, '_> {
         let redacted = (redaction_profile == RedactionProfile::Redacted)
             .then(|| redacted_history_observation(observation));
         let observation = redacted.as_ref().unwrap_or(observation);
-        let identity = identity.clone();
-        let display_label = display_label.to_owned();
 
         self.fenced(|store| {
             sqlite_local::record_observation(
                 self,
                 store,
-                &identity,
-                &display_label,
+                identity,
+                display_label,
                 redaction_profile,
                 observation,
                 mode,
@@ -223,15 +221,6 @@ impl SourceHistoryWriter<'_, '_, '_> {
     ) -> io::Result<V2SummaryBackfillAttempt> {
         self.fenced(|store| sqlite_local::mark_backfill(self, store, completed_at, complete))
     }
-
-    pub fn load_v2_summary_backfill_attempt(&self) -> io::Result<Option<V2SummaryBackfillAttempt>> {
-        self.fenced(|store| {
-            store.load_v2_summary_backfill_attempt(
-                self.redaction_profile(),
-                self.authority.expected_manifest().epoch(),
-            )
-        })
-    }
 }
 
 impl SourceHistoryStore {
@@ -248,12 +237,17 @@ impl SourceHistoryStore {
     /// Loads a stamp committed atomically with the visible observation.
     /// SQLite reads share the caller's snapshot without waiting for a source
     /// writer, so a reserved but unpublished revision cannot mask new data.
+    #[cfg(test)]
     pub(crate) fn load_local_observation_projection_revision(
         &self,
         identity: &SourceIdentity,
         redaction_profile: RedactionProfile,
     ) -> io::Result<u64> {
-        sqlite_local::load_projection_revision(self, identity, redaction_profile)
+        self.sqlite_database()
+            .read_if_exists(|connection| {
+                self.sqlite_local_projection_revision(connection, identity, redaction_profile)
+            })
+            .map(Option::unwrap_or_default)
     }
 
     #[cfg(test)]
@@ -289,81 +283,80 @@ impl SourceHistoryStore {
         include_session_digests: bool,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<LocalObservationSnapshot> {
-        sqlite_local::load_snapshot(
-            self,
-            source_id,
-            redaction_profile,
-            since,
-            include_session_digests,
-            budget,
-        )
+        self.sqlite_database().read(|connection| {
+            self.sqlite_local_snapshot(
+                connection,
+                source_id,
+                redaction_profile,
+                since,
+                include_session_digests,
+                budget,
+            )
+        })
     }
 
-    fn load_local_observation_snapshot_unlocked(
+    pub(crate) fn sqlite_local_snapshot(
         &self,
+        connection: &rusqlite::Connection,
         source_id: &NodeId,
         redaction_profile: RedactionProfile,
         since: UtcTimestamp,
         include_session_digests: bool,
         budget: &mut SourceHistoryReadBudget,
     ) -> io::Result<LocalObservationSnapshot> {
-        self.with_source_metadata_shared(source_id, |source| {
-            if source.kind() != SourceKind::Local {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "local observation snapshot requires a local source",
-                ));
-            }
+        budget.charge_source()?;
+        let source = self.sqlite_source_metadata(connection, source_id, None)?;
+        if source.kind() != SourceKind::Local {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local observation snapshot requires a local source",
+            ));
+        }
 
-            let bucket_records = self.load_source_bucket_records_from_directory_with_budget(
+        let bucket_records = self.sqlite_bucket_records(
+            connection,
+            redaction_profile,
+            since,
+            &self.source_buckets_directory(source_id, redaction_profile),
+            budget,
+        )?;
+        let weekly_records =
+            self.sqlite_weekly_records(connection, source_id, redaction_profile, since, budget)?;
+        let session_digest_records = if include_session_digests {
+            self.sqlite_digest_records(
+                connection,
                 source_id,
-                redaction_profile,
                 since,
-                &self.source_buckets_directory(source_id, redaction_profile),
+                &self.source_digests_directory(source_id, redaction_profile),
                 budget,
-            )?;
-            let weekly_records = self.load_source_weekly_records_since_with_budget(
-                source_id,
-                redaction_profile,
-                since,
-                budget,
-            )?;
-            let session_digest_records = if include_session_digests {
-                self.load_source_session_digest_records_from_directory_with_budget(
-                    source_id,
-                    redaction_profile,
-                    since,
-                    &self.source_digests_directory(source_id, redaction_profile),
-                    budget,
-                )?
-            } else {
-                Vec::new()
-            };
+            )?
+        } else {
+            Vec::new()
+        };
 
-            let mut buckets = bucket_records
-                .into_iter()
-                .filter_map(|record| match record.change {
-                    SourceBucketChange::Upsert(bucket) => Some(*bucket),
-                    SourceBucketChange::Tombstone => None,
-                })
-                .collect::<Vec<_>>();
-            let mut weekly_local_points = weekly_records
-                .into_iter()
-                .filter_map(|record| match record.change {
-                    SourceWeeklyChange::Upsert(point) => Some(*point),
-                    SourceWeeklyChange::Tombstone => None,
-                })
-                .collect::<Vec<_>>();
-            buckets.sort_by_key(|bucket| bucket.starts_at);
-            weekly_local_points.sort_by_key(|point| (point.observed_at, point.resets_at));
-
-            Ok(LocalObservationSnapshot {
-                source: source.clone(),
-                redaction_profile,
-                buckets,
-                weekly_local_points,
-                session_digest_records,
+        let mut buckets = bucket_records
+            .into_iter()
+            .filter_map(|record| match record.change {
+                SourceBucketChange::Upsert(bucket) => Some(*bucket),
+                SourceBucketChange::Tombstone => None,
             })
+            .collect::<Vec<_>>();
+        let mut weekly_local_points = weekly_records
+            .into_iter()
+            .filter_map(|record| match record.change {
+                SourceWeeklyChange::Upsert(point) => Some(*point),
+                SourceWeeklyChange::Tombstone => None,
+            })
+            .collect::<Vec<_>>();
+        buckets.sort_by_key(|bucket| bucket.starts_at);
+        weekly_local_points.sort_by_key(|point| (point.observed_at, point.resets_at));
+
+        Ok(LocalObservationSnapshot {
+            source,
+            redaction_profile,
+            buckets,
+            weekly_local_points,
+            session_digest_records,
         })
     }
 
@@ -382,7 +375,11 @@ impl SourceHistoryStore {
             ));
         }
 
-        sqlite_local::load_backfill(self, redaction_profile, ownership_epoch)
+        self.sqlite_database()
+            .read_if_exists(|connection| {
+                self.sqlite_backfill_attempt(connection, redaction_profile, ownership_epoch)
+            })
+            .map(Option::flatten)
     }
 }
 
@@ -399,11 +396,12 @@ fn validate_reconcile_window(mode: LocalObservationMode) -> io::Result<()> {
 
 fn prepare_local_metadata(
     store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     identity: &SourceIdentity,
     display_label: &str,
     target_redaction_profile: RedactionProfile,
 ) -> io::Result<()> {
-    match store.load_source_metadata(identity.node_id()) {
+    match store.sqlite_source_metadata(connection, identity.node_id(), None) {
         Ok(existing) => {
             if existing.kind() != SourceKind::Local || existing.display_label() != display_label {
                 return Err(invalid_data(
@@ -412,25 +410,28 @@ fn prepare_local_metadata(
             }
             Ok(())
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => store
-            .save_source_metadata_unfenced(&SourceMetadata::new_with_redaction_profile(
+        Err(error) if error.kind() == io::ErrorKind::NotFound => store.sqlite_save_source_metadata(
+            connection,
+            &SourceMetadata::new_with_redaction_profile(
                 identity.node_id().clone(),
                 SourceKind::Local,
                 display_label,
                 target_redaction_profile,
-            )?),
+            )?,
+        ),
         Err(error) => Err(error),
     }
 }
 
 fn publish_local_metadata(
     store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     identity: &SourceIdentity,
     display_label: &str,
     target_redaction_profile: RedactionProfile,
 ) -> io::Result<()> {
     store
-        .update_source_metadata_unfenced(identity.node_id(), |metadata| {
+        .sqlite_update_source_metadata(connection, identity.node_id(), |metadata| {
             if metadata.kind() != SourceKind::Local || metadata.display_label() != display_label {
                 return Err(invalid_data(
                     "local observation source metadata changed during persistence",
@@ -452,8 +453,10 @@ fn local_state_directory(
         .join(redaction_profile.directory_name())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_records(
     store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     identity: &SourceIdentity,
     redaction_profile: RedactionProfile,
     observation: &HistoryObservation,
@@ -494,16 +497,33 @@ fn build_records(
             LocalObservationMode::Incremental => None,
         })
         .min();
-    let existing = match load_since.filter(|_| source_exists) {
-        Some(since) => {
-            Some(store.load_source_records_since(identity.node_id(), redaction_profile, since)?)
-        }
-        None => None,
+    let (bucket_records, weekly_records) = if let Some(since) = load_since.filter(|_| source_exists)
+    {
+        let mut budget = SourceHistoryReadBudget::for_query();
+        budget.charge_source()?;
+        let source = identity.node_id();
+        let directory = store.source_buckets_directory(source, redaction_profile);
+        (
+            store.sqlite_bucket_records(
+                connection,
+                redaction_profile,
+                since,
+                &directory,
+                &mut budget,
+            )?,
+            store.sqlite_weekly_records(
+                connection,
+                source,
+                redaction_profile,
+                since,
+                &mut budget,
+            )?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
     };
-    let existing_buckets = existing
-        .as_ref()
-        .into_iter()
-        .flat_map(|history| history.records.iter())
+    let existing_buckets = bucket_records
+        .iter()
         .map(|record| (record.starts_at(), record))
         .collect::<BTreeMap<_, _>>();
     let mut buckets = Vec::new();
@@ -530,10 +550,8 @@ fn build_records(
     // minute creates an unbounded sequence which later multiplies Summary
     // aggregation work. Preserve exact 30-minute samples, but suppress an
     // equivalent non-boundary checkpoint for the same reset cycle.
-    let mut known_weekly = existing
-        .as_ref()
-        .into_iter()
-        .flat_map(|history| history.weekly_records.iter())
+    let mut known_weekly = weekly_records
+        .iter()
         .filter_map(|record| match record.change() {
             SourceWeeklyChange::Upsert(point) => Some((**point).clone()),
             SourceWeeklyChange::Tombstone => None,
@@ -579,11 +597,7 @@ fn build_records(
             .iter()
             .map(|bucket| bucket.starts_at)
             .collect::<BTreeSet<_>>();
-        for record in existing
-            .as_ref()
-            .into_iter()
-            .flat_map(|history| history.records.iter())
-        {
+        for record in bucket_records.iter() {
             // Bucket reconciliation is keyed by `starts_at`: only keys in the
             // declared half-open window are authoritative, even though the
             // shared read may include an earlier live-tail lookback.
@@ -601,11 +615,7 @@ fn build_records(
             .iter()
             .map(|point| (point.observed_at, point.resets_at))
             .collect::<BTreeSet<_>>();
-        for record in existing
-            .as_ref()
-            .into_iter()
-            .flat_map(|history| history.weekly_records.iter())
-        {
+        for record in weekly_records.iter() {
             let key = (record.observed_at(), record.resets_at());
             if record.observed_at() >= from
                 && record.observed_at() < to
@@ -667,6 +677,7 @@ fn is_exact_weekly_boundary(timestamp: UtcTimestamp) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn build_session_digest_records(
     store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     identity: &SourceIdentity,
     redaction_profile: RedactionProfile,
     observation: &HistoryObservation,
@@ -687,13 +698,11 @@ fn build_session_digest_records(
         .min();
     let existing = match load_since.filter(|_| source_exists) {
         Some(since) => {
-            store
-                .load_source_session_digest_records_since(
-                    identity.node_id(),
-                    redaction_profile,
-                    since,
-                )?
-                .records
+            let mut budget = SourceHistoryReadBudget::for_query();
+            budget.charge_source()?;
+            let source = identity.node_id();
+            let directory = store.source_digests_directory(source, redaction_profile);
+            store.sqlite_digest_records(connection, source, since, &directory, &mut budget)?
         }
         None => Vec::new(),
     };
@@ -1300,7 +1309,7 @@ mod tests {
                 half_hour_buckets: vec![bucket(starts_at, 10)],
                 ..HistoryObservation::default()
             };
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             let (result, io) = database.measure_io(|| {
                 writer.record_local_observation(
                     identity,
@@ -1347,9 +1356,11 @@ mod tests {
                 io.connection_opens, 1,
                 "record preparation stays outside the data writer"
             );
-            assert!(
-                io.calls <= 6,
-                "an empty prepared digest family must not reload metadata: {io:?}"
+            assert_eq!(io.calls, 1, "all families share the preparation snapshot");
+            assert_eq!(io.existence_checks, 0);
+            assert_eq!(
+                io.rejected_reentries, 0,
+                "families use explicit SQL connections"
             );
         });
     }
@@ -2057,7 +2068,15 @@ mod tests {
     #[test]
     fn summary_backfill_marker_is_monotonic_and_complete_is_terminal() {
         with_writer(|_identity, history, writer| {
-            assert_eq!(writer.load_v2_summary_backfill_attempt().unwrap(), None);
+            assert_eq!(
+                history
+                    .load_v2_summary_backfill_attempt(
+                        RedactionProfile::Redacted,
+                        writer.authority.expected_manifest().epoch()
+                    )
+                    .unwrap(),
+                None
+            );
             let first = writer
                 .mark_v2_summary_backfill_attempt(at(30, 12, 0), false)
                 .unwrap();
@@ -2066,10 +2085,6 @@ mod tests {
                 .mark_v2_summary_backfill_attempt(at(30, 12, 0), true)
                 .unwrap();
             assert!(complete.complete);
-            assert_eq!(
-                writer.load_v2_summary_backfill_attempt().unwrap(),
-                Some(complete)
-            );
             assert_eq!(
                 history
                     .load_v2_summary_backfill_attempt(
@@ -2150,7 +2165,7 @@ mod tests {
                     format!("injected failure after {stage}")
                 );
 
-                let reopened = SourceHistoryStore::new_sqlite(
+                let reopened = SourceHistoryStore::new(
                     history.state_root().to_owned(),
                     history.profile_id().clone(),
                 );
@@ -2196,7 +2211,16 @@ mod tests {
                     local_state_directory(history, identity.node_id(), RedactionProfile::Redacted);
                 assert!(!revision_directory.join(STATE_FILE).exists());
 
-                let retry = write(20).unwrap();
+                let (retry, io) = history.sqlite_database().measure_io(|| write(20));
+                assert_eq!(io.calls, 1, "all families share the preparation snapshot");
+                assert_eq!(io.connection_opens, 1);
+                assert_eq!(io.write_connection_opens, 2, "reservation and publication");
+                assert_eq!(io.existence_checks, 0);
+                assert_eq!(
+                    io.rejected_reentries, 0,
+                    "families use explicit SQL connections"
+                );
+                let retry = retry.unwrap();
                 assert_eq!(retry.revision, 3);
                 assert_eq!(
                     reopened
@@ -2274,7 +2298,7 @@ mod tests {
                     .kind(),
                 io::ErrorKind::NotFound
             );
-            let reopened = SourceHistoryStore::new_sqlite(
+            let reopened = SourceHistoryStore::new(
                 history.state_root().to_owned(),
                 history.profile_id().clone(),
             );
@@ -2347,7 +2371,7 @@ mod tests {
     #[test]
     fn sqlite_observation_rejects_nested_transaction_before_reserving_revision() {
         with_writer(|identity, history, writer| {
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             database
                 .write(|_| {
                     assert_eq!(
@@ -2414,19 +2438,21 @@ mod tests {
             let next_batch = thread::spawn(move || {
                 writing_store
                     .sqlite_database()
-                    .unwrap()
-                    .write(|_| {
-                        writing_store.record_source_bucket_changes_unfenced(
+                    .write(|connection| {
+                        writing_store.sqlite_record_source_buckets(
+                            connection,
                             &source,
                             RedactionProfile::Redacted,
                             &[SourceBucketRecord::upsert(2, bucket(starts_at, 20)).unwrap()],
                         )?;
-                        writing_store.record_source_weekly_changes_unfenced(
+                        writing_store.sqlite_record_weekly_changes(
+                            connection,
                             &source,
                             RedactionProfile::Redacted,
                             &[SourceWeeklyRecord::upsert(2, weekly(starts_at, 20)).unwrap()],
                         )?;
-                        writing_store.record_source_session_digest_changes_unfenced(
+                        writing_store.sqlite_record_source_digests(
+                            connection,
                             &source,
                             RedactionProfile::Redacted,
                             &[next_digest],
@@ -2467,6 +2493,28 @@ mod tests {
 
     #[test]
     fn sqlite_committed_stamp_and_data_remain_consistent_in_a_reserved_revision_snapshot() {
+        fn read(
+            reader: &SourceHistoryReader<'_>,
+            identity: &SourceIdentity,
+            since: UtcTimestamp,
+        ) -> io::Result<(u64, u64, f64)> {
+            let mut budget = SourceHistoryReadBudget::for_query();
+            let profile = RedactionProfile::Redacted;
+            let stamp = reader.load_local_observation_projection_revision(identity, profile)?;
+            let data = reader.load_local_observation_snapshot_since_with_budget(
+                identity.node_id(),
+                profile,
+                since,
+                false,
+                &mut budget,
+            )?;
+            let quota = reader.load_account_since_with_budget(since, &mut budget)?;
+            Ok((
+                stamp,
+                data.buckets[0].token_usage.total_tokens,
+                quota.quota_points[0].used_percent,
+            ))
+        }
         with_writer(|identity, history, writer| {
             let starts_at = at(30, 12, 0);
             let observation = |total| HistoryObservation {
@@ -2500,33 +2548,20 @@ mod tests {
                 let (committed_tx, committed_rx) = mpsc::channel();
                 let reader = thread::spawn(move || {
                     reader_store
-                        .sqlite_database()
-                        .unwrap()
-                        .read(|_| {
+                        .read_snapshot(|reader| {
                             // Establish the SQLite snapshot after r2 was reserved,
                             // before its data publication. Keep it open through
                             // the writer's commit, as a history query can do.
-                            reader_store.load_source_metadata(reader_identity.node_id())?;
+                            reader_store.sqlite_source_metadata(
+                                reader.connection,
+                                reader_identity.node_id(),
+                                None,
+                            )?;
                             snapshot_tx.send(()).unwrap();
                             committed_rx
                                 .recv_timeout(StdDuration::from_secs(5))
                                 .unwrap();
-                            let stamp = reader_store.load_local_observation_projection_revision(
-                                &reader_identity,
-                                RedactionProfile::Redacted,
-                            )?;
-                            let data = reader_store.load_local_observation_snapshot_since(
-                                reader_identity.node_id(),
-                                RedactionProfile::Redacted,
-                                starts_at,
-                                false,
-                            )?;
-                            let quota = reader_store.load_account_since(starts_at)?;
-                            Ok((
-                                stamp,
-                                data.buckets[0].token_usage.total_tokens,
-                                quota.quota_points[0].used_percent,
-                            ))
+                            read(reader, &reader_identity, starts_at)
                         })
                         .unwrap()
                 });
@@ -2550,26 +2585,7 @@ mod tests {
             committed_tx.send(()).unwrap();
             assert_eq!(reader.join().unwrap(), (1, 10, 10.0));
             let current = history
-                .sqlite_database()
-                .unwrap()
-                .read(|_| {
-                    let stamp = history.load_local_observation_projection_revision(
-                        identity,
-                        RedactionProfile::Redacted,
-                    )?;
-                    let data = history.load_local_observation_snapshot_since(
-                        identity.node_id(),
-                        RedactionProfile::Redacted,
-                        starts_at,
-                        false,
-                    )?;
-                    let quota = history.load_account_since(starts_at)?;
-                    Ok((
-                        stamp,
-                        data.buckets[0].token_usage.total_tokens,
-                        quota.quota_points[0].used_percent,
-                    ))
-                })
+                .read_snapshot(|reader| read(reader, identity, starts_at))
                 .unwrap();
             assert_eq!(current, (2, 20, 20.0));
         });
@@ -2593,7 +2609,7 @@ mod tests {
                     LocalObservationMode::Incremental,
                 )
                 .unwrap();
-            let database = history.sqlite_database().unwrap();
+            let database = history.sqlite_database();
             let key = database
                 .namespace(
                     &local_state_directory(history, identity.node_id(), RedactionProfile::Redacted)

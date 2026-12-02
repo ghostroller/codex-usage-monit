@@ -4,6 +4,8 @@
 //! direct sum of per-source SSH buckets. `history_query` has already resolved
 //! logical replicas and selected one authority before this projection runs.
 
+pub(crate) mod merge;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;

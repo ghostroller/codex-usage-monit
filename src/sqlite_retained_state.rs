@@ -109,108 +109,109 @@ struct RemoteQuota {
 }
 
 /// The caller holds both ownership leases and a single SQLite transaction.
-pub(crate) fn retain_required_state(store: &SourceHistoryStore) -> io::Result<()> {
-    let database = store.sqlite_database().expect("initialization uses SQLite");
+pub(crate) fn retain_required_state(
+    store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
+) -> io::Result<()> {
+    let database = store.sqlite_database();
     let identity =
         SourceIdentityStore::at_path(store.state_root().join("source-identity.json")).load()?;
     let mut budget = InputBudget::default();
-    database.write(|connection| {
-        for source_directory in directories(store, &store.sources_directory())? {
-            let Some(name) = source_directory.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let source_id = match name.parse::<NodeId>() {
-                Ok(id) => id,
-                Err(_) if name.starts_with("node-") => {
-                    return Err(invalid("malformed retained source ID"));
-                }
-                Err(_) => continue,
-            };
-            // An irreversible claim may outlive its source metadata after a
-            // crash. Preserve the user's deletion intent independently of
-            // whether settings or retained quota are still present.
-            let purge_path = source_directory.join("source-purge.json");
-            let purge = read::<SourcePurgeMarker>(store, &purge_path, &mut budget)?;
-            if let Some(marker) = &purge {
-                marker.validate(store.profile_id(), &source_id)?;
-                database::set_state(connection, &database.namespace(&purge_path)?, marker)?;
+    for source_directory in directories(store, &store.sources_directory())? {
+        let Some(name) = source_directory.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let source_id = match name.parse::<NodeId>() {
+            Ok(id) => id,
+            Err(_) if name.starts_with("node-") => {
+                return Err(invalid("malformed retained source ID"));
             }
-            if let Some(policy) =
-                read::<SourcePolicy>(store, &source_directory.join("source.json"), &mut budget)?
+            Err(_) => continue,
+        };
+        // An irreversible claim may outlive its source metadata after a
+        // crash. Preserve the user's deletion intent independently of
+        // whether settings or retained quota are still present.
+        let purge_path = source_directory.join("source-purge.json");
+        let purge = read::<SourcePurgeMarker>(store, &purge_path, &mut budget)?;
+        if let Some(marker) = &purge {
+            marker.validate(store.profile_id(), &source_id)?;
+            database::set_state(connection, &database.namespace(&purge_path)?, marker)?;
+        }
+        if let Some(policy) =
+            read::<SourcePolicy>(store, &source_directory.join("source.json"), &mut budget)?
+        {
+            if policy.format_version != 1
+                || policy.profile_id != *store.profile_id()
+                || policy.source.source_id() != &source_id
             {
-                if policy.format_version != 1
-                    || policy.profile_id != *store.profile_id()
-                    || policy.source.source_id() != &source_id
-                {
-                    return Err(invalid("retained source policy binding mismatch"));
-                }
-                policy.source.validate()?;
-                if purge.is_some()
-                    && (policy.source.kind() != SourceKind::Ssh || !policy.source.detached())
-                {
-                    return Err(invalid("retained purge claim conflicts with source policy"));
-                }
-                let key = database.namespace(&source_directory.join("source.json"))?;
-                database::set_state(connection, &key, &policy)?;
-                if policy.source.kind() == SourceKind::Ssh {
-                    for redaction in [RedactionProfile::Redacted, RedactionProfile::PreviewEnabled]
-                    {
-                        retain_remote_quota(store, &source_id, redaction, &mut budget)?;
-                    }
+                return Err(invalid("retained source policy binding mismatch"));
+            }
+            policy.source.validate()?;
+            if purge.is_some()
+                && (policy.source.kind() != SourceKind::Ssh || !policy.source.detached())
+            {
+                return Err(invalid("retained purge claim conflicts with source policy"));
+            }
+            let key = database.namespace(&source_directory.join("source.json"))?;
+            database::set_state(connection, &key, &policy)?;
+            if policy.source.kind() == SourceKind::Ssh {
+                for redaction in [RedactionProfile::Redacted, RedactionProfile::PreviewEnabled] {
+                    retain_remote_quota(store, connection, &source_id, redaction, &mut budget)?;
                 }
             }
         }
-        for redaction in [RedactionProfile::Redacted, RedactionProfile::PreviewEnabled] {
-            let path = store
-                .source_directory(identity.node_id())
-                .join(redaction.directory_name())
-                .join("local-observation-state.json");
-            if let Some(floor) = read::<RevisionFloor>(store, &path, &mut budget)? {
-                if floor.format_version != 1
-                    || floor.profile_id != *store.profile_id()
-                    || floor.source_id != *identity.node_id()
-                    || floor.source_generation != identity.generation()
-                    || floor.redaction_profile != redaction
-                {
-                    return Err(invalid("retained local revision binding mismatch"));
-                }
-                database::set_state(connection, &database.namespace(&path)?, &floor)?;
+    }
+    for redaction in [RedactionProfile::Redacted, RedactionProfile::PreviewEnabled] {
+        let path = store
+            .source_directory(identity.node_id())
+            .join(redaction.directory_name())
+            .join("local-observation-state.json");
+        if let Some(floor) = read::<RevisionFloor>(store, &path, &mut budget)? {
+            if floor.format_version != 1
+                || floor.profile_id != *store.profile_id()
+                || floor.source_id != *identity.node_id()
+                || floor.source_generation != identity.generation()
+                || floor.redaction_profile != redaction
+            {
+                return Err(invalid("retained local revision binding mismatch"));
             }
-            let namespace = match redaction {
-                RedactionProfile::Redacted => format!("{}-redacted", store.profile_id()),
-                RedactionProfile::PreviewEnabled => store.profile_id().to_string(),
-            };
-            let directory = store.state_root().join("history-v1").join(&namespace);
-            for (path, day) in day_files(store, &directory)? {
-                let quota: V1Quota = read(store, &path, &mut budget)?
-                    .ok_or_else(|| invalid("retained quota disappeared"))?;
-                if !matches!(quota.format_version, 1 | 2)
-                    || quota.namespace != namespace
-                    || quota.utc_day != day
-                {
-                    return Err(invalid("retained v1 quota namespace mismatch"));
-                }
-                retain_account_points(store, day, &quota.quota_points, &mut budget)?;
-            }
+            database::set_state(connection, &database.namespace(&path)?, &floor)?;
         }
-        for (path, day) in day_files(store, &store.account_directory())? {
-            let quota: AccountQuota = read(store, &path, &mut budget)?
-                .ok_or_else(|| invalid("retained account quota disappeared"))?;
-            if quota.format_version != 1
-                || quota.quota_revision != 1
-                || quota.profile_id != *store.profile_id()
+        let namespace = match redaction {
+            RedactionProfile::Redacted => format!("{}-redacted", store.profile_id()),
+            RedactionProfile::PreviewEnabled => store.profile_id().to_string(),
+        };
+        let directory = store.state_root().join("history-v1").join(&namespace);
+        for (path, day) in day_files(store, &directory)? {
+            let quota: V1Quota = read(store, &path, &mut budget)?
+                .ok_or_else(|| invalid("retained quota disappeared"))?;
+            if !matches!(quota.format_version, 1 | 2)
+                || quota.namespace != namespace
                 || quota.utc_day != day
             {
-                return Err(invalid("retained account quota binding mismatch"));
+                return Err(invalid("retained v1 quota namespace mismatch"));
             }
-            retain_account_points(store, day, &quota.quota_points, &mut budget)?;
+            retain_account_points(store, connection, day, &quota.quota_points, &mut budget)?;
         }
-        Ok(())
-    })
+    }
+    for (path, day) in day_files(store, &store.account_directory())? {
+        let quota: AccountQuota = read(store, &path, &mut budget)?
+            .ok_or_else(|| invalid("retained account quota disappeared"))?;
+        if quota.format_version != 1
+            || quota.quota_revision != 1
+            || quota.profile_id != *store.profile_id()
+            || quota.utc_day != day
+        {
+            return Err(invalid("retained account quota binding mismatch"));
+        }
+        retain_account_points(store, connection, day, &quota.quota_points, &mut budget)?;
+    }
+    Ok(())
 }
 
 fn retain_account_points(
     store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     day: UtcDay,
     points: &[QuotaPoint],
     budget: &mut InputBudget,
@@ -222,12 +223,13 @@ fn retain_account_points(
             return Err(invalid("retained quota observation is outside its UTC day"));
         }
     }
-    store.record_account_points_unfenced(points)?;
+    store.sqlite_record_account_points(connection, points)?;
     Ok(())
 }
 
 fn retain_remote_quota(
     store: &SourceHistoryStore,
+    connection: &rusqlite::Connection,
     source: &NodeId,
     redaction: RedactionProfile,
     budget: &mut InputBudget,
@@ -271,7 +273,7 @@ fn retain_remote_quota(
         budget.points(quota.points.len())?;
         points.extend(quota.points.iter().map(|point| point.to_local()));
     }
-    store.save_retained_remote_quota_points_unfenced(source, redaction, &points)
+    store.save_retained_remote_quota_points_on(connection, source, redaction, &points)
 }
 
 fn directories(store: &SourceHistoryStore, path: &Path) -> io::Result<Vec<PathBuf>> {

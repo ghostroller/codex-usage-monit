@@ -3,10 +3,8 @@
 //! Construction resolves and validates one stable filesystem namespace, but
 //! deliberately does not initialize ownership or retain old quota. Callers choose
 //! the cutover point by invoking [`HistoryRuntime::ensure_v2_active`].
-//! The ownership lease fences upgraded, cooperating writers only. Before that
-//! explicit call, orchestration must stop any old binary that does not know
-//! about the ownership manifest; this module cannot prove such a process is
-//! absent.
+//! Startup verifies recorder status and service registration, then retains the
+//! recorder slot, service cutover gate, and ownership lease through activation.
 
 use std::fs;
 use std::io;
@@ -17,7 +15,7 @@ use std::time::{Duration as StdDuration, Instant};
 use crate::domain::TaskRecord;
 use crate::git_repository::GitProjectEvidenceResolver;
 use crate::history::{
-    HistoryObservation, HistoryStore, SummaryBackfillAttempt, default_history_root,
+    HistoryObservation, ObservationBuffer, SummaryBackfillAttempt, default_history_root,
 };
 use crate::history_ownership::{
     HistoryOwnershipManifest, HistoryOwnershipState, HistoryOwnershipStore, InitializeV1Outcome,
@@ -28,15 +26,12 @@ use crate::project_mapping::{
     PROJECT_MAPPING_REGISTRATION_FAILED_WARNING, ProjectMappingStore, ProjectObservation,
 };
 #[cfg(test)]
-use crate::service::try_acquire_service_cutover_exclusive_at;
 use crate::service::{
     ServiceDefinitionObservation, TryRecorderInstanceLock,
-    current_user_service_definition_observation, ensure_no_recorder_cutover_blocker_at,
-    ensure_service_definition_is_trusted_at, service_coordination_root,
-    try_acquire_service_cutover_shared_at,
+    try_acquire_service_cutover_exclusive_at, try_acquire_service_cutover_shared_at,
 };
+use crate::session_evidence::{LocalSessionDigestEvidence, finalize_local_session_digests};
 use crate::source_export::{
-    LocalSessionDigestEvidence, finalize_local_session_digests,
     local_project_descriptors_with_resolver, normalize_observation_project_keys,
 };
 use crate::source_history::{
@@ -89,12 +84,6 @@ fn local_observation_write_trace_fields(report: &LocalObservationWriteReport) ->
         )
 }
 
-/// Backend-specific persistence details from one runtime-managed flush.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HistoryRuntimeWriteReport {
-    V2(LocalObservationWriteReport),
-}
-
 #[derive(Clone, Debug)]
 struct StagedLocalSessionDigests {
     observed_at: UtcTimestamp,
@@ -109,7 +98,8 @@ struct StagedLocalSessionDigests {
 /// from creating separate ownership and data domains.
 pub struct HistoryRuntime {
     state_root: PathBuf,
-    staging: HistoryStore,
+    history_root: PathBuf,
+    staging: ObservationBuffer,
     source_identity: SourceIdentity,
     source_history: SourceHistoryStore,
     ownership: HistoryOwnershipStore,
@@ -123,14 +113,14 @@ pub struct HistoryRuntime {
     last_gc_schedule_check: Mutex<Option<Instant>>,
     pending_runtime_warning: Mutex<Option<String>>,
     #[cfg(test)]
-    service_coordination_root_override: Option<PathBuf>,
+    pub(crate) service_coordination_root_override: Option<PathBuf>,
     #[cfg(test)]
-    cutover_pause_after_blocker_check: Option<(
+    pub(crate) cutover_pause_after_blocker_check: Option<(
         std::sync::Arc<std::sync::Barrier>,
         std::sync::Arc<std::sync::Barrier>,
     )>,
     #[cfg(test)]
-    service_definition_observation_override: Option<ServiceDefinitionObservation>,
+    pub(crate) service_definition_observation_override: Option<ServiceDefinitionObservation>,
 }
 
 impl HistoryRuntime {
@@ -235,17 +225,8 @@ impl HistoryRuntime {
             ));
         }
 
-        let staging = HistoryStore::new_with_redaction(
-            canonical_history_root.clone(),
-            &codex_home,
-            redact_content,
-        );
-        if staging.history_root() != Some(canonical_history_root.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "staging history store did not preserve its canonical root binding",
-            ));
-        }
+        let staging =
+            ObservationBuffer::new(Some(&canonical_history_root), &codex_home, redact_content);
 
         let redaction_profile = if redact_content {
             RedactionProfile::Redacted
@@ -281,7 +262,7 @@ impl HistoryRuntime {
             ));
         }
 
-        let source_history = SourceHistoryStore::new_sqlite(state_root.clone(), profile_id.clone());
+        let source_history = SourceHistoryStore::new(state_root.clone(), profile_id.clone());
         let ownership =
             HistoryOwnershipStore::new(state_root.clone(), profile_id.clone(), redaction_profile);
         let manifest_status = ownership.load_manifest()?;
@@ -308,6 +289,7 @@ impl HistoryRuntime {
             #[cfg(test)]
             service_definition_observation_override: Some(ServiceDefinitionObservation::Absent),
             state_root,
+            history_root: canonical_history_root,
             staging,
             source_identity: canonical_identity,
             source_history,
@@ -336,14 +318,12 @@ impl HistoryRuntime {
         self.redaction_profile
     }
 
-    pub fn staging_history(&self) -> &HistoryStore {
+    pub fn staging_history(&self) -> &ObservationBuffer {
         &self.staging
     }
 
     pub fn history_root(&self) -> &Path {
-        self.staging
-            .history_root()
-            .expect("runtime binds a coordination root")
+        &self.history_root
     }
 
     pub fn namespace(&self) -> &str {
@@ -501,13 +481,12 @@ impl HistoryRuntime {
         Ok(manifest)
     }
 
-    /// Loads one ownership-consistent history projection without exposing the
-    /// mutable staging store required by its internal read cache.
+    /// Loads one ownership-consistent history projection.
     ///
-    /// SQLite must be active. Earlier ownership phases yield a retryable
-    /// error; durable projections never read old JSON or overlay pending data.
+    /// Earlier ownership phases yield a retryable error. Read only committed
+    /// observations so pending local data cannot double count remote usage.
     pub fn load_unified_history_since(
-        &mut self,
+        &self,
         since: UtcTimestamp,
     ) -> io::Result<UnifiedHistorySnapshot> {
         self.load_unified_history_since_selected(&HistorySourceSelection::AllIncluded, since)
@@ -516,7 +495,7 @@ impl HistoryRuntime {
     /// Loads one exact physical-source projection without falling back to an
     /// all-source aggregate when that source is unavailable.
     pub fn load_unified_history_since_selected(
-        &mut self,
+        &self,
         selection: &HistorySourceSelection,
         since: UtcTimestamp,
     ) -> io::Result<UnifiedHistorySnapshot> {
@@ -529,11 +508,11 @@ impl HistoryRuntime {
     /// Query only: callers establish ownership and perform SQLite initialization or
     /// observation commits before opening this request-scoped context.
     pub(crate) fn query_history_selected(
-        &mut self,
+        &self,
         selection: &HistorySourceSelection,
         context: &mut crate::history_query::HistoryQueryContext,
     ) -> io::Result<UnifiedHistorySnapshot> {
-        self.refresh_active_sqlite_backend()?;
+        self.validate_active_sqlite_receipt()?;
         let mut snapshot = crate::history_query::load_unified_history_with_context(
             &self.ownership,
             &self.source_history,
@@ -547,24 +526,17 @@ impl HistoryRuntime {
         Ok(snapshot)
     }
 
-    /// Another cooperating process can finish the cutover after this runtime
-    /// was constructed. Refresh a reader without waiting for its writer lease
-    /// or initializing storage from inside a query.
-    pub(crate) fn refresh_active_sqlite_backend(&mut self) -> io::Result<()> {
+    /// Verifies the receipt when another process has activated SQLite since startup.
+    pub(crate) fn validate_active_sqlite_receipt(&self) -> io::Result<()> {
         if let OwnershipManifestStatus::Initialized(manifest) = self.ownership.load_manifest()?
             && manifest.is_sqlite_backend()
             && manifest.state() == HistoryOwnershipState::V2Active
         {
             self.validate_manifest_binding(&manifest)?;
-            let store =
-                SourceHistoryStore::new_sqlite(self.state_root.clone(), self.profile_id.clone());
             crate::sqlite_history_initialization::validate_receipt(
-                &store
-                    .sqlite_database()
-                    .expect("SQLite store has a database"),
+                &self.source_history.sqlite_database(),
                 &manifest,
             )?;
-            self.source_history = store;
         }
         Ok(())
     }
@@ -594,7 +566,7 @@ impl HistoryRuntime {
     /// V2 callers must later use [`Self::flush_staged_reconcile`] so missing
     /// facts inside the declared window can be tombstoned deliberately.
     pub fn stage_full_observation(&mut self, observation: &HistoryObservation) {
-        self.staging.stage_full_observation(observation);
+        self.staging.stage(observation);
         self.staged_pending = true;
         self.staged_reconcile_required = true;
         self.staged_local_session_digests = None;
@@ -631,7 +603,7 @@ impl HistoryRuntime {
     ) -> io::Result<()> {
         let normalized = self.prepare_local_collection_observation(observation, tasks);
         let digests = finalize_local_session_digests(&self.source_identity, evidence, &normalized)?;
-        self.staging.stage_full_observation(&normalized);
+        self.staging.stage(&normalized);
         self.staged_pending = true;
         self.staged_reconcile_required = true;
         self.staged_local_session_digests = Some(StagedLocalSessionDigests {
@@ -642,41 +614,8 @@ impl HistoryRuntime {
         Ok(())
     }
 
-    /// Loads durable history while local observations may still be pending.
-    pub fn load_unified_history_since_with_staged(
-        &mut self,
-        since: UtcTimestamp,
-    ) -> io::Result<UnifiedHistorySnapshot> {
-        self.load_unified_history_since_with_staged_selected(
-            &HistorySourceSelection::AllIncluded,
-            since,
-        )
-    }
-
-    /// Loads a selected durable projection. Pending local data becomes visible
-    /// after its atomic commit, preserving cross-source aggregation.
-    pub fn load_unified_history_since_with_staged_selected(
-        &mut self,
-        selection: &HistorySourceSelection,
-        since: UtcTimestamp,
-    ) -> io::Result<UnifiedHistorySnapshot> {
-        self.query_history_with_staged_selected(
-            selection,
-            &mut crate::history_query::HistoryQueryContext::new(since),
-        )
-    }
-    pub(crate) fn query_history_with_staged_selected(
-        &mut self,
-        selection: &HistorySourceSelection,
-        context: &mut crate::history_query::HistoryQueryContext,
-    ) -> io::Result<UnifiedHistorySnapshot> {
-        // SQL projections already combine source slices; overlaying a local
-        // memory buffer here would replace or double count remote usage.
-        self.query_history_selected(selection, context)
-    }
-
     /// Flushes staged live data immediately through the active backend.
-    pub fn flush_staged(&mut self) -> io::Result<Option<HistoryRuntimeWriteReport>> {
+    pub fn flush_staged(&mut self) -> io::Result<Option<LocalObservationWriteReport>> {
         self.flush_staged_internal(None, None)
     }
 
@@ -684,7 +623,7 @@ impl HistoryRuntime {
     pub fn flush_staged_if_due(
         &mut self,
         interval: StdDuration,
-    ) -> io::Result<Option<HistoryRuntimeWriteReport>> {
+    ) -> io::Result<Option<LocalObservationWriteReport>> {
         self.flush_staged_internal(Some(interval), None)
     }
 
@@ -696,7 +635,7 @@ impl HistoryRuntime {
         &mut self,
         from: UtcTimestamp,
         to: UtcTimestamp,
-    ) -> io::Result<Option<HistoryRuntimeWriteReport>> {
+    ) -> io::Result<Option<LocalObservationWriteReport>> {
         if from >= to {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -734,7 +673,7 @@ impl HistoryRuntime {
         &mut self,
         due_interval: Option<StdDuration>,
         reconcile: Option<(UtcTimestamp, UtcTimestamp)>,
-    ) -> io::Result<Option<HistoryRuntimeWriteReport>> {
+    ) -> io::Result<Option<LocalObservationWriteReport>> {
         let lease = self.ownership.acquire_writer_lease()?;
         let manifest = self.load_runtime_write_manifest()?;
 
@@ -814,7 +753,7 @@ impl HistoryRuntime {
             self.staged_reconcile_required = false;
             self.staged_local_session_digests = None;
         }
-        Ok(Some(HistoryRuntimeWriteReport::V2(report)))
+        Ok(Some(report))
     }
 
     /// Persists one local observation in the source-aware namespace.
@@ -991,27 +930,14 @@ impl HistoryRuntime {
         Ok(marker)
     }
 
-    /// Loads the v2 Summary reconstruction status without changing it.
-    ///
-    /// The current storage API deliberately places marker reads on the fenced
-    /// writer surface, so this read also takes a short lease and pins the exact
-    /// active ownership epoch. It does not create the marker.
-    pub fn load_v2_summary_backfill_attempt(&self) -> io::Result<Option<V2SummaryBackfillAttempt>> {
-        let lease = self.ownership.acquire_writer_lease()?;
-        let active = self.load_exact_v2_active_manifest()?;
-        let authority = self.ownership.authorize_v2_write(&lease, &active)?;
-        let writer = self.source_history.writer(&authority)?;
-        let marker = writer.load_v2_summary_backfill_attempt()?;
-        writer.validate()?;
-        self.validate_exact_active_manifest(&active)?;
-        Ok(marker)
-    }
-
     /// Initializes SQLite, retaining only quota samples, policies and revision floors.
     /// Ownership and service coordination fence old writers throughout
     /// initialization and crash recovery; derived usage is rebuilt on demand.
     pub fn ensure_v2_active(&mut self) -> io::Result<HistoryOwnershipManifest> {
-        let lease = self.ownership.acquire_writer_lease()?;
+        crate::history_application::activate_history(self)
+    }
+
+    pub(crate) fn activation_status(&self) -> io::Result<OwnershipManifestStatus> {
         let manifest_status = self.ownership.load_manifest()?;
         validate_missing_ownership_database(&self.source_history, &manifest_status)?;
         if let OwnershipManifestStatus::Initialized(manifest) = &manifest_status
@@ -1020,36 +946,18 @@ impl HistoryRuntime {
         {
             self.validate_manifest_binding(manifest)?;
             self.validate_sqlite_write_backend(manifest)?;
-            return Ok(manifest.clone());
         }
-        let coordination_root = self.service_coordination_root_for_cutover()?;
-        let _service_gate = match try_acquire_service_cutover_shared_at(&coordination_root)? {
-            TryRecorderInstanceLock::Acquired(guard) => guard,
-            TryRecorderInstanceLock::Busy => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "history cutover is deferred while the current-user service registration is changing",
-                ));
-            }
-        };
-        // A failed service replacement can leave an old automatic-start
-        // registration whose future execution cannot be excluded. The
-        // durable state-root marker deliberately blocks both a fresh cutover
-        // and recovery from Migrating; it has no stale timeout.
-        ensure_no_recorder_cutover_blocker_at(&coordination_root)?;
-        ensure_service_definition_is_trusted_at(
-            &coordination_root,
-            self.service_definition_observation_for_cutover()?,
-        )?;
-        #[cfg(test)]
-        if let Some((entered, resume)) = self.cutover_pause_after_blocker_check.as_ref() {
-            entered.wait();
-            resume.wait();
-        }
+        Ok(manifest_status)
+    }
 
+    pub(crate) fn activate_prevalidated(
+        &self,
+        manifest_status: OwnershipManifestStatus,
+        proof: &crate::history_application::VerifiedHistoryCutover<'_>,
+    ) -> io::Result<HistoryOwnershipManifest> {
         let manifest = match manifest_status {
             OwnershipManifestStatus::Uninitialized => {
-                match self.ownership.initialize_v1_active(&lease)? {
+                match self.ownership.initialize_v1_active(proof.writer())? {
                     InitializeV1Outcome::Initialized(manifest)
                     | InitializeV1Outcome::Existing(manifest) => manifest,
                 }
@@ -1057,34 +965,14 @@ impl HistoryRuntime {
             OwnershipManifestStatus::Initialized(manifest) => manifest,
         };
         self.validate_manifest_binding(&manifest)?;
-        let (active, store) = crate::sqlite_history_initialization::activate_sqlite_history(
+        let active = crate::sqlite_history_initialization::activate_sqlite_history(
             &self.ownership,
-            &lease,
+            proof,
             &manifest,
             &self.source_history,
         )?;
-        self.source_history = store;
         self.validate_manifest_binding(&active)?;
         Ok(active)
-    }
-
-    fn service_coordination_root_for_cutover(&self) -> io::Result<PathBuf> {
-        #[cfg(test)]
-        if let Some(root) = self.service_coordination_root_override.as_ref() {
-            return Ok(root.clone());
-        }
-        service_coordination_root()
-    }
-
-    fn service_definition_observation_for_cutover(
-        &self,
-    ) -> io::Result<ServiceDefinitionObservation> {
-        #[cfg(test)]
-        if let Some(observation) = self.service_definition_observation_override.as_ref() {
-            return Ok(observation.clone());
-        }
-        current_user_service_definition_observation()
-            .map_err(|error| io::Error::other(format!("{error:#}")))
     }
 
     #[cfg(test)]
@@ -1149,12 +1037,7 @@ impl HistoryRuntime {
                 "history writes require initialized SQLite ownership",
             ));
         }
-        let database = self.source_history.sqlite_database().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "history backend changed; refresh the runtime before writing",
-            )
-        })?;
+        let database = self.source_history.sqlite_database();
         crate::sqlite_history_initialization::validate_receipt(&database, manifest)
     }
 
@@ -1257,10 +1140,7 @@ fn validate_missing_ownership_database(
     status: &OwnershipManifestStatus,
 ) -> io::Result<()> {
     if matches!(status, OwnershipManifestStatus::Uninitialized)
-        && store
-            .sqlite_database()
-            .expect("runtime uses SQLite")
-            .exists()?
+        && store.sqlite_database().exists()?
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1336,7 +1216,6 @@ mod tests {
         LocalHalfHourBucket, LocalProjectUsageGroup, QuotaPoint,
     };
     use crate::history_ownership::OwnershipCasOutcome;
-    use crate::history_query::UnifiedHistoryBackend;
     use crate::remote_protocol::{ProtocolRevisions, SourceGeneration};
     use crate::source_export::materialize_local_session_digest_evidence;
     use crate::source_history::{
@@ -1585,7 +1464,9 @@ mod tests {
             .record_local_observation(&observation, LocalObservationMode::Incremental)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        let error = runtime.load_v2_summary_backfill_attempt().unwrap_err();
+        let error = runtime
+            .mark_v2_summary_backfill_attempt(at(30, 9, 0), true)
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
@@ -1601,7 +1482,7 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .load_unified_history_since_with_staged(at(30, 8, 0))
+                .load_unified_history_since(at(30, 8, 0))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
@@ -1609,7 +1490,7 @@ mod tests {
         assert!(runtime.staging.prepare_staged_flush().is_some());
         runtime.ensure_v2_active().unwrap();
         let correct = runtime.source_history.clone();
-        runtime.source_history = SourceHistoryStore::new_sqlite(
+        runtime.source_history = SourceHistoryStore::new(
             directory.path().join("wrong-state-root"),
             runtime.profile_id.clone(),
         );
@@ -1619,14 +1500,9 @@ mod tests {
         );
         assert!(runtime.staging.prepare_staged_flush().is_some());
         runtime.source_history = correct;
-        let pending = runtime
-            .load_unified_history_since_with_staged(at(30, 8, 0))
-            .unwrap();
+        let pending = runtime.load_unified_history_since(at(30, 8, 0)).unwrap();
         assert!(pending.history.half_hour_buckets.is_empty());
-        assert!(matches!(
-            runtime.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(runtime.flush_staged().unwrap().is_some());
         assert_eq!(
             runtime
                 .load_unified_history_since(at(30, 8, 0))
@@ -1825,7 +1701,7 @@ mod tests {
         let history_root = directory.path().join("state/history-v1");
         let codex_home = directory.path().join("codex-home");
         drop(runtime);
-        let mut restarted = HistoryRuntime::new_with_project_mapping_store(
+        let restarted = HistoryRuntime::new_with_project_mapping_store(
             history_root,
             &codex_home,
             false,
@@ -2117,9 +1993,15 @@ mod tests {
     fn v2_local_runtime_writes_reserve_revisions_and_persist_marker() {
         let directory = tempdir().unwrap();
         let mut runtime = runtime(directory.path(), false);
-        runtime.ensure_v2_active().unwrap();
+        let active = runtime.ensure_v2_active().unwrap();
 
-        assert_eq!(runtime.load_v2_summary_backfill_attempt().unwrap(), None);
+        assert_eq!(
+            runtime
+                .source_history
+                .load_v2_summary_backfill_attempt(runtime.redaction_profile(), active.epoch())
+                .unwrap(),
+            None
+        );
         let first = runtime
             .record_local_observation(
                 &sample_observation(at(30, 9, 0), 111),
@@ -2172,7 +2054,10 @@ mod tests {
             .unwrap();
         assert!(complete.complete);
         assert_eq!(
-            runtime.load_v2_summary_backfill_attempt().unwrap(),
+            runtime
+                .source_history
+                .load_v2_summary_backfill_attempt(runtime.redaction_profile(), active.epoch())
+                .unwrap(),
             Some(complete)
         );
     }
@@ -2199,7 +2084,7 @@ mod tests {
             runtime.source_identity.node_id(),
             RedactionProfile::PreviewEnabled,
         );
-        let database = runtime.source_history.sqlite_database().unwrap();
+        let database = runtime.source_history.sqlite_database();
         let namespace = database.namespace(&bucket_directory).unwrap();
         database
             .write(|connection| {
@@ -2213,17 +2098,12 @@ mod tests {
             })
             .unwrap();
 
-        let history_root = runtime
-            .staging_history()
-            .history_root()
-            .unwrap()
-            .to_path_buf();
+        let history_root = runtime.history_root().to_path_buf();
         let codex_home = directory.path().join("codex-home");
         drop(runtime);
         let mut restarted = HistoryRuntime::new(history_root, &codex_home, false).unwrap();
         restarted.stage(&sample_observation(at(30, 15, 0), 222));
         let report = restarted.flush_staged().unwrap().unwrap();
-        let HistoryRuntimeWriteReport::V2(report) = report;
         assert_eq!(report.revision, 2);
         assert!(report.garbage_collection.attempted);
         let warning = report
@@ -2391,10 +2271,7 @@ mod tests {
         }
 
         runtime.stage(&sample_observation(starts_at, 15));
-        let before_flush = runtime
-            .load_unified_history_since_with_staged(at(30, 8, 0))
-            .unwrap();
-        assert_eq!(before_flush.backend, UnifiedHistoryBackend::V2);
+        let before_flush = runtime.load_unified_history_since(at(30, 8, 0)).unwrap();
         assert_eq!(before_flush.history.half_hour_buckets.len(), 1);
         assert_eq!(
             before_flush.history.half_hour_buckets[0]
@@ -2435,14 +2312,9 @@ mod tests {
         runtime.stage(&sample_observation(at(30, 9, 15), 555));
         assert!(!runtime.staging.complete_staged_flush(&old));
 
-        let durable_before_retry = runtime
-            .load_unified_history_since_with_staged(at(30, 8, 0))
-            .unwrap();
+        let durable_before_retry = runtime.load_unified_history_since(at(30, 8, 0)).unwrap();
         assert_eq!(durable_before_retry.history.half_hour_buckets.len(), 1);
-        assert!(matches!(
-            runtime.flush_staged().unwrap(),
-            Some(HistoryRuntimeWriteReport::V2(_))
-        ));
+        assert!(runtime.flush_staged().unwrap().is_some());
         let live = runtime.load_unified_history_since(at(30, 8, 0)).unwrap();
         assert_eq!(live.history.half_hour_buckets.len(), 2);
         assert_eq!(
@@ -2482,7 +2354,7 @@ mod tests {
         let report = v2_runtime
             .flush_staged_reconcile(at(30, 9, 0), at(30, 9, 30))
             .unwrap();
-        let Some(HistoryRuntimeWriteReport::V2(report)) = report else {
+        let Some(report) = report else {
             panic!("expected a v2 reconciliation report")
         };
         assert_eq!(report.bucket_tombstones, 1);
@@ -2500,7 +2372,7 @@ mod tests {
     fn summary_marker_uses_active_backend_and_pending_state() {
         let v2_directory = tempdir().unwrap();
         let mut v2_runtime = runtime(v2_directory.path(), false);
-        v2_runtime.ensure_v2_active().unwrap();
+        let active = v2_runtime.ensure_v2_active().unwrap();
         v2_runtime.stage(&sample_observation(at(30, 9, 0), 2));
         let partial = v2_runtime
             .mark_summary_backfill_attempt(at(30, 10, 0), true)
@@ -2512,12 +2384,36 @@ mod tests {
             .unwrap();
         assert!(complete.complete);
         assert_eq!(
-            v2_runtime.load_v2_summary_backfill_attempt().unwrap(),
+            v2_runtime
+                .source_history
+                .load_v2_summary_backfill_attempt(v2_runtime.redaction_profile(), active.epoch())
+                .unwrap(),
             Some(V2SummaryBackfillAttempt {
                 completed_at: complete.completed_at,
                 complete: true,
             })
         );
+    }
+
+    #[test]
+    fn cutover_rejects_a_recorder_guard_from_another_state_root() {
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        let other = runtime(left.path(), false);
+        let runtime = runtime(right.path(), false);
+        let TryRecorderInstanceLock::Acquired(guard) =
+            crate::service::try_acquire_recorder_instance_lock(other.history_root()).unwrap()
+        else {
+            panic!("isolated recorder slot unavailable");
+        };
+        assert!(
+            crate::history_application::activate_history_with_recorder(&runtime, &guard).is_err()
+        );
+        assert_eq!(
+            runtime.ownership.load_manifest().unwrap(),
+            OwnershipManifestStatus::Uninitialized
+        );
+        assert!(!runtime.source_history.sqlite_database().exists().unwrap());
     }
 
     #[test]
