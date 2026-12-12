@@ -10,6 +10,10 @@ fn native_usage_distinguishes_omitted_components_from_invalid_counts() {
         json!({"input_tokens": 1, "cached_input_tokens": null}),
         json!({"total_tokens": "18446744073709551616"}),
         json!({"output_tokens": 30, "reasoningOutputTokens": 31}),
+        json!({"totalTokens": 0, "unclassified_tokens": 0, "unclassifiedTokens": -2}),
+        json!({"input_tokens": 1, "inputTokens": 2, "total_tokens": 1}),
+        json!({"input_tokens": 2, "cached_input_tokens": 0, "cachedInputTokens": 1}),
+        json!({"cached_input_tokens": 0}),
     ] {
         assert!(parse_native_usage(&invalid).is_none(), "{invalid}");
     }
@@ -19,6 +23,46 @@ fn native_usage_distinguishes_omitted_components_from_invalid_counts() {
     assert_eq!(
         parse_native_usage(&json!({"totalTokens": 0})),
         Some(TokenUsage::default())
+    );
+    assert_eq!(
+        parse_native_usage(
+            &json!({"totalTokens": 400, "total_tokens": "400", "unclassifiedTokens": 0})
+        ),
+        parse_native_usage(&json!({"total_tokens": 400}))
+    );
+}
+
+#[test]
+fn native_request_validates_aliases_before_accepting_turn_evidence() {
+    use serde_json::json;
+    let mut row = json!({
+        "threadId":"child", "turnId":"new", "responseId":"id",
+        "usage":{"totalTokens":400}, "turnTokenUsage":{"totalTokens":400}
+    });
+    for (key, invalid) in [
+        ("thread_id", json!(false)),
+        ("turn_id", json!("other")),
+        ("response_id", json!("other")),
+        ("turn_token_usage", json!({"total_tokens":399})),
+        ("turn_token_usage", json!({"total_tokens":-1})),
+    ] {
+        let mut conflict = row.clone();
+        conflict[key] = invalid;
+        assert!(
+            native_request(conflict.as_object().unwrap()).is_none(),
+            "{conflict}"
+        );
+    }
+    row["turn_token_usage"] = json!({"total_tokens":400, "unclassified_tokens":0});
+    let parsed = native_request(row.as_object().unwrap()).unwrap();
+    assert_eq!(parsed.turn_usage, Some(parsed.usage));
+    row.as_object_mut().unwrap().remove("turn_token_usage");
+    row["turnTokenUsage"] = Value::Null;
+    assert!(
+        native_request(row.as_object().unwrap())
+            .unwrap()
+            .turn_usage
+            .is_none()
     );
 }
 

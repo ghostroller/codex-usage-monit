@@ -6,8 +6,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- Count usage once when a cumulative counter arrives before or after a request, including across nested turns, mixed log formats and quota updates. Preserve separate requests with identical token counts.
-- Reconcile active and archived copies even when ignored records shift line numbers. Keep inherited messages and usage out of child sessions when a malformed request precedes the first valid child request.
+- Count usage once across nested turns, mixed log formats, repeated responses and quota updates. Check later turn totals before merging equal-sized requests, including when several requests share a counter.
+- Reconcile active and archived copies across heartbeat and line number differences with or without content redaction. Normalize total-only usage and accept both spellings of turn totals. Reject conflicting aliases so malformed requests cannot bring inherited messages and usage into child sessions.
 - Keep output speed estimates independent of interleaved counters and duplicate attribution order. Exclude descendants with conflicting root IDs from combined turn speed.
 - Keep remote previews out of the TUI after restarting with `--redact-content` and mark incompatible retained sources as unavailable.
 - Resume interrupted SSH syncs after catalog switches, protect live data from rejected downgrades, and allow sync to finish when changing the content redaction setting.

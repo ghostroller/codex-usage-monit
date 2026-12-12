@@ -1,5 +1,5 @@
 use super::{config, timestamp, usage, write_jsonl};
-use codex_usage_monit::domain::EstimatedOutputSpeed;
+use codex_usage_monit::domain::{EstimatedOutputSpeed, RolloutDataset};
 use codex_usage_monit::rollout::{RolloutCache, scan_rollouts};
 use codex_usage_monit::time::{Duration, UtcTimestamp};
 use serde_json::{Value, json};
@@ -371,6 +371,212 @@ fn preceding_counter_keeps_a_distinct_legacy_call_or_repeated_response() {
         assert_eq!(
             dataset.calls[1].timestamp.to_rfc3339_millis_z(),
             timestamp(at(9_001))
+        );
+    }
+}
+
+fn replay_usage(records: &[Value], now: i64) -> RolloutDataset {
+    let dir = TempDir::new().unwrap();
+    write_jsonl(
+        &dir.path().join("sessions/rollout-replay.jsonl"),
+        records,
+        false,
+    );
+    scan_rollouts(&config(dir.path()), at(now)).unwrap()
+}
+
+fn cumulative_counter(ms: i64, turn: &str, count: u64) -> Value {
+    let mut sample = counter(ms, Some(turn));
+    sample["payload"]["info"]["total_token_usage"] =
+        usage(100 * count, 0, 300 * count, 0, 400 * count);
+    sample
+}
+
+#[test]
+fn replayed_response_cannot_subtract_usage_from_a_nested_counter() {
+    let first = request(1_000, "first", 300);
+    let records = [
+        row(0, "session_meta", json!({"id":"owner"})),
+        task(0, "task_started", "outer"),
+        first.clone(),
+        counter(1_001, Some("outer")),
+        first,
+        task(2_000, "task_started", "inner"),
+        cumulative_counter(3_000, "inner", 3),
+        turn_request(4_000, "inner", "later", 300),
+        cumulative_counter(4_001, "inner", 4),
+    ];
+    let dataset = replay_usage(&records, 5_000);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1_600);
+    assert_eq!(dataset.calls.len(), 3);
+    assert_eq!(dataset.calls[1].turn_id.as_deref(), Some("inner"));
+    assert_eq!(dataset.calls[1].tokens.total_tokens, 800);
+}
+
+#[test]
+fn later_turn_total_can_disprove_a_tentative_mirror_only_when_visible() {
+    for (same_response, extra_legacy) in [(false, true), (true, true), (false, false)] {
+        let mut rows = combined_counter_with_new_output(false);
+        rows.push(request(9_002, "second", 300));
+        let mut proof = request(12_000, if same_response { "second" } else { "third" }, 300);
+        let count = 2 + u64::from(!same_response) + u64::from(extra_legacy);
+        proof["payload"]["turn_token_usage"] = usage(100 * count, 0, 300 * count, 0, 400 * count);
+        rows.extend([output(10_000), proof]);
+        if !same_response {
+            rows.push(cumulative_counter(12_001, "outer", count));
+        }
+        let partial = replay_usage(&rows, 11_000);
+        assert_eq!(partial.tasks[0].token_usage.total_tokens, 800);
+        let final_data = replay_usage(&rows, 13_000);
+        assert_eq!(final_data.tasks[0].token_usage.total_tokens, count * 400);
+        assert_eq!(final_data.calls.len() as u64, count);
+    }
+}
+
+#[test]
+fn late_response_enrichment_uses_the_original_position_in_its_turn() {
+    for (response, through) in [("second", 2), ("third", 3)] {
+        for extra in [0, 1] {
+            let mut rows = combined_counter_with_new_output(false);
+            let mut enriched = request(12_000, response, 300);
+            let count = through + extra;
+            enriched["payload"]["turn_token_usage"] =
+                usage(100 * count, 0, 300 * count, 0, 400 * count);
+            rows.extend([
+                request(9_002, "second", 300),
+                request(10_000, "third", 300),
+                request(11_000, "fourth", 300),
+                enriched,
+            ]);
+            let dataset = replay_usage(&rows, 13_000);
+            assert_eq!(dataset.tasks[0].token_usage.total_tokens, (4 + extra) * 400);
+        }
+    }
+}
+
+#[test]
+fn full_native_prefix_can_establish_coverage_outside_the_flush_window() {
+    let mut rows = combined_counter_with_new_output(false);
+    let mut second = request(9_200, "second", 300);
+    second["payload"]["turn_token_usage"] = usage(200, 0, 600, 0, 800);
+    rows.push(second);
+    let dataset = replay_usage(&rows, 10_000);
+    assert_eq!(dataset.calls.len(), 2);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 800);
+}
+
+#[test]
+fn legacy_prefix_and_repeated_implicit_quota_use_the_resolved_counter_owner() {
+    for (keep_native, implicit_first, implicit_repeat) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let mut rows = combined_counter_with_new_output(true);
+        let mut sample = rows.pop().unwrap();
+        let mut next = request(9_002, "second", 300);
+        let expected = if keep_native {
+            next["payload"]["turn_token_usage"] = usage(300, 0, 1_000, 0, 1_300);
+            1_300
+        } else {
+            rows.retain(|r| r["type"] != "token_usage_record");
+            sample["payload"]["info"]["total_token_usage"] = usage(200, 0, 700, 0, 900);
+            next["payload"]["turn_token_usage"] = usage(200, 0, 700, 0, 900);
+            900
+        };
+        let mut repeated = sample.clone();
+        for (record, implicit) in [
+            (&mut sample, implicit_first),
+            (&mut repeated, implicit_repeat),
+        ] {
+            if implicit {
+                record["payload"].as_object_mut().unwrap().remove("turn_id");
+            }
+        }
+        repeated["payload"]["rate_limits"] =
+            json!({"limit_id":"codex","primary":{"used_percent":10,"window_minutes":300}});
+        rows.extend([sample, repeated, next]);
+        let dataset = replay_usage(&rows, 60_000);
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, expected);
+        assert_eq!(dataset.rate_observations.len(), 1);
+        assert_eq!(
+            dataset.rate_observations[0].turn_id.as_deref(),
+            Some("outer")
+        );
+    }
+}
+
+#[test]
+fn multiple_unreported_requests_are_acknowledged_before_a_new_legacy_call() {
+    for nested in [false, true] {
+        let mut rows = combined_counter_with_new_output(false);
+        rows.insert(4, request(6_000, "second", 300));
+        rows.pop();
+        let owner = if nested {
+            rows.push(task(9_000, "task_started", "inner"));
+            "inner"
+        } else {
+            "outer"
+        };
+        rows.push(cumulative_counter(9_001, owner, 3));
+        let dataset = replay_usage(&rows, 60_000);
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1_200);
+        assert_eq!(dataset.calls.len(), 3);
+        assert_eq!(dataset.calls[2].turn_id.as_deref(), Some(owner));
+        assert_eq!(dataset.calls[2].tokens.total_tokens, 400);
+    }
+}
+
+#[test]
+fn partial_batch_retains_the_remaining_outer_requests_for_the_inner_counter() {
+    for covered in [1, 2] {
+        let rows = [
+            row(0, "session_meta", json!({"id":"owner"})),
+            task(0, "task_started", "outer"),
+            request(1_000, "first", 300),
+            request(2_000, "second", 300),
+            request(3_000, "third", 300),
+            cumulative_counter(3_001, "outer", covered),
+            task(4_000, "task_started", "inner"),
+            cumulative_counter(5_000, "inner", 4),
+        ];
+        let dataset = replay_usage(&rows, 6_000);
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1_600);
+        assert_eq!(dataset.calls[3].turn_id.as_deref(), Some("inner"));
+        assert_eq!(dataset.calls[3].tokens.total_tokens, 400);
+    }
+}
+
+#[test]
+fn mirror_boundaries_compare_fractional_milliseconds_in_both_directions() {
+    for (micros, matched) in [(-500, false), (0, true), (100_000, true), (100_500, false)] {
+        let mut rows = combined_counter_with_new_output(false);
+        let anchor = at(9_001);
+        rows.last_mut().unwrap()["timestamp"] = json!(anchor.to_rfc3339());
+        let mut next = request(9_002, "second", 300);
+        next["timestamp"] = json!((anchor + Duration::microseconds(micros)).to_rfc3339());
+        rows.push(next);
+        let expected = if matched { 800 } else { 1_200 };
+        assert_eq!(
+            replay_usage(&rows, 60_000).tasks[0]
+                .token_usage
+                .total_tokens,
+            expected,
+            "{micros}"
+        );
+
+        let mut nested = nested_request();
+        let mut end = task(9_001, "task_complete", "inner");
+        end["timestamp"] = json!(anchor.to_rfc3339());
+        let mut late = counter(9_002, None);
+        late["timestamp"] = json!((anchor + Duration::microseconds(micros)).to_rfc3339());
+        nested.extend([end, late]);
+        assert_eq!(
+            replay_usage(&nested, 60_000).tasks[0]
+                .token_usage
+                .total_tokens,
+            expected - 400,
+            "{micros}"
         );
     }
 }

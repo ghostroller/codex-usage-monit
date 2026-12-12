@@ -4185,6 +4185,12 @@ mod tests {
             )
         };
         parser.record(&request(json!({"input_tokens":-100})));
+        parser.record(&request(json!({
+            "totalTokens":0, "unclassified_tokens":0, "unclassifiedTokens":-2
+        })));
+        parser.record(&request(
+            json!({"input_tokens":1, "inputTokens":2, "total_tokens":1}),
+        ));
         parser.record(&record(
             "event_msg",
             json!({"type":"user_message","message":"parent body","turn_id":"old"}),

@@ -3892,6 +3892,67 @@ fn archived_prefix_ignores_line_shifts_and_preserves_active_counter_diagnostics(
 }
 
 #[test]
+fn archived_prefix_aligns_activity_after_user_input_with_or_without_redaction() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |seconds| timestamp(now - SignedDuration::seconds(seconds));
+    let active = temp.path().join("sessions/rollout-active.jsonl");
+    let archived = temp.path().join("archived_sessions/rollout-copy.jsonl");
+    for message in [
+        json!({"timestamp":at(7),"type":"event_msg","payload":{
+            "type":"user_message","turn_id":"a","message":"Hello"
+        }}),
+        json!({"timestamp":at(7),"type":"response_item","payload":{
+            "type":"message","role":"user","turn_id":"a","content":[{"type":"input_text","text":"Hello"}]
+        }}),
+    ] {
+        let records = vec![
+            json!({"timestamp":at(8),"type":"session_meta","payload":{"id":"owner"}}),
+            json!({"timestamp":at(8),"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+            message,
+            json!({"timestamp":at(5),"type":"response_item","payload":{"type":"message","role":"assistant","turn_id":"a"}}),
+            json!({"timestamp":at(4),"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":usage(100,0,300,0,400),"last_token_usage":usage(100,0,300,0,400)
+            }}}),
+            json!({"timestamp":at(3),"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":usage(200,0,700,0,900),"last_token_usage":usage(100,0,400,0,500)
+            }}}),
+        ];
+        let mut longer = records.clone();
+        longer.insert(
+            3,
+            json!({"timestamp":at(6),"type":"heartbeat","payload":{}}),
+        );
+        for (local, copy) in [(&records, &longer), (&longer, &records)] {
+            write_jsonl(&active, local, false);
+            write_jsonl(&archived, copy, false);
+            for redact in [false, true] {
+                let mut scan_config = config(temp.path());
+                scan_config.redact_content = redact;
+                let dataset = scan_rollouts(&scan_config, now).unwrap();
+                assert_eq!(dataset.tasks[0].token_usage.total_tokens, 900);
+                assert_eq!(dataset.calls.len(), 2);
+                assert_eq!(
+                    dataset.tasks[0].title,
+                    if redact { "[redacted]" } else { "Hello" }
+                );
+            }
+        }
+        // A heartbeat must still lie between the input and the next output.
+        longer[3]["timestamp"] = json!(at(8));
+        write_jsonl(&active, &longer, false);
+        write_jsonl(&archived, &records, false);
+        let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+        assert!(
+            dataset
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("non-overlapping content timestamp order"))
+        );
+    }
+}
+
+#[test]
 fn archived_prefix_aligns_only_bounded_activity_away_from_request_pairs() {
     let temp = TempDir::new().unwrap();
     let now = UtcTimestamp::now();
@@ -4040,4 +4101,136 @@ fn marks_an_unclosed_turn_stale_after_the_active_grace_period() {
     assert_eq!(dataset.tasks[0].status_provenance, Provenance::Stale);
     assert_eq!(dataset.tasks[0].status_confidence, Confidence::Low);
     assert_eq!(dataset.turns[0].status, TurnStatus::Stale);
+}
+
+#[test]
+fn native_usage_normalizes_total_only_records_across_mirrors_and_archives() {
+    let now = UtcTimestamp::now();
+    let at = |ms| timestamp(now - SignedDuration::milliseconds(ms));
+    for archive in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let mut records = vec![
+            json!({"timestamp":at(3000),"type":"session_meta","payload":{"id":"owner"}}),
+            json!({"timestamp":at(2000),"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+            json!({"timestamp":at(1000),"type":"token_usage_record","payload":{
+                "thread_id":"owner","turn_id":"turn","response_id":"resp","usage":{"total_tokens":400}
+            }}),
+        ];
+        if archive {
+            write_jsonl(
+                &temp.path().join("archived_sessions/rollout-copy.jsonl"),
+                &records,
+                false,
+            );
+        } else {
+            records.push(json!({"timestamp":at(999),"type":"event_msg","payload":{
+                "type":"token_count","turn_id":"turn","info":{
+                    "total_token_usage":{"total_tokens":400},"last_token_usage":{"total_tokens":400}
+                }
+            }}));
+        }
+        records[2]["payload"]["usage"]["unclassified_tokens"] = json!(0);
+        write_jsonl(
+            &temp.path().join("sessions/rollout-active.jsonl"),
+            &records,
+            false,
+        );
+        let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+        assert!(dataset.warnings.is_empty(), "{:?}", dataset.warnings);
+        assert_eq!(dataset.calls.len(), 1);
+        assert_eq!(dataset.calls[0].tokens.unclassified_tokens, 400);
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 400);
+    }
+}
+
+#[test]
+fn native_usage_camel_case_turn_total_proves_or_disproves_a_mirror() {
+    let now = UtcTimestamp::now();
+    let at = |ms| timestamp(now - SignedDuration::milliseconds(ms));
+    let request = |ms, id: &str, n: u64| {
+        json!({"timestamp":at(ms),"type":"token_usage_record","payload":{
+            "threadId":"owner","turnId":"turn","responseId":id,
+            "usage":{"inputTokens":40,"outputTokens":260,"totalTokens":300},
+            "turnTokenUsage":{"inputTokens":40*n,"outputTokens":260*n,"totalTokens":300*n}
+        }})
+    };
+    for (prefix, expected) in [(false, 1), (true, 3)] {
+        let temp = TempDir::new().unwrap();
+        let mut records = vec![
+            json!({"timestamp":at(6000),"type":"session_meta","payload":{"id":"owner"}}),
+            json!({"timestamp":at(5500),"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+        ];
+        if prefix {
+            records.extend([
+                request(5000, "first", 1),
+                json!({"timestamp":at(3500),"type":"response_item","payload":{
+                    "type":"function_call_output","turn_id":"turn","call_id":"call"
+                }}),
+                json!({"timestamp":at(2000),"type":"response_item","payload":{
+                    "type":"message","role":"assistant","turn_id":"turn"
+                }}),
+            ]);
+        }
+        let count = if prefix { 2 } else { 1 };
+        records.push(json!({"timestamp":at(1000),"type":"event_msg","payload":{
+            "type":"token_count","turnId":"turn","info":{
+                "totalTokenUsage":usage(40*count,0,260*count,0,300*count),
+                "lastTokenUsage":usage(40,0,260,0,300)
+            }
+        }}));
+        records.push(request(999, "last", expected));
+        write_jsonl(
+            &temp.path().join("sessions/rollout-native.jsonl"),
+            &records,
+            false,
+        );
+        let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+        assert!(dataset.warnings.is_empty(), "{:?}", dataset.warnings);
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, expected * 300);
+        assert_eq!(dataset.calls.len() as u64, expected);
+    }
+}
+
+#[test]
+fn native_usage_conflicting_aliases_preserve_the_inherited_segment() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |ms| timestamp(now - SignedDuration::milliseconds(ms));
+    let request = |ms, tokens: Value| {
+        json!({"timestamp":at(ms),"type":"token_usage_record","payload":{
+            "threadId":"child","turnId":"turn","responseId":"id","usage":tokens
+        }})
+    };
+    write_jsonl(
+        &temp.path().join("sessions/rollout-child.jsonl"),
+        &[
+            json!({"timestamp":at(5000),"type":"session_meta","payload":{
+                "id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}
+            }}),
+            request(
+                4000,
+                json!({"totalTokens":0,"unclassified_tokens":0,"unclassifiedTokens":-2}),
+            ),
+            request(
+                3900,
+                json!({"input_tokens":1,"inputTokens":2,"totalTokens":1}),
+            ),
+            json!({"timestamp":at(3000),"type":"event_msg","payload":{
+                "type":"user_message","turn_id":"parent","message":"parent text"
+            }}),
+            json!({"timestamp":at(2000),"type":"event_msg","payload":{
+                "type":"token_count","turn_id":"parent","info":{
+                    "total_token_usage":{"total_tokens":3000},"last_token_usage":{"total_tokens":3000}
+                }
+            }}),
+            request(1000, json!({"totalTokens":300})),
+        ],
+        false,
+    );
+    let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+    assert_eq!(dataset.stats.skipped_lines, 2);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 300);
+    assert_ne!(dataset.tasks[0].title, "parent text");
+    assert_eq!(dataset.turns.len(), 1);
+    assert_eq!(dataset.turns[0].turn_id, "turn");
 }

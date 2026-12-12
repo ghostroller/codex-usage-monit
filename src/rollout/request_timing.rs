@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::domain::{AgentInteraction, EstimatedOutputSpeed, TokenUsage, UsageCall};
-use crate::time::UtcTimestamp;
+use crate::time::{Duration, UtcTimestamp};
 
 use super::parsed_events::ParsedEvents;
 use super::{
@@ -20,7 +20,10 @@ mod tree;
 const MIN_OUTPUT_TOKENS: u64 = 200;
 const MIN_DURATION_MS: u64 = 1_000;
 const MAX_TOKENS_PER_SECOND: u128 = 10_000;
-pub(super) const SAME_FLUSH_MS: i64 = 100;
+
+pub(super) fn same_flush(start: UtcTimestamp, end: UtcTimestamp) -> bool {
+    (Duration::ZERO..=Duration::milliseconds(100)).contains(&(end - start))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum TimingEvidenceKind {
@@ -155,8 +158,7 @@ impl<'a> RequestTiming<'a> {
                 // Keep its first timestamp without caching message content.
                 let anchor = previous_input
                     .filter(|(previous_source, first)| {
-                        *previous_source != source
-                            && at.signed_duration_since(*first).num_milliseconds() <= SAME_FLUSH_MS
+                        *previous_source != source && same_flush(*first, at)
                     })
                     .map_or(at, |(_, first)| first);
                 self.last_user_input = Some((source, anchor));
@@ -171,9 +173,8 @@ impl<'a> RequestTiming<'a> {
             TimingEvidenceKind::ModelOutput => {
                 // Older rollouts may append model items immediately after their
                 // token counter. Reloading that output must not anchor a new request.
-                if self.last_terminal_at.is_some_and(|end| {
-                    at.signed_duration_since(end).num_milliseconds() <= SAME_FLUSH_MS
-                }) && self.ready_at.is_none()
+                if self.last_terminal_at.is_some_and(|end| same_flush(end, at))
+                    && self.ready_at.is_none()
                 {
                     return;
                 }
@@ -228,12 +229,11 @@ impl<'a> RequestTiming<'a> {
         last: Option<TokenUsage>,
     ) -> Option<&'a str> {
         let (response_id, completed_at, usage) = self.pending_mirror?;
-        let delay = at?.signed_duration_since(completed_at).num_milliseconds();
         // A nonzero counter written in the same flush with different usage
         // cannot independently establish a separate >=1s request.
         (owner.is_none_or(|id| self.turn_id.as_deref() == Some(id))
             && self.ready_at.is_none()
-            && (0..=SAME_FLUSH_MS).contains(&delay)
+            && same_flush(completed_at, at?)
             && total.is_some_and(|total| total.has_valid_breakdown())
             && last
                 .is_some_and(|last| last.has_valid_breakdown() && !last.is_zero() && last != usage))
@@ -280,7 +280,7 @@ impl<'a> RequestTiming<'a> {
         let estimated_end = if let Some(tool) = tool_output.filter(|_| legacy_counter) {
             // Older rollouts sometimes emit token_count after tool execution.
             // Only same-flush writes put the last model output before that wait.
-            if tool > end || end.signed_duration_since(tool).num_milliseconds() > SAME_FLUSH_MS {
+            if !same_flush(tool, end) {
                 return None;
             }
             model_end?

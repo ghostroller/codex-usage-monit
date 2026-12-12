@@ -37,7 +37,7 @@ use request_timing::{RequestTiming, RequestTimingEvidence, TimingEvidenceKind, U
 const TURN_MESSAGE_PREVIEW_CHARS: usize = 72;
 const ROLLOUT_CACHE_FORMAT_VERSION: u32 = 3;
 // Bump when the projected event schema or replay semantics change.
-const ROLLOUT_PARSER_REVISION: u32 = 22;
+const ROLLOUT_PARSER_REVISION: u32 = 23;
 // Keep the historical flat namespace as a read-only migration source. The
 // active cache lives below a format/parser generation so an incompatible old
 // entry can neither shadow a current entry nor consume the current budget.
@@ -5787,9 +5787,7 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                             turn_id: request.turn_id.to_owned(),
                             response_id: request.response_id.to_owned(),
                             usage: request.usage,
-                            turn_usage: payload
-                                .get("turn_token_usage")
-                                .and_then(parse_native_usage),
+                            turn_usage: request.turn_usage,
                         })));
                 } else {
                     parsed.skipped_lines += 1;
@@ -6459,7 +6457,8 @@ fn replay_rollout_file(
                 let turn = ensure_turn(thread, turn_id);
                 // During replay this is the visible turn prefix, including
                 // legacy calls. Final totals are rebuilt from deduplicated calls.
-                if !timing.has_seen_response(response_id) {
+                let duplicate = timing.has_seen_response(response_id);
+                if !duplicate {
                     turn.token_usage.add_assign(*usage);
                 }
                 let model = turn.model.clone();
@@ -6488,6 +6487,11 @@ fn replay_rollout_file(
                     tokens: *usage,
                     request_usage_exact: usage.unclassified() == 0,
                 });
+                // Retain every copy for conflict detection, but a response
+                // already counted cannot become pending again after its mirror.
+                if duplicate {
+                    continue;
+                }
             }
             ParsedEvent::SessionMeta { timestamp, payload } => {
                 timing.reset_turns();
@@ -7272,38 +7276,82 @@ pub(crate) struct NativeRequest<'a> {
     pub(crate) turn_id: &'a str,
     pub(crate) response_id: &'a str,
     pub(crate) usage: TokenUsage,
+    turn_usage: Option<TokenUsage>,
+}
+
+// Compare parsed values so equivalent representations (e.g. 4 and "4")
+// agree, while a second, malformed spelling can never be hidden.
+fn native_field<'a, T: Eq>(
+    fields: &'a Map<String, Value>,
+    aliases: [&str; 2],
+    default: T,
+    parse: impl Fn(&'a Value) -> Option<T>,
+) -> Option<T> {
+    match aliases.map(|key| fields.get(key)) {
+        [None, None] => Some(default),
+        [Some(value), None] | [None, Some(value)] => parse(value),
+        [Some(left), Some(right)] => {
+            let value = parse(left)?;
+            (value == parse(right)?).then_some(value)
+        }
+    }
 }
 
 // Both detail and rollout readers must validate the same evidence before
 // ending a fork's inherited segment. The caller checks the thread owner.
 pub(crate) fn native_request(payload: &Map<String, Value>) -> Option<NativeRequest<'_>> {
-    let turn_id = string_field_in(payload, &["turn_id", "turnId"])?;
-    let response_id = string_field_in(payload, &["response_id", "responseId"])?;
-    if turn_id.trim().is_empty() || response_id.trim().is_empty() || response_id.len() > 1024 {
+    let id =
+        |keys| native_field(payload, keys, "", Value::as_str).filter(|id| !id.trim().is_empty());
+    id(["thread_id", "threadId"])?;
+    let turn_id = id(["turn_id", "turnId"])?;
+    let response_id = id(["response_id", "responseId"])?;
+    if response_id.len() > 1024 {
         return None;
     }
     Some(NativeRequest {
         turn_id,
         response_id,
         usage: parse_native_usage(payload.get("usage")?)?,
+        turn_usage: native_field(
+            payload,
+            ["turn_token_usage", "turnTokenUsage"],
+            None,
+            |value| {
+                if value.is_null() {
+                    Some(None)
+                } else {
+                    parse_native_usage(value).map(Some)
+                }
+            },
+        )?,
     })
 }
 
 // Only omitted components may default to zero for native evidence.
 fn parse_native_usage(value: &Value) -> Option<TokenUsage> {
     let fields = value.as_object()?;
-    let mut usage = parse_token_usage(value)?;
-    for key in TOKEN_USAGE_FIELDS {
-        if let Some(component) = fields.get(*key) {
-            unsigned_value(component)?;
-        }
+    let count = |keys| native_field(fields, keys, None, |value| unsigned_value(value).map(Some));
+    let input = count(["input_tokens", "inputTokens"])?;
+    let output = count(["output_tokens", "outputTokens"])?;
+    let total = count(["total_tokens", "totalTokens"])?;
+    // Cache and reasoning subsets alone cannot establish a request.
+    if input.is_none() && output.is_none() && total.is_none() {
+        return None;
     }
-    if let Some(unclassified) = fields
-        .get("unclassified_tokens")
-        .or_else(|| fields.get("unclassifiedTokens"))
-    {
-        usage.unclassified_tokens = unsigned_value(unclassified)?;
-    }
+    let input_tokens = input.unwrap_or_default();
+    let output_tokens = output.unwrap_or_default();
+    let component = |keys| native_field(fields, keys, 0, unsigned_value);
+    let mut usage = TokenUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens: total.unwrap_or(input_tokens.checked_add(output_tokens)?),
+        cached_input_tokens: component(["cached_input_tokens", "cachedInputTokens"])?,
+        cache_write_input_tokens: component(["cache_write_input_tokens", "cacheWriteInputTokens"])?,
+        reasoning_output_tokens: component(["reasoning_output_tokens", "reasoningOutputTokens"])?,
+        unclassified_tokens: component(["unclassified_tokens", "unclassifiedTokens"])?,
+    };
+    // Canonicalize total-only records before archive and mirror comparisons.
+    usage.unclassified_tokens = usage.unclassified();
     usage.has_valid_breakdown().then_some(usage)
 }
 

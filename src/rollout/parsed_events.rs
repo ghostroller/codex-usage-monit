@@ -103,6 +103,9 @@ impl ParsedFile {
                 {
                     Some(*timestamp)
                 }
+                // A visible preview follows the same input's RequestTiming.
+                // Its timestamp can be inferred, so never start a new anchor here.
+                ParsedEvent::UserMessage { timestamp, .. } => anchor.filter(|at| at == timestamp),
                 _ => activity_anchor(active),
             };
             if active == copy {
