@@ -253,6 +253,7 @@ fn rollout_memory_boxed_token_count_preserves_legacy_json() {
     };
 
     assert_eq!(counter.line_number, 17);
+    assert!(counter.turn_id.is_none());
     assert_eq!(counter.total_usage.unwrap().total_tokens, 39);
     assert_eq!(counter.last_usage.unwrap().cache_write_input_tokens, 2);
     let limits = counter.rate_limits.as_ref().unwrap();
@@ -424,7 +425,7 @@ fn rollout_memory_previous_parser_entries_are_reparsed_for_timing_evidence() {
         redact_content: false,
     };
     let current_entry = persistent_entry_path(&cache_root, &key, &source);
-    let previous_entries = [14, 15, 16, 17, 18].map(|revision| {
+    let previous_entries = [14, 15, 16, 17, 18, 19].map(|revision| {
         let path = cache_root
             .join(ROLLOUT_CACHE_DIRECTORY)
             .join(format!("format-3-parser-{revision}"))

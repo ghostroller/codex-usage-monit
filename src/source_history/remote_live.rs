@@ -168,16 +168,22 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         journal_generation: Option<NonZeroU64>,
     ) -> io::Result<Option<NonZeroU64>> {
-        Ok(self
-            .load_remote_live_state(&source_generation.node_id)?
-            .filter(|state| {
-                state.source_generation == *source_generation
-                    && state.revisions == *revisions
-                    && state.redaction_profile == redaction_profile
-                    && journal_generation.is_some()
-                    && state.journal_generation == journal_generation
-            })
-            .map(|state| state.live_revision))
+        self.read_snapshot(|reader| {
+            let metadata =
+                self.sqlite_source_metadata(reader.connection, &source_generation.node_id, None)?;
+            if metadata.aggregate_redaction_profile() != redaction_profile {
+                return Ok(None);
+            }
+            Ok(self
+                .remote_live_state_on(reader.connection, metadata)?
+                .filter(|state| {
+                    state.source_generation == *source_generation
+                        && state.revisions == *revisions
+                        && journal_generation.is_some()
+                        && state.journal_generation == journal_generation
+                })
+                .map(|state| state.live_revision))
+        })
     }
 
     pub fn load_remote_live_state(
@@ -211,7 +217,11 @@ impl SourceHistoryStore {
         Ok(Some(stored.into_public(metadata)))
     }
 
-    pub fn load_included_remote_live_states(&self) -> io::Result<Vec<SourceRemoteLiveSnapshot>> {
+    /// Only open namespaces permitted by the caller's current privacy policy.
+    pub fn load_included_remote_live_states(
+        &self,
+        query: RedactionProfile,
+    ) -> io::Result<Vec<SourceRemoteLiveSnapshot>> {
         self.sqlite_database()
             .read_if_exists(|connection| {
                 let reader = SourceHistoryReader {
@@ -220,7 +230,7 @@ impl SourceHistoryStore {
                 };
                 let mut states = Vec::new();
                 for metadata in reader.list_source_metadata()? {
-                    if metadata.include_in_aggregates()
+                    if metadata.included_remote_for(query)
                         && let Some(state) = self.remote_live_state_on(connection, metadata)?
                     {
                         states.push(state);
@@ -461,6 +471,7 @@ fn validate_quality_reasons(reasons: &[String], subject: &str) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_history::database;
     use crate::time::Duration;
     use tempfile::tempdir;
 
@@ -506,6 +517,69 @@ mod tests {
             )
             .unwrap();
         (directory, store, source)
+    }
+
+    #[test]
+    fn redacted_live_queries_skip_unreadable_previews_and_keep_redacted_sources() {
+        let (_directory, store, source) = fixture();
+        let revisions = crate::remote_agent::current_revisions();
+        store
+            .record_remote_live_state_unfenced(
+                &source,
+                &revisions,
+                RedactionProfile::Redacted,
+                NonZeroU64::new(1).unwrap(),
+                true,
+                &full_live(1, at(12, 0)),
+                &[],
+                at(12, 0),
+                at(12, 1),
+                true,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let mut preview = source.clone();
+        preview.node_id = "node-22222222222222222222222222222222".parse().unwrap();
+        store
+            .save_source_metadata(
+                &SourceMetadata::new_with_redaction_profile(
+                    preview.node_id.clone(),
+                    SourceKind::Ssh,
+                    "preview",
+                    RedactionProfile::PreviewEnabled,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        // Malformed data makes a read-then-filter implementation fail.
+        let database = store.sqlite_database();
+        let path = store.remote_live_path(&preview.node_id, RedactionProfile::PreviewEnabled);
+        let key = database.namespace(&path).unwrap();
+        database
+            .write(|connection| database::set_state(connection, &key, &"invalid"))
+            .unwrap();
+        assert!(
+            store
+                .load_included_remote_live_states(RedactionProfile::PreviewEnabled)
+                .is_err()
+        );
+        let states = store
+            .load_included_remote_live_states(RedactionProfile::Redacted)
+            .unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].source_generation, source);
+        assert_eq!(
+            store
+                .remote_live_revision_for_binding(
+                    &preview,
+                    &revisions,
+                    RedactionProfile::Redacted,
+                    NonZeroU64::new(1),
+                )
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

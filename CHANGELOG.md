@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Count each request once when its usage counter arrives just after a nested turn ends or after an intervening quota update. Exclude subagent turns with conflicting root IDs from combined output speed.
+- Keep remote title and message previews out of the TUI when restarting with `--redact-content`.
+- Reclaim superseded remote history after catalog changes and honor the recorder service's configured project mapping file during sync.
+- Refresh Summary and Trends after concurrent recorder writes and update the source picker when retained SSH sources change.
+- Keep complete API cost totals marked as complete when only account quota history is unavailable.
+
 ## [0.8.0] - 2026-12-12
 
 ### Added

@@ -91,9 +91,9 @@ use crate::history_application::interactive::refresh::{
 };
 #[cfg(test)]
 use crate::history_application::interactive::refresh::{
-    TuiHistoryCacheEffect, TuiHistoryStageMode, flush_or_reload_history_if_due,
-    stage_and_load_history, stage_and_load_history_selected,
-    stage_and_load_history_selected_with_mode, tui_history_cache_effect,
+    TuiHistoryStageMode, flush_or_reload_history_if_due, stage_and_load_history,
+    stage_and_load_history_selected, stage_and_load_history_selected_with_mode,
+    tui_history_cache_effect,
 };
 use crate::history_application::interactive::{
     DeferredTuiHistoryPreparation, TuiHistoryProjection, TuiHistorySourceState, TuiHistoryStore,
@@ -101,8 +101,8 @@ use crate::history_application::interactive::{
 };
 #[cfg(test)]
 use crate::history_application::interactive::{
-    TUI_HISTORY_PROFILE_BUSY_WARNING, TuiHistoryBackend, TuiHistoryRuntimePreparation,
-    prepare_tui_history_runtime, tui_history_store_from_binding,
+    TUI_HISTORY_PROFILE_BUSY_WARNING, TuiHistoryBackend, TuiHistoryCacheEffect,
+    TuiHistoryRuntimePreparation, prepare_tui_history_runtime, tui_history_store_from_binding,
 };
 use crate::history_application::{SummaryBackfillObservation, report_history_observation};
 #[cfg(test)]
@@ -2471,7 +2471,6 @@ struct App {
     history_source_loading: bool,
     history_source_generation: u64,
     history_local_source_id: Option<NodeId>,
-    history_remote_sources: Vec<(NodeId, String)>,
     recorder_health: RecorderHealth,
     theme: Theme,
     view: View,
@@ -2633,7 +2632,6 @@ impl App {
             history_source_loading: false,
             history_source_generation: 0,
             history_local_source_id: None,
-            history_remote_sources: Vec::new(),
             recorder_health: RecorderHealth::default(),
             theme,
             view: View::Overview,
@@ -3673,8 +3671,8 @@ impl App {
         if let Some(local_source_id) = self.history_local_source_id.as_ref() {
             choices.push(HistorySourceSelection::Local(local_source_id.clone()));
         }
-        for (source_id, _) in &self.history_remote_sources {
-            let selection = HistorySourceSelection::Remote(source_id.clone());
+        for source in &self.remote_sources.history_sources {
+            let selection = HistorySourceSelection::Remote(source.source_id().clone());
             if !choices.contains(&selection) {
                 choices.push(selection);
             }
@@ -3754,15 +3752,17 @@ impl App {
                         (host
                             .expected_source()
                             .is_some_and(|source| &source.node_id == source_id))
-                        .then(|| host.id().to_owned())
+                        .then_some(host.id())
                     })
                 });
                 let history_label = self
-                    .history_remote_sources
+                    .remote_sources
+                    .history_sources
                     .iter()
-                    .find_map(|(candidate, label)| (candidate == source_id).then_some(label))
+                    .find(|source| source.source_id() == source_id)
+                    .map(SourceMetadata::display_label)
                     .filter(|label| !label.is_empty());
-                host_label.or_else(|| history_label.cloned()).map_or_else(
+                host_label.or(history_label).map_or_else(
                     || format!("SSH {}", compact_node_id(source_id)),
                     |host| format!("SSH {host}"),
                 )
@@ -4072,13 +4072,6 @@ impl App {
         config_busy: bool,
         refreshed_history: bool,
     ) -> bool {
-        let selected_host = self.selected_remote_host_id();
-        let selected_source = self
-            .selected_detached_remote_source()
-            .map(|source| source.source_id().clone());
-        let selected_project_mapping = self
-            .selected_project_mapping_row()
-            .map(ProjectMappingSettingsRow::selection_key);
         let now = Instant::now();
         self.remote_config_retry_not_before =
             config_busy.then(|| now.checked_add(REMOTE_CONFIG_BUSY_RETRY).unwrap_or(now));
@@ -4096,6 +4089,19 @@ impl App {
         if reloaded.health_error.is_some() {
             reloaded.health.clone_from(&self.remote_sources.health);
         }
+        self.replace_remote_sources(reloaded)
+    }
+
+    // Bootstrap and subsequent Settings reloads publish one list for the
+    // source selector, detail enrichment and remote settings controls.
+    fn replace_remote_sources(&mut self, reloaded: RemoteSourcesState) -> bool {
+        let selected_host = self.selected_remote_host_id();
+        let selected_source = self
+            .selected_detached_remote_source()
+            .map(|source| source.source_id().clone());
+        let selected_project_mapping = self
+            .selected_project_mapping_row()
+            .map(ProjectMappingSettingsRow::selection_key);
         let changed = reloaded != self.remote_sources;
         self.remote_sources = reloaded;
         if let Some(selected_host) = selected_host
@@ -8635,7 +8641,10 @@ fn apply_refresh_completion_at(
             app.invalidate_overview_rows();
         }
         app.history_local_source_id = source_state.local_source_id;
-        app.history_remote_sources = source_state.remote_sources;
+        app.replace_remote_sources(RemoteSourcesState {
+            history_sources: source_state.remote_sources,
+            ..app.remote_sources.clone()
+        });
         app.remote_source_history_store = source_state.source_history_store;
         app.history_initialization_pending = false;
         app.last_remote_source_metadata_reload = None;

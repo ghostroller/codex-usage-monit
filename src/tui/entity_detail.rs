@@ -883,7 +883,7 @@ fn detail_enrichment_target(app: &App) -> Option<DetailReadTarget> {
             ) || (matches!(
                 app.history_source_applied_selection,
                 HistorySourceSelection::AllIncluded
-            ) && !app.history_remote_sources.is_empty())
+            ) && !app.remote_sources.history_sources.is_empty())
             {
                 return None;
             }

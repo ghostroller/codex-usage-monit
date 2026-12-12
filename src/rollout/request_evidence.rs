@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use crate::domain::TokenUsage;
 use crate::time::UtcTimestamp;
 
+use super::request_timing::SAME_FLUSH_MS;
 use super::{
     NATIVE_USAGE_EVENT_ID_PREFIX, ParsedEvent, ParsedEvents, RequestUsageEvent, RolloutDataset,
     ThreadBuilder, TokenCountEvent, push_replay_warning,
@@ -56,18 +57,91 @@ pub(super) fn covered_request_prefixes(
         .collect()
 }
 
-pub(super) fn counter_mirrors_request(
-    request: Option<&RequestUsageEvent>,
-    counter_turn: Option<&str>,
-    counter: &TokenCountEvent,
-) -> bool {
-    request.is_some_and(|request| {
-        counter_turn == Some(request.turn_id.as_str())
-            && counter.last_usage == Some(request.usage)
-            && counter.total_usage.is_some_and(|total| {
-                total.has_valid_breakdown() && total.total_tokens >= request.usage.total_tokens
-            })
-    })
+/// A native request can account for one subsequent usage counter. Quota-only
+/// notifications do not provide any token evidence and must not consume it.
+#[derive(Default)]
+pub(super) struct PendingMirror<'a> {
+    request: Option<&'a RequestUsageEvent>,
+    finished_at: Option<UtcTimestamp>,
+}
+
+impl<'a> PendingMirror<'a> {
+    /// Called after replay so a refreshed outer context can be distinguished
+    /// from a context that actually took over the active turn.
+    pub(super) fn observe(&mut self, event: &'a ParsedEvent, thread: &ThreadBuilder) {
+        if matches!(event, ParsedEvent::TokenCount(_)) {
+            return;
+        }
+        self.finished_at = None;
+        match event {
+            ParsedEvent::RequestUsage(request) => self.request = Some(request),
+            ParsedEvent::TaskStarted { .. }
+            | ParsedEvent::SessionMeta { .. }
+            | ParsedEvent::ForeignCounterBaseline { .. } => self.request = None,
+            ParsedEvent::TaskComplete {
+                timestamp, turn_id, ..
+            }
+            | ParsedEvent::TurnAborted {
+                timestamp, turn_id, ..
+            } if self
+                .request
+                .is_some_and(|request| request.turn_id == *turn_id) =>
+            {
+                self.finished_at = Some(*timestamp);
+            }
+            ParsedEvent::TurnContext { .. }
+            | ParsedEvent::TaskComplete { .. }
+            | ParsedEvent::TurnAborted { .. }
+                if self.request.is_some_and(|request| {
+                    thread.counter_turn_id(None) != Some(request.turn_id.as_str())
+                }) =>
+            {
+                self.request = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn take_owner(
+        &mut self,
+        thread: &ThreadBuilder,
+        counter: &TokenCountEvent,
+    ) -> Option<&'a str> {
+        if counter.total_usage.is_none() && counter.last_usage.is_none() {
+            return None;
+        }
+        let request = self.request.take()?;
+        let total = counter.total_usage?;
+        if counter.last_usage != Some(request.usage)
+            || !total.has_valid_breakdown()
+            || total.total_tokens < request.usage.total_tokens
+        {
+            return None;
+        }
+        let owner = request.turn_id.as_str();
+        if let Some(explicit) = counter.turn_id.as_deref() {
+            return (explicit == owner).then_some(owner);
+        }
+        if thread.counter_turn_id(None) == Some(owner) {
+            return Some(owner);
+        }
+
+        // Ending a nested turn resumes its caller before the final mirror
+        // can arrive. Without an explicit owner, only an adjacent same-flush
+        // counter with the exact increment can safely follow the finished turn.
+        let finished = self.finished_at?;
+        let delay = counter
+            .timestamp
+            .signed_duration_since(finished)
+            .num_milliseconds();
+        let delta = total.delta_from(thread.previous_cumulative.unwrap_or_default());
+        (counter.has_explicit_timestamp
+            && request.has_explicit_timestamp
+            && request.timestamp <= finished
+            && (0..=SAME_FLUSH_MS).contains(&delay)
+            && delta == Some(request.usage))
+        .then_some(owner)
+    }
 }
 
 pub(super) fn deduplicate_native_calls(

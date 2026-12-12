@@ -17,7 +17,7 @@ mod tree;
 const MIN_OUTPUT_TOKENS: u64 = 200;
 const MIN_DURATION_MS: u64 = 1_000;
 const MAX_TOKENS_PER_SECOND: u128 = 10_000;
-const SAME_FLUSH_MS: i64 = 100;
+pub(super) const SAME_FLUSH_MS: i64 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum TimingEvidenceKind {

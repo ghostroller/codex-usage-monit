@@ -1,5 +1,5 @@
 //! Schedule interactive staging, history projection and recorder health as one delivery.
-use super::{HISTORY_FLUSH_INTERVAL, TuiHistoryProjection, TuiHistoryStore};
+use super::{HISTORY_FLUSH_INTERVAL, TuiHistoryCacheEffect, TuiHistoryProjection, TuiHistoryStore};
 use crate::domain::TaskRecord;
 use crate::event_log::{EventLog, LogLevel};
 #[cfg(test)]
@@ -205,13 +205,6 @@ pub(crate) enum TuiHistoryStageMode {
     Full,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TuiHistoryCacheEffect {
-    Preserve,
-    RebaseRevision,
-    Invalidate,
-}
-
 pub(crate) fn tui_history_cache_effect(
     write_result: &io::Result<Option<LocalObservationWriteReport>>,
 ) -> TuiHistoryCacheEffect {
@@ -227,7 +220,7 @@ pub(crate) fn tui_history_cache_effect(
                 .saturating_add(report.session_digests.shards_written)
                 .saturating_add(report.garbage_collection.shards_pruned);
             if shards_written == 0 && report.garbage_collection.warning.is_none() {
-                TuiHistoryCacheEffect::RebaseRevision
+                TuiHistoryCacheEffect::RebaseRevision(report.revision)
             } else {
                 TuiHistoryCacheEffect::Invalidate
             }
@@ -309,14 +302,7 @@ pub(crate) fn stage_and_load_history_selected_with_mode(
     let record_elapsed = record_started.elapsed();
     let load_started = Instant::now();
     let cache_effect = tui_history_cache_effect(&write_result);
-    if cache_effect == TuiHistoryCacheEffect::Invalidate {
-        store.invalidate_projection_cache();
-    }
-    let cached = match cache_effect {
-        TuiHistoryCacheEffect::Preserve => store.cached_projection(selection, since, false),
-        TuiHistoryCacheEffect::RebaseRevision => store.cached_projection(selection, since, true),
-        TuiHistoryCacheEffect::Invalidate => None,
-    };
+    let cached = store.cached_projection(selection, since, cache_effect);
     let cache_hit = cached.is_some();
     let mut projection =
         cached.unwrap_or_else(|| store.load_since_with_staged_selected(selection, since));
@@ -417,16 +403,7 @@ pub(crate) fn flush_or_reload_history_if_due(
     let load_started = Instant::now();
     let since = history_view_since(now);
     let cache_effect = tui_history_cache_effect(&write_result);
-    if cache_effect == TuiHistoryCacheEffect::Invalidate {
-        store.invalidate_projection_cache();
-    }
-    let cache_valid = match cache_effect {
-        TuiHistoryCacheEffect::Preserve => store.projection_cache_valid(selection, since, false),
-        TuiHistoryCacheEffect::RebaseRevision => {
-            store.projection_cache_valid(selection, since, true)
-        }
-        TuiHistoryCacheEffect::Invalidate => false,
-    };
+    let cache_valid = store.projection_cache_valid(selection, since, cache_effect);
     if cache_valid && !record_performed {
         perf_log.record_history_runtime(total_started.elapsed());
         return None;

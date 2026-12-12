@@ -1,5 +1,55 @@
 use super::*;
 
+#[test]
+fn history_source_choices_follow_successful_metadata_reloads() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = interaction_test_app(0, 0);
+    install_remote_sources_fixture(&mut app, directory.path(), UtcTimestamp::now());
+    let id: NodeId = "node-22222222222222222222222222222222".parse().unwrap();
+    let selection = HistorySourceSelection::Remote(id.clone());
+    assert!(!app.history_source_choices().contains(&selection));
+    let mut detached = SourceMetadata::new(id.clone(), SourceKind::Ssh, "archived lab").unwrap();
+    detached.set_detached(true);
+    detached.set_include_in_aggregates(false);
+    let history_store = SourceHistoryStore::new(
+        directory.path().join("source-history"),
+        "0123456789abcdef".parse().unwrap(),
+    );
+    history_store.save_source_metadata(&detached).unwrap();
+    app.remote_source_history_store = Some(history_store.clone());
+    app.reload_remote_sources_with_history(true);
+    app.settle_settings_io();
+    assert_eq!(app.remote_sources.history_sources, vec![detached]);
+    assert!(app.history_source_choices().contains(&selection));
+    assert_eq!(app.history_source_label(&selection), "SSH archived lab");
+
+    app.remote_source_history_store = None;
+    app.reload_remote_sources_with_history(true);
+    app.settle_settings_io();
+    assert!(app.remote_sources.history_error.is_some());
+    assert!(app.history_source_choices().contains(&selection));
+    assert_eq!(app.history_source_label(&selection), "SSH archived lab");
+
+    history_store
+        .update_source_metadata(&id, |source| source.set_display_label("retired lab"))
+        .unwrap();
+    app.remote_source_history_store = Some(history_store);
+    app.reload_remote_sources_with_history(true);
+    app.settle_settings_io();
+    assert!(app.remote_sources.history_error.is_none());
+    assert_eq!(app.history_source_label(&selection), "SSH retired lab");
+
+    // After a purge, only a persisted exact selection keeps the unavailable
+    // source in the cycle. Cycling away must drop it from subsequent choices.
+    app.request_history_source(selection.clone());
+    let mut purged = app.remote_sources.clone();
+    purged.history_sources.clear();
+    assert!(app.apply_remote_sources(purged, false, true));
+    assert!(app.history_source_choices().contains(&selection));
+    app.cycle_history_source();
+    assert!(!app.history_source_choices().contains(&selection));
+}
+
 fn settings_and_health_panels(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(180, 64)).unwrap();
     terminal

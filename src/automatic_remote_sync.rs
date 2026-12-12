@@ -1058,6 +1058,7 @@ mod tests {
     #[derive(Default)]
     struct CompleteAutomaticTransport {
         calls: usize,
+        project_key: Option<crate::source_model::ObservedProjectKey>,
     }
 
     impl RemoteDeltaTransport for CompleteAutomaticTransport {
@@ -1088,7 +1089,7 @@ mod tests {
                 .map_or_else(|| NonZeroU64::new(1).unwrap(), |cursor| cursor.generation);
             let sequence = delta.delta_cursor.map_or(0, |cursor| cursor.sequence);
             let observed_at = delta.range.to;
-            Ok(RemoteExchangeReport {
+            let mut report = RemoteExchangeReport {
                 response: RemoteExportResponse {
                     protocol_version: REMOTE_PROTOCOL_VERSION,
                     server_version: "0.4.0-test".parse::<BinaryVersion>().unwrap(),
@@ -1147,7 +1148,39 @@ mod tests {
                 response_bytes: 256,
                 response_decoded_bytes: 256,
                 stderr_bytes: 0,
-            })
+            };
+            if let Some(key) = self.project_key.clone()
+                && delta.include_live
+                && delta.known_live_revision.is_none()
+            {
+                use crate::remote_protocol::{
+                    RemoteGitRepositoryEvidence, RemoteLiveTask, RemoteProjectDescriptor,
+                };
+                let RemoteExportResponseBody::Delta { payload, .. } = &mut report.response.result
+                else {
+                    unreachable!()
+                };
+                let live = payload.live.as_mut().unwrap().snapshot.as_mut().unwrap();
+                live.tasks.push(RemoteLiveTask {
+                    thread_id: "remote-thread".parse().unwrap(),
+                    parent_thread_id: None,
+                    observed_project_key: Some(key.clone()),
+                    title_preview: None,
+                    created_at: None,
+                    updated_at: observed_at,
+                    status: crate::domain::TaskStatus::Running,
+                    token_usage: Default::default(),
+                    turn_count: 0,
+                });
+                payload.project_descriptors.push(RemoteProjectDescriptor {
+                    observed_project_key: key,
+                    display_label: "remote project".parse().unwrap(),
+                    git_evidence: RemoteGitRepositoryEvidence::Unavailable,
+                });
+                payload.stats.live_tasks_emitted = 1;
+                payload.stats.project_descriptors_emitted = 1;
+            }
+            Ok(report)
         }
     }
 
@@ -1897,6 +1930,72 @@ mod tests {
         assert_eq!(
             metadata.aggregate_redaction_profile(),
             RedactionProfile::PreviewEnabled
+        );
+    }
+
+    #[test]
+    fn automatic_sync_respects_explicit_project_mapping_file() {
+        let directory = tempdir().unwrap();
+        let state_root = directory.path().join("state");
+        let codex_home = directory.path().join("codex-home");
+        std::fs::create_dir(&codex_home).unwrap();
+        let explicit = ProjectMappingStore::new(directory.path().join("service/custom.json"));
+        explicit.load_or_create().unwrap();
+        let mut runtime = HistoryRuntime::new_with_project_mapping_store(
+            state_root.join("history-v1"),
+            &codex_home,
+            false,
+            explicit.clone(),
+        )
+        .unwrap();
+        runtime.ensure_v2_active().unwrap();
+        let remote_node = if runtime.source_identity().node_id().as_str() == NODE_A {
+            NODE_B
+        } else {
+            NODE_A
+        };
+        drop(runtime);
+        let remote = source(remote_node);
+        let (store, config) =
+            configured_store(directory.path().join("config/remotes.json"), remote.clone());
+        let selected =
+            RemoteSyncHostSnapshot::capture_for_automatic(&config, config.host("dev").unwrap())
+                .unwrap();
+        let key: crate::source_model::ObservedProjectKey =
+            format!("opk-hmac-sha256-v1-{}", "a".repeat(64))
+                .parse()
+                .unwrap();
+        let mut executor =
+            FilesystemAutomaticRemoteSyncExecutor::with_transports_and_project_mapping_store(
+                state_root.clone(),
+                local_collect_config(codex_home, false),
+                store,
+                AutomaticRemoteInitializationPolicy::RequireSqliteActive,
+                CompleteAutomaticTransport {
+                    project_key: Some(key.clone()),
+                    ..Default::default()
+                },
+                DeferredRemoteFactTransport,
+                explicit.clone(),
+            );
+        let report = executor
+            .sync_host(&selected, RemoteSyncLimits::default())
+            .unwrap();
+        assert_eq!(report.completion, RemoteSyncCompletion::Complete);
+        assert_eq!(executor.transport.calls, 1);
+        assert!(
+            explicit
+                .load()
+                .unwrap()
+                .projection()
+                .resolve(&remote.node_id, &key)
+                .is_some()
+        );
+        assert!(
+            !state_root
+                .join("test-config/project-mappings.json")
+                .try_exists()
+                .unwrap()
         );
     }
 

@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn root_only_replays_validate_but_do_not_establish_turn_links() {
+    let matching = TurnCausalityEvidence::RootOnly("root".into());
+    let full = TurnCausalityEvidence::Observed(TurnCausality {
+        parent_turn_id: Some("parent".into()),
+        root_turn_id: Some("root".into()),
+    });
+    let conflict = TurnCausalityEvidence::RootOnly("elsewhere".into());
+    for (first, second) in [(&matching, &full), (&full, &matching)] {
+        let mut evidence = first.clone();
+        evidence.observe("child", second);
+        assert_eq!(evidence, full);
+        evidence.observe("child", &conflict);
+        evidence.observe("child", &matching);
+        assert_eq!(evidence, TurnCausalityEvidence::Conflicting);
+    }
+}
+
+#[test]
 fn fallback_usage_event_identity_is_path_independent_and_semantically_stable() {
     let timestamp = UtcTimestamp::from_utc(2026, 8, 30, 10, 11, 12).unwrap();
     let cumulative = TokenUsage {
@@ -60,6 +78,7 @@ fn normalized_token_counter_event_is_exportable_as_exact_replica_identity() {
     apply_token_count(
         &mut thread,
         TokenCounterSample {
+            turn_id: None,
             total: Some(usage),
             last: Some(usage),
         },

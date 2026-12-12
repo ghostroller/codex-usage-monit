@@ -650,13 +650,7 @@ impl RemoteDeltaIngestStateStore {
     }
 
     fn sqlite_anchor_key(&self) -> String {
-        format!(
-            "remote-ingest-anchor/{}/{}/{}/{}",
-            self.binding.profile_id.as_str(),
-            self.binding.redaction_profile.directory_name(),
-            self.binding.source.node_id.as_str(),
-            self.binding_namespace
-        )
+        sqlite_ingest_anchor_key(&self.binding, &self.binding_namespace)
     }
 
     fn sqlite_source_prefix(&self) -> String {
@@ -760,36 +754,83 @@ impl RemoteDeltaIngestStateStore {
         })
     }
 
-    fn load_protected_history_generations(
+    /// A cursor can only update the selected generation. A bootstrap can
+    /// continue against its expected manifest or finish an idempotent
+    /// activation of its own generation. Once another generation is selected,
+    /// older namespaces with neither path cannot publish again.
+    fn reconcile_history_generations_on(
         &self,
+        connection: &rusqlite::Connection,
     ) -> io::Result<BTreeSet<SourceHistoryRemoteGenerationId>> {
-        let db = self.history_store.sqlite_database();
-        db.read(|connection| {
-            let states = database::states::<StoredRemoteDeltaIngestState>(
-                connection,
-                &self.sqlite_source_prefix(),
-            )?;
-            if states.len() > MAX_BINDING_NAMESPACES_PER_SOURCE {
+        let active = self.history_store.active_remote_history_ref_on(
+            connection,
+            &self.binding.source.node_id,
+            self.binding.redaction_profile,
+        )?;
+        let states = database::states::<StoredRemoteDeltaIngestState>(
+            connection,
+            &self.sqlite_source_prefix(),
+        )?;
+        let anchor_prefix = sqlite_ingest_anchor_prefix(
+            &self.binding.profile_id,
+            self.binding.redaction_profile,
+            &self.binding.source.node_id,
+        );
+        let anchors =
+            database::states::<StoredRemoteDeltaIngestAnchor>(connection, &anchor_prefix)?;
+        if states.len() > MAX_BINDING_NAMESPACES_PER_SOURCE
+            || anchors.len() > MAX_BINDING_NAMESPACES_PER_SOURCE
+        {
+            return Err(invalid_data(
+                "remote SQL ingest binding namespace count exceeds its bound",
+            ));
+        }
+        let mut anchors = anchors.into_iter().collect::<BTreeMap<_, _>>();
+        let mut protected = BTreeSet::new();
+        let mut obsolete = Vec::new();
+        let mut found_session = false;
+        for (key, state) in states {
+            state.validate(&state.binding)?;
+            let namespace = binding_namespace_component(&state.binding)?;
+            if key != sqlite_ingest_state_key(&state.binding, &namespace) {
                 return Err(invalid_data(
-                    "remote SQL ingest binding namespace count exceeds its bound",
+                    "remote SQL ingest state key does not match its binding",
                 ));
             }
-            let mut protected = BTreeSet::new();
-            for (key, state) in states {
-                state.validate(&state.binding)?;
-                let expected_key = sqlite_ingest_state_key(
-                    &state.binding,
-                    &binding_namespace_component(&state.binding)?,
-                );
-                if key != expected_key {
-                    return Err(invalid_data(
-                        "remote SQL ingest state key does not match its binding",
-                    ));
-                }
-                collect_state_history_generations(&state, &mut protected)?;
+            let anchor_key = sqlite_ingest_anchor_key(&state.binding, &namespace);
+            let anchor = anchors.remove(&anchor_key).ok_or_else(|| {
+                invalid_data("remote SQL ingest anchor is missing from an initialized namespace")
+            })?;
+            anchor.validate(&state.binding)?;
+
+            let mut roots = BTreeSet::new();
+            collect_state_history_generations(&state, &mut roots)?;
+            let current = state.binding == self.binding;
+            found_session |= current;
+            // A missing manifest cannot prove supersession. Retain the locked
+            // session too, including any page prepared only in memory.
+            if !current
+                && active
+                    .as_ref()
+                    .is_some_and(|manifest| !roots.contains(manifest.generation()))
+            {
+                obsolete.push((key, anchor_key));
+            } else {
+                protected.extend(roots);
             }
-            Ok(protected)
-        })
+        }
+        if !found_session || !anchors.is_empty() {
+            return Err(invalid_data(
+                "remote SQL ingest state is missing from an initialized namespace",
+            ));
+        }
+        // Drop each cursor together with its immutable anchor. Its retired
+        // queue is redundant because the bounded sweep also sees orphans.
+        for (state_key, anchor_key) in obsolete {
+            database::delete_state(connection, &state_key)?;
+            database::delete_state(connection, &anchor_key)?;
+        }
+        Ok(protected)
     }
 
     fn remove_durable_retirement(
@@ -1270,13 +1311,27 @@ impl RemoteDeltaIngestSession<'_> {
         Ok(())
     }
 
-    /// Scans every binding namespace while the source-wide ingest lock is
-    /// held. Any unreadable, mismatched, or unexpected entry fails closed so
-    /// generation GC can never infer an incomplete protected set.
-    fn protected_history_generations(
+    /// Keep cursor retirement, generation deletion and queue acknowledgement
+    /// in one transaction under the source lock and matching writer lease.
+    fn with_generation_cleanup<T>(
         &self,
-    ) -> io::Result<BTreeSet<SourceHistoryRemoteGenerationId>> {
-        self.store.load_protected_history_generations()
+        writer: &SourceHistoryWriter<'_, '_, '_>,
+        operation: impl FnOnce(
+            &rusqlite::Connection,
+            &BTreeSet<SourceHistoryRemoteGenerationId>,
+        ) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.validate_history_writer(writer)?;
+        self.store
+            .history_store
+            .sqlite_database()
+            .write(|connection| {
+                let protected = self.store.reconcile_history_generations_on(connection)?;
+                let result = operation(connection, &protected)?;
+                self.validate_fence()?;
+                writer.validate()?;
+                Ok(result)
+            })
     }
 
     fn validate_fence(&self) -> io::Result<()> {
@@ -1522,32 +1577,29 @@ fn cleanup_retired_generation_after_commit(
         return RemoteGenerationCleanup::NotRequired;
     }
     let attempt: io::Result<_> = (|| {
-        session.validate_history_writer(writer)?;
-        let protected = session.protected_history_generations()?;
         let store = &session.store.history_store;
         let generation = source_history_generation(candidate)?;
-        let (outcome, retired) = store.sqlite_database().write(|connection| {
-            let outcome = store.garbage_collect_remote_history_generation_on(
-                connection,
-                &session.store.binding.source.node_id,
-                session.store.binding.redaction_profile,
-                &generation,
-                &protected,
-            )?;
-            let retired = matches!(
-                outcome,
-                RemoteHistoryGenerationGcOutcome::Deleted
-                    | RemoteHistoryGenerationGcOutcome::NotFound
-            );
-            if retired {
-                session
-                    .store
-                    .remove_durable_retirement(connection, candidate)?;
-            }
-            session.validate_fence()?;
-            writer.validate()?;
-            Ok((outcome, retired))
-        })?;
+        let (outcome, retired) =
+            session.with_generation_cleanup(writer, |connection, protected| {
+                let outcome = store.garbage_collect_remote_history_generation_on(
+                    connection,
+                    &session.store.binding.source.node_id,
+                    session.store.binding.redaction_profile,
+                    &generation,
+                    protected,
+                )?;
+                let retired = matches!(
+                    outcome,
+                    RemoteHistoryGenerationGcOutcome::Deleted
+                        | RemoteHistoryGenerationGcOutcome::NotFound
+                );
+                if retired {
+                    session
+                        .store
+                        .remove_durable_retirement(connection, candidate)?;
+                }
+                Ok((outcome, retired))
+            })?;
         if retired {
             session
                 .state
@@ -1589,14 +1641,18 @@ pub fn sweep_unreferenced_remote_history_generations(
     session: &RemoteDeltaIngestSession<'_>,
     writer: &SourceHistoryWriter<'_, '_, '_>,
 ) -> io::Result<RemoteHistoryGenerationSweepReport> {
-    session.validate_history_writer(writer)?;
-    let protected = session.protected_history_generations()?;
-    writer.sweep_remote_history_generations(
-        &session.store.binding.source.node_id,
-        session.store.binding.redaction_profile,
-        &protected,
-        REMOTE_GENERATION_SWEEP_WORK_LIMIT,
-    )
+    session.with_generation_cleanup(writer, |connection, protected| {
+        session
+            .store
+            .history_store
+            .sweep_remote_history_generations_on(
+                connection,
+                &session.store.binding.source.node_id,
+                session.store.binding.redaction_profile,
+                protected,
+                REMOTE_GENERATION_SWEEP_WORK_LIMIT,
+            )
+    })
 }
 
 /// Deletes one explicitly selected retired history generation only after a
@@ -1612,14 +1668,17 @@ pub fn garbage_collect_retired_remote_history_generation(
     candidate: &RemoteHistoryGenerationId,
 ) -> io::Result<RemoteHistoryGenerationGcOutcome> {
     let session = store.try_begin()?;
-    session.validate_history_writer(writer)?;
-    let protected = session.protected_history_generations()?;
-    writer.garbage_collect_remote_history_generation(
-        &store.binding.source.node_id,
-        store.binding.redaction_profile,
-        &source_history_generation(candidate)?,
-        &protected,
-    )
+    session.with_generation_cleanup(writer, |connection, protected| {
+        store
+            .history_store
+            .garbage_collect_remote_history_generation_on(
+                connection,
+                &store.binding.source.node_id,
+                store.binding.redaction_profile,
+                &source_history_generation(candidate)?,
+                protected,
+            )
+    })
 }
 
 fn source_history_generation(
@@ -2000,12 +2059,7 @@ fn sqlite_remove_ingest_namespace(
             "remote SQL ingest namespace count exceeds its bound",
         ));
     }
-    let anchor_prefix = format!(
-        "remote-ingest-anchor/{}/{}/{}/",
-        profile.as_str(),
-        redaction.directory_name(),
-        source.as_str()
-    );
+    let anchor_prefix = sqlite_ingest_anchor_prefix(profile, redaction, source);
     let anchors = database::states::<StoredRemoteDeltaIngestAnchor>(connection, &anchor_prefix)?;
     if anchors.len() > MAX_BINDING_NAMESPACES_PER_SOURCE {
         return Err(invalid_data(
@@ -2026,12 +2080,9 @@ fn sqlite_remove_ingest_namespace(
     }
     for (key, anchor) in anchors {
         anchor.validate(&anchor.binding)?;
-        let expected = format!(
-            "remote-ingest-anchor/{}/{}/{}/{}",
-            anchor.binding.profile_id.as_str(),
-            anchor.binding.redaction_profile.directory_name(),
-            anchor.binding.source.node_id.as_str(),
-            binding_namespace_component(&anchor.binding)?
+        let expected = sqlite_ingest_anchor_key(
+            &anchor.binding,
+            &binding_namespace_component(&anchor.binding)?,
         );
         if key != expected {
             return Err(invalid_data("remote SQL ingest anchor namespace mismatch"));
@@ -2039,6 +2090,30 @@ fn sqlite_remove_ingest_namespace(
         database::delete_state(connection, &key)?;
     }
     Ok(removed)
+}
+
+fn sqlite_ingest_anchor_prefix(
+    profile: &HistoryProfileId,
+    redaction: RedactionProfile,
+    source: &NodeId,
+) -> String {
+    format!(
+        "remote-ingest-anchor/{}/{}/{}/",
+        profile.as_str(),
+        redaction.directory_name(),
+        source.as_str()
+    )
+}
+
+fn sqlite_ingest_anchor_key(binding: &RemoteDeltaIngestBinding, binding_namespace: &str) -> String {
+    format!(
+        "{}{binding_namespace}",
+        sqlite_ingest_anchor_prefix(
+            &binding.profile_id,
+            binding.redaction_profile,
+            &binding.source.node_id,
+        )
+    )
 }
 
 fn sqlite_ingest_state_key(binding: &RemoteDeltaIngestBinding, binding_namespace: &str) -> String {
@@ -2847,6 +2922,203 @@ mod tests {
             binding,
         )
         .unwrap()
+    }
+
+    fn stage_catalog_bootstrap<'a>(
+        ingest: &'a RemoteDeltaIngestStateStore,
+        writer: &SourceHistoryWriter<'_, '_, '_>,
+        tokens: u64,
+    ) -> RemoteDeltaIngestSession<'a> {
+        let mut session = ingest.try_begin().unwrap();
+        session.start_bootstrap(writer).unwrap();
+        let binding = ingest.binding();
+        let range = export_range(at(30, 3, 0), 60);
+        let request = request(binding, None, range.clone());
+        let payload = payload_for(
+            range.clone(),
+            vec![bucket_change(binding, 1, range.from, tokens)],
+            Vec::new(),
+        );
+        let response = response(binding, range, one_change_page(1, 1, false), payload);
+        let page = session
+            .prepare_page(&request, &response, response.observed_at)
+            .unwrap();
+        apply_and_commit_remote_delta_page(&mut session, writer, &page, at(30, 4, 1)).unwrap();
+        session
+    }
+
+    #[test]
+    fn catalog_upgrade_keeps_resumable_bootstrap_then_reclaims_replaced_binding() {
+        let root = tempdir().unwrap();
+        with_sqlite_history_writer(
+            root.path(),
+            RedactionProfile::Redacted,
+            |history, writer| {
+                writer
+                    .save_source_metadata(
+                        &SourceMetadata::new(source(1).node_id, SourceKind::Ssh, "remote").unwrap(),
+                    )
+                    .unwrap();
+                let mut previous = binding_with(1, 10, 60);
+                previous.revisions.api_pricing_catalog = nonzero32(7);
+                let previous = store(root.path(), previous);
+                let mut current = binding_with(1, 11, 60);
+                current.revisions.api_pricing_catalog = nonzero32(8);
+                current.revisions.model_catalog_fingerprint =
+                    crate::remote_protocol::test_model_catalog_fingerprint(2);
+                let current = store(root.path(), current);
+                let mut first = stage_catalog_bootstrap(&previous, writer, 10);
+                let old = activate_remote_delta_bootstrap(&mut first, writer, at(30, 4, 2))
+                    .unwrap()
+                    .unwrap()
+                    .activation;
+                drop(first);
+                let staged = stage_catalog_bootstrap(&current, writer, 20);
+                let ready = staged.bootstrap_activation_required().unwrap().unwrap();
+                drop(staged);
+
+                assert_eq!(
+                    garbage_collect_retired_remote_history_generation(
+                        &previous,
+                        writer,
+                        &ready.generation
+                    )
+                    .unwrap(),
+                    RemoteHistoryGenerationGcOutcome::SkippedProtected
+                );
+                assert_eq!(loaded_bucket_totals(history, previous.binding()), vec![10]);
+                let mut resumed = current.try_begin().unwrap();
+                let report = activate_remote_delta_bootstrap(&mut resumed, writer, at(30, 4, 3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(report.activation, ready);
+                assert_eq!(
+                    report.cleanup,
+                    RemoteGenerationCleanup::Completed(RemoteHistoryGenerationGcOutcome::Deleted)
+                );
+                assert_eq!(resumed.status().deferred_cleanup_count, 0);
+                drop(resumed);
+                assert_eq!(loaded_bucket_totals(history, current.binding()), vec![20]);
+                assert_eq!(
+                    garbage_collect_retired_remote_history_generation(
+                        &current,
+                        writer,
+                        &old.generation
+                    )
+                    .unwrap(),
+                    RemoteHistoryGenerationGcOutcome::NotFound
+                );
+                // Reopening the previous binding must never resurrect the old cursor.
+                assert_eq!(previous.try_begin().unwrap().status().active_cursor, None);
+            },
+        );
+    }
+
+    #[test]
+    fn sweep_recovers_superseded_binding_and_rolls_back_incomplete_cleanup() {
+        let root = tempdir().unwrap();
+        with_sqlite_history_writer(
+            root.path(),
+            RedactionProfile::Redacted,
+            |history, writer| {
+                writer
+                    .save_source_metadata(
+                        &SourceMetadata::new(source(1).node_id, SourceKind::Ssh, "remote").unwrap(),
+                    )
+                    .unwrap();
+                let previous = store(root.path(), binding_with(1, 1, 60));
+                let current = store(root.path(), binding_with(1, 2, 60));
+                let mut first = stage_catalog_bootstrap(&previous, writer, 10);
+                activate_remote_delta_bootstrap(&mut first, writer, at(30, 4, 2))
+                    .unwrap()
+                    .unwrap();
+                first.start_bootstrap(writer).unwrap();
+                drop(first);
+
+                // Model a committed upgrade that left both the old cursor and its
+                // replacement bootstrap behind. Another binding now owns the manifest.
+                let mut second = stage_catalog_bootstrap(&current, writer, 20);
+                let db = history.sqlite_database();
+                let old_key = previous.sqlite_state_key();
+                let old_anchor = previous.sqlite_anchor_key();
+                let anchor = db
+                    .write(|connection| {
+                        let anchor = database::state::<StoredRemoteDeltaIngestAnchor>(
+                            connection,
+                            &old_anchor,
+                        )?
+                        .unwrap();
+                        database::delete_state(connection, &old_anchor)?;
+                        Ok(anchor)
+                    })
+                    .unwrap();
+                let report = activate_remote_delta_bootstrap(&mut second, writer, at(30, 4, 3))
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    report.cleanup,
+                    RemoteGenerationCleanup::Deferred {
+                        error_kind: io::ErrorKind::InvalidData,
+                        ..
+                    }
+                ));
+                drop(second);
+                let mut recovered = current.try_begin().unwrap();
+                assert_eq!(recovered.status().deferred_cleanup_count, 1);
+                db.write(|connection| database::set_state(connection, &old_anchor, &anchor))
+                    .unwrap();
+
+                let error = recovered
+                    .with_generation_cleanup(writer, |connection, _| {
+                        assert!(
+                            database::state::<StoredRemoteDeltaIngestState>(connection, &old_key)?
+                                .is_none()
+                        );
+                        assert!(
+                            database::state::<StoredRemoteDeltaIngestAnchor>(
+                                connection,
+                                &old_anchor
+                            )?
+                            .is_none()
+                        );
+                        Err::<(), _>(io::Error::other("simulated interrupted cleanup"))
+                    })
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+                db.read(|connection| {
+                    assert!(
+                        database::state::<StoredRemoteDeltaIngestState>(connection, &old_key)?
+                            .is_some()
+                    );
+                    assert!(
+                        database::state::<StoredRemoteDeltaIngestAnchor>(connection, &old_anchor)?
+                            .is_some()
+                    );
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(
+                    sweep_unreferenced_remote_history_generations(&recovered, writer).unwrap(),
+                    RemoteHistoryGenerationSweepReport {
+                        deleted: 2,
+                        skipped: 1,
+                        remaining: 0
+                    }
+                );
+                assert_eq!(
+                    retry_deferred_remote_generation_cleanup(&mut recovered, writer).unwrap(),
+                    vec![RemoteGenerationCleanup::Completed(
+                        RemoteHistoryGenerationGcOutcome::NotFound
+                    )]
+                );
+                assert_eq!(recovered.status().deferred_cleanup_count, 0);
+                assert_eq!(
+                    recovered.status().active_cursor,
+                    Some(report.activation.cursor)
+                );
+                assert_eq!(loaded_bucket_totals(history, current.binding()), vec![20]);
+            },
+        );
     }
 
     #[test]

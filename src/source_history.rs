@@ -271,6 +271,11 @@ pub enum RedactionProfile {
 }
 
 impl RedactionProfile {
+    /// A redacted query must skip preview namespaces before reading their contents.
+    pub(crate) fn can_read(self, stored: Self) -> bool {
+        self == Self::PreviewEnabled || stored == Self::Redacted
+    }
+
     pub const fn directory_name(self) -> &'static str {
         match self {
             Self::Redacted => "redacted",
@@ -382,6 +387,12 @@ impl SourceMetadata {
 
     pub fn include_in_aggregates(&self) -> bool {
         self.include_in_aggregates
+    }
+
+    pub(crate) fn included_remote_for(&self, query: RedactionProfile) -> bool {
+        self.kind == SourceKind::Ssh
+            && self.include_in_aggregates
+            && query.can_read(self.aggregate_redaction_profile)
     }
 
     pub fn quota_matches_local_account(&self) -> bool {

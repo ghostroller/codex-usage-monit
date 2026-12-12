@@ -5,6 +5,75 @@ use serde_json::json;
 
 use super::*;
 
+#[test]
+fn noop_local_flush_cannot_hide_an_intervening_recorder_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let codex_home = directory.path().join("codex-home");
+    fs::create_dir(&codex_home).unwrap();
+    let root = directory.path().join("state/history-v1");
+    let mut runtime = HistoryRuntime::new(root, &codex_home, false).unwrap();
+    let lease = acquire_runtime_profile_lease(&runtime).unwrap();
+    let start = UtcTimestamp::from_utc(2026, 8, 30, 9, 0, 0).unwrap();
+    let first = tui_runtime_test_observation(start, 10);
+    let next = tui_runtime_test_observation(start + SignedDuration::minutes(15), 20);
+    let now = next.observed_at;
+    let since = history_view_since(now);
+    let TuiHistoryRuntimePreparation::Ready(warnings) =
+        prepare_tui_history_runtime(&mut runtime, &lease, now);
+    assert!(warnings.is_empty());
+    runtime
+        .record_local_observation(&first, LocalObservationMode::Incremental)
+        .unwrap();
+    let mut store = TuiHistoryStore::runtime(runtime, Some(lease), Vec::new());
+    let selection = HistorySourceSelection::AllIncluded;
+    let initial = store.load_since_with_staged_selected(&selection, since);
+    assert_eq!(initial.history.half_hour_buckets.len(), 1);
+
+    // The recorder publishes the same observation before the TUI's flush.
+    // The TUI writes no shards, but its cached projection lacks this bucket.
+    store.stage(&next);
+    let TuiHistoryBackend::Runtime(runtime) = &store.backend else {
+        unreachable!()
+    };
+    let committed = runtime
+        .record_local_observation(&next, LocalObservationMode::Incremental)
+        .unwrap();
+    assert!(committed.buckets.shards_written > 0);
+    let (published, _) =
+        flush_or_reload_history_if_due(&mut store, now, &PerfLog::default(), &selection).unwrap();
+    let fresh = store.load_since_with_staged_selected(&selection, since);
+    assert_eq!(fresh.history.half_hour_buckets.len(), 2);
+    assert_eq!(
+        published.history.half_hour_buckets,
+        fresh.history.half_hour_buckets
+    );
+
+    // A later recorder write between our no-op commit and the revision probe
+    // must also force a reload, even when our own revision is consecutive.
+    let previous = store.projection_cache.as_ref().unwrap().revision.clone();
+    store.stage(&next);
+    let effect = tui_history_cache_effect(&store.flush_staged());
+    assert_eq!(
+        effect,
+        TuiHistoryCacheEffect::RebaseRevision(previous.local_observation_revision + 1)
+    );
+    let TuiHistoryBackend::Runtime(runtime) = &store.backend else {
+        unreachable!()
+    };
+    runtime
+        .record_local_observation(
+            &tui_runtime_test_observation(start + SignedDuration::minutes(30), 30),
+            LocalObservationMode::Incremental,
+        )
+        .unwrap();
+    assert!(store.cached_projection(&selection, since, effect).is_none());
+    assert_eq!(store.projection_cache.as_ref().unwrap().revision, previous);
+    let reloaded = store
+        .reload_since_if_stale_with_staged_selected(&selection, since)
+        .unwrap();
+    assert_eq!(reloaded.history.half_hour_buckets.len(), 3);
+}
+
 fn local_rollout_fixture(directory: &Path) -> (CollectConfig, PathBuf) {
     let sessions = directory.join("sessions");
     fs::create_dir(&sessions).unwrap();

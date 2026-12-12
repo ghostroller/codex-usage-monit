@@ -441,12 +441,9 @@ fn query_inputs(
     let remote_revisions = metadata
         .iter()
         .filter(|source| {
-            source.kind() == SourceKind::Ssh
-                && source.include_in_aggregates()
+            source.included_remote_for(ownership.redaction_profile())
                 && !source.detached()
                 && source.quota_matches_local_account()
-                && !(ownership.redaction_profile() == RedactionProfile::Redacted
-                    && source.aggregate_redaction_profile() == RedactionProfile::PreviewEnabled)
         })
         .map(|source| {
             (|| {
@@ -845,17 +842,11 @@ fn load_account_quota(
     // Quota is an account-wide projection, independent of the token source
     // selector. Only explicit same-account, included, attached sources qualify.
     for source in metadata.iter().filter(|source| {
-        source.kind() == SourceKind::Ssh
+        source.included_remote_for(query_redaction)
             && source.quota_matches_local_account()
-            && source.include_in_aggregates()
             && !source.detached()
     }) {
         let redaction = source.aggregate_redaction_profile();
-        if query_redaction == RedactionProfile::Redacted
-            && redaction == RedactionProfile::PreviewEnabled
-        {
-            continue;
-        }
         quota_source_count += 1;
         remote_quota_points.extend(store.load_remote_quota_since_with_budget(
             source.source_id(),
@@ -982,11 +973,7 @@ fn load_v2_history_since_inner(
                     HistorySourceSelectionStatus::AppliedExcludedFromAggregates;
                 vec![metadata]
             }
-            Some(metadata)
-                if query_redaction == RedactionProfile::Redacted
-                    && metadata.aggregate_redaction_profile()
-                        == RedactionProfile::PreviewEnabled =>
-            {
+            Some(metadata) if !query_redaction.can_read(metadata.aggregate_redaction_profile()) => {
                 redaction_skipped_sources.push(metadata.source_id().clone());
                 source_selection_status = HistorySourceSelectionStatus::Unavailable(
                     HistorySourceUnavailableReason::RedactionIncompatible,
@@ -1019,9 +1006,7 @@ fn load_v2_history_since_inner(
     let sources_result = (|| -> io::Result<Option<()>> {
         for metadata in selected_metadata {
             let source_redaction = metadata.aggregate_redaction_profile();
-            if query_redaction == RedactionProfile::Redacted
-                && source_redaction == RedactionProfile::PreviewEnabled
-            {
+            if !query_redaction.can_read(source_redaction) {
                 // Do not even open the preview namespace from a redacted query.
                 redaction_skipped_sources.push(metadata.source_id().clone());
                 continue;

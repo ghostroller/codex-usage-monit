@@ -1,6 +1,6 @@
 use super::{config, timestamp, usage, write_jsonl};
 use codex_usage_monit::domain::EstimatedOutputSpeed;
-use codex_usage_monit::rollout::scan_rollouts;
+use codex_usage_monit::rollout::{RolloutCache, scan_rollouts};
 use codex_usage_monit::time::{Duration, UtcTimestamp};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -71,6 +71,228 @@ fn speed_in_turn(records: &[Value], turn_id: &str, redacted: bool) -> Option<Est
         .find(|turn| turn.turn_id == turn_id)
         .unwrap()
         .estimated_output_speed
+}
+
+#[test]
+fn late_inner_mirror_is_counted_once_after_completion_or_abort() {
+    for end in ["task_complete", "turn_aborted"] {
+        for owner in [None, Some("inner")] {
+            assert_single_mirrored_request(task(2_001, end, "inner"), owner);
+        }
+    }
+}
+
+#[test]
+fn quota_only_event_preserves_pending_mirror() {
+    for owner in [None, Some("inner")] {
+        assert_single_mirrored_request(
+            row(
+                2_001,
+                "event_msg",
+                json!({"type":"token_count","rate_limits":{
+                    "limit_id":"codex","primary":{"used_percent":10,"window_minutes":300}
+                }}),
+            ),
+            owner,
+        );
+    }
+}
+
+fn nested_request() -> Vec<Value> {
+    let tokens = usage(100, 0, 300, 0, 400);
+    let mut native = turn_request(2_000, "inner", "inner-request", 300);
+    native["payload"]["turn_token_usage"] = tokens;
+    vec![
+        row(0, "session_meta", json!({"id":"owner"})),
+        task(0, "task_started", "outer"),
+        task(1_000, "task_started", "inner"),
+        native,
+    ]
+}
+
+fn counter(ms: i64, owner: Option<&str>) -> Value {
+    let tokens = usage(100, 0, 300, 0, 400);
+    let mut payload = json!({"type":"token_count","info":{
+        "total_token_usage":tokens,"last_token_usage":tokens
+    }});
+    if let Some(owner) = owner {
+        payload["turn_id"] = json!(owner);
+    }
+    row(ms, "event_msg", payload)
+}
+
+fn assert_single_mirrored_request(intervening: Value, owner: Option<&str>) {
+    let dir = TempDir::new().unwrap();
+    let mut rows = nested_request();
+    let rate_samples = 1 + usize::from(intervening["payload"].get("rate_limits").is_some());
+    let mut mirror = counter(2_002, owner);
+    mirror["payload"]["rate_limits"] =
+        json!({"limit_id":"codex","primary":{"used_percent":12,"window_minutes":300}});
+    rows.extend([intervening, mirror]);
+    write_jsonl(
+        &dir.path().join("sessions/rollout-request.jsonl"),
+        &rows,
+        false,
+    );
+    let mut cfg = config(dir.path());
+    cfg.rollout_cache_dir = Some(dir.path().join("cache"));
+    let first = scan_rollouts(&cfg, at(60_000)).unwrap();
+    let mut reopened = RolloutCache::new();
+    let cached = reopened.scan(&cfg, at(60_000)).unwrap();
+    assert_eq!(reopened.last_refresh().disk_exact_reused_files, 1);
+    for dataset in [first, cached] {
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 400);
+        assert_eq!(dataset.calls.len(), 1);
+        assert_eq!(dataset.calls[0].turn_id.as_deref(), Some("inner"));
+        assert_eq!(dataset.rate_observations.len(), rate_samples);
+        assert!(
+            dataset
+                .rate_observations
+                .iter()
+                .all(|sample| sample.turn_id.as_deref() == Some("inner"))
+        );
+    }
+}
+
+#[test]
+fn resumed_outer_request_with_identical_tokens_is_not_an_inner_mirror() {
+    for (input, next) in [
+        (None, counter(2_003, Some("outer"))),
+        (Some(output(2_002)), counter(2_003, None)),
+        (None, counter(4_000, None)),
+        (Some(request(4_000, "new", 300)), counter(4_001, None)),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut rows = nested_request();
+        rows.push(task(2_001, "task_complete", "inner"));
+        rows.extend(input);
+        rows.push(next);
+        write_jsonl(
+            &dir.path().join("sessions/rollout-request.jsonl"),
+            &rows,
+            false,
+        );
+        let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+        assert_eq!(dataset.calls.len(), 2);
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 800);
+        assert_eq!(dataset.turns.len(), 2);
+        assert!(
+            dataset
+                .turns
+                .iter()
+                .all(|turn| turn.token_usage.total_tokens == 400)
+        );
+    }
+}
+
+#[test]
+fn counter_after_an_intervening_context_does_not_claim_a_stale_request() {
+    let dir = TempDir::new().unwrap();
+    let rows = [
+        row(0, "session_meta", json!({"id":"owner"})),
+        task(0, "task_started", "outer"),
+        request(1_000, "original", 300),
+        row(1_100, "turn_context", json!({"turn_id":"inner"})),
+        task(1_200, "task_complete", "inner"),
+        counter(1_201, None),
+    ];
+    write_jsonl(
+        &dir.path().join("sessions/rollout-request.jsonl"),
+        &rows,
+        false,
+    );
+    let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+    assert_eq!(dataset.calls.len(), 2);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 800);
+}
+
+#[test]
+fn conflicting_envelope_root_prevents_child_aggregation() {
+    let dir = TempDir::new().unwrap();
+    let mut parent = [
+        row(0, "session_meta", json!({"id":"owner"})),
+        row(
+            0,
+            "event_msg",
+            json!({"type":"task_started","turn_id":"outer","root_turn_id":"outer"}),
+        ),
+        row(
+            0,
+            "turn_context",
+            json!({"turn_id":"outer","model":"gpt-5.4"}),
+        ),
+        request(2_000, "parent-response", 300),
+        task(5_000, "task_complete", "outer"),
+    ];
+    let mut child_request = turn_request(3_000, "inner", "child-response", 300);
+    child_request["payload"]["thread_id"] = json!("child");
+    let child = [
+        row(
+            1_000,
+            "session_meta",
+            json!({"id":"child",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"owner"}}}}),
+        ),
+        row(
+            1_000,
+            "event_msg",
+            json!({"type":"task_started","turn_id":"inner","thread_id":"child",
+            "root_turn_id":"different","turn_attribution":{
+                "turn_id":"inner","parent_turn_id":"outer","root_turn_id":"different"
+            }}),
+        ),
+        row(
+            1_000,
+            "turn_context",
+            json!({"turn_id":"inner","model":"gpt-5.4"}),
+        ),
+        child_request,
+        task(5_000, "task_complete", "inner"),
+    ];
+    write_jsonl(
+        &dir.path().join("sessions/rollout-child.jsonl"),
+        &child,
+        false,
+    );
+    for (root, expected) in [("outer", None), ("different", Some(600))] {
+        parent[1]["payload"]["root_turn_id"] = json!(root);
+        write_jsonl(
+            &dir.path().join("sessions/rollout-parent.jsonl"),
+            &parent,
+            false,
+        );
+        let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+        assert_eq!(dataset.turns.len(), 2);
+        assert!(
+            dataset
+                .turns
+                .iter()
+                .all(|turn| turn.estimated_output_speed.is_some())
+        );
+        let parent_turn = dataset
+            .turns
+            .iter()
+            .find(|turn| turn.turn_id == "outer")
+            .unwrap();
+        assert_eq!(
+            parent_turn
+                .estimated_output_speed_with_subagents
+                .map(|speed| speed.output_tokens),
+            expected
+        );
+        let session = dataset
+            .tasks
+            .iter()
+            .find(|task| task.thread_id == "owner")
+            .unwrap();
+        assert_eq!(
+            session
+                .estimated_output_speed_with_subagents
+                .unwrap()
+                .output_tokens,
+            600
+        );
+    }
 }
 
 #[test]

@@ -305,7 +305,7 @@ fn v2_projection_cache_invalidates_for_external_local_remote_facts_and_proof_onl
     assert!(initial.history.warnings.iter().any(
         |warning| warning == crate::history_query::DUPLICATE_SESSION_DEDUP_UNAVAILABLE_WARNING
     ));
-    assert!(store.projection_cache_valid(&selection, since, false));
+    assert!(store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve));
     for (replica, kind, proof) in [
         (&local, FactBatchKind::Snapshot, false),
         (&remote, FactBatchKind::Snapshot, false),
@@ -331,7 +331,7 @@ fn v2_projection_cache_invalidates_for_external_local_remote_facts_and_proof_onl
         // Test the publication revision, independently of machine speed/TTL.
         store.projection_cache.as_mut().unwrap().loaded_at = Instant::now();
         assert!(
-            !store.projection_cache_valid(&selection, since, false),
+            !store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve),
             "external facts/proof publication must invalidate the existing TUI cache without a UI completion notification"
         );
         assert!(
@@ -342,7 +342,7 @@ fn v2_projection_cache_invalidates_for_external_local_remote_facts_and_proof_onl
             .reload_since_if_stale_with_staged_selected(&selection, since)
             .unwrap();
         assert!(reloaded.query_error.is_none());
-        assert!(store.projection_cache_valid(&selection, since, false));
+        assert!(store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve));
     }
     let completed = store.clone_cached_projection().unwrap();
     assert_eq!(
@@ -382,7 +382,7 @@ fn v2_projection_cache_invalidates_for_external_local_remote_facts_and_proof_onl
             "empty same-cursor same-proof delta is a no-op"
         );
         store.projection_cache.as_mut().unwrap().loaded_at = Instant::now();
-        assert!(store.projection_cache_valid(&selection, since, false));
+        assert!(store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve));
     }
 }
 

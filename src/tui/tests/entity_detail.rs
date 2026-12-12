@@ -4366,10 +4366,14 @@ fn entity_detail_reads_local_summary_sessions_that_have_aged_out_of_overview() {
         }
     }
 
-    harness.app.history_remote_sources = vec![(
-        "node-0123456789abcdef0123456789abcdef".parse().unwrap(),
-        "other-machine".to_string(),
-    )];
+    harness.app.remote_sources.history_sources = vec![
+        SourceMetadata::new(
+            "node-0123456789abcdef0123456789abcdef".parse().unwrap(),
+            SourceKind::Ssh,
+            "other-machine",
+        )
+        .unwrap(),
+    ];
     harness.app.history_source_applied_selection = HistorySourceSelection::AllIncluded;
     harness.app.summary_selected_id = Some(turn_id);
     harness.render();
@@ -4414,7 +4418,7 @@ fn entity_detail_restores_only_known_local_scopes_for_historical_summary_ids() {
             assert!(harness.app.snapshot.tasks.is_empty());
             assert!(harness.app.local_snapshot.tasks.is_empty());
             harness.app.history_local_source_id = Some(local_id.clone());
-            harness.app.history_remote_sources.clear();
+            harness.app.remote_sources.history_sources.clear();
             harness.app.history_source_applied_selection = scope.clone();
             harness.app.history_source_selection = scope;
 

@@ -24,7 +24,8 @@ use crate::service::{
 };
 use crate::session_evidence::LocalSessionDigestEvidence;
 use crate::source_history::{
-    LocalObservationWriteReport, SourceHistoryStore, SourceKind, SourceRemoteLiveSnapshot,
+    LocalObservationWriteReport, SourceHistoryStore, SourceKind, SourceMetadata,
+    SourceRemoteLiveSnapshot,
 };
 use crate::source_identity::NodeId;
 use crate::summary_report::history_view_since;
@@ -66,6 +67,13 @@ pub(crate) struct TuiHistoryProjectionCache {
     pub(crate) revision: HistoryProjectionRevision,
     pub(crate) projection: TuiHistoryProjection,
     pub(crate) loaded_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TuiHistoryCacheEffect {
+    Preserve,
+    RebaseRevision(u64),
+    Invalidate,
 }
 
 /// History state used by the interactive UI.
@@ -237,7 +245,7 @@ impl TuiHistoryStore {
         match &self.backend {
             TuiHistoryBackend::Runtime(runtime) => runtime
                 .source_history()
-                .load_included_remote_live_states()
+                .load_included_remote_live_states(runtime.redaction_profile())
                 .map_err(|error| format!("remote live state is unavailable: {error}")),
             TuiHistoryBackend::MemoryFallback(_) => Ok(Vec::new()),
         }
@@ -259,7 +267,7 @@ impl TuiHistoryStore {
             .list_source_metadata()
             .map_err(|error| format!("remote Overview source list is unavailable: {error}"))?
             .into_iter()
-            .filter(|source| source.kind() == SourceKind::Ssh && source.include_in_aggregates())
+            .filter(|source| source.included_remote_for(runtime.redaction_profile()))
             .collect::<Vec<_>>();
         metadata.sort_by(|left, right| left.source_id().as_str().cmp(right.source_id().as_str()));
         // Preserve the existing visible revision-error boundary. Additional
@@ -320,7 +328,7 @@ impl TuiHistoryStore {
         Ok(self.remote_overview_cache.history.clone())
     }
 
-    fn remote_history_sources(&mut self) -> Vec<(NodeId, String)> {
+    fn remote_history_sources(&mut self) -> Vec<SourceMetadata> {
         let TuiHistoryBackend::Runtime(runtime) = &self.backend else {
             return Vec::new();
         };
@@ -328,12 +336,6 @@ impl TuiHistoryStore {
             Ok(metadata) => metadata
                 .into_iter()
                 .filter(|source| source.kind() == SourceKind::Ssh)
-                .map(|source| {
-                    (
-                        source.source_id().clone(),
-                        source.display_label().to_owned(),
-                    )
-                })
                 .collect(),
             Err(error) => {
                 self.setup_warnings
@@ -522,8 +524,12 @@ impl TuiHistoryStore {
         &mut self,
         selection: &HistorySourceSelection,
         since: UtcTimestamp,
-        rebase_revision: bool,
+        effect: TuiHistoryCacheEffect,
     ) -> bool {
+        if effect == TuiHistoryCacheEffect::Invalidate {
+            self.invalidate_projection_cache();
+            return false;
+        }
         let Some(revision) = self.projection_revision(selection).ok().flatten() else {
             return false;
         };
@@ -533,20 +539,24 @@ impl TuiHistoryStore {
         if cache.selection != *selection
             || cache.since != since
             || cache.loaded_at.elapsed() >= HISTORY_FLUSH_INTERVAL
-            || if rebase_revision {
-                !cache
-                    .revision
-                    .same_query_inputs_except_local_revision(&revision)
-            } else {
-                cache.revision != revision
-            }
         {
             return false;
         }
-        if rebase_revision {
-            cache.revision = revision;
+        if let TuiHistoryCacheEffect::RebaseRevision(committed) = effect {
+            // The report proves only this commit was a no-op. A recorder may
+            // have published a change before our flush or before this probe.
+            if cache.revision.local_observation_revision.checked_add(1) != Some(committed)
+                || revision.local_observation_revision != committed
+                || !cache
+                    .revision
+                    .same_query_inputs_except_local_revision(&revision)
+            {
+                return false;
+            }
+            cache.revision.local_observation_revision = committed;
+            return true;
         }
-        true
+        cache.revision == revision
     }
 
     pub(crate) fn clone_cached_projection(&mut self) -> Option<TuiHistoryProjection> {
@@ -569,9 +579,9 @@ impl TuiHistoryStore {
         &mut self,
         selection: &HistorySourceSelection,
         since: UtcTimestamp,
-        rebase_revision: bool,
+        effect: TuiHistoryCacheEffect,
     ) -> Option<TuiHistoryProjection> {
-        self.projection_cache_valid(selection, since, rebase_revision)
+        self.projection_cache_valid(selection, since, effect)
             .then(|| self.clone_cached_projection())
             .flatten()
     }
@@ -714,7 +724,7 @@ impl TuiHistoryStore {
         since: UtcTimestamp,
     ) -> Option<TuiHistoryProjection> {
         if matches!(&self.backend, TuiHistoryBackend::Runtime(_))
-            && self.projection_cache_valid(selection, since, false)
+            && self.projection_cache_valid(selection, since, TuiHistoryCacheEffect::Preserve)
         {
             return None;
         }
@@ -762,7 +772,7 @@ pub(crate) fn compact_node_id(node_id: &NodeId) -> &str {
 }
 pub(crate) struct TuiHistorySourceState {
     pub(crate) local_source_id: Option<NodeId>,
-    pub(crate) remote_sources: Vec<(NodeId, String)>,
+    pub(crate) remote_sources: Vec<SourceMetadata>,
     pub(crate) source_history_store: Option<SourceHistoryStore>,
 }
 

@@ -160,9 +160,8 @@ impl HistoryRuntime {
         )
     }
 
-    /// Binds an explicit project-mapping store for isolated runtimes and
-    /// deterministic tests. Production callers use [`Self::new`] or
-    /// [`Self::discover`], both of which use the user-level discovered store.
+    /// Binds an explicit project-mapping store, including the path pinned
+    /// during recorder service registration.
     pub fn new_with_project_mapping_store(
         history_root: PathBuf,
         codex_home: &Path,

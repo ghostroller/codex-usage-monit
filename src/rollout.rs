@@ -28,9 +28,7 @@ use crate::time::{Duration as SignedDuration, UtcTimestamp};
 use crate::trace::{TraceFields, TraceOutcome};
 
 mod request_evidence;
-use request_evidence::{
-    counter_mirrors_request, covered_request_prefixes, deduplicate_native_calls,
-};
+use request_evidence::{PendingMirror, covered_request_prefixes, deduplicate_native_calls};
 mod parsed_events;
 use parsed_events::ParsedEvents;
 mod request_timing;
@@ -39,7 +37,7 @@ use request_timing::{RequestTiming, RequestTimingEvidence, TimingEvidenceKind, U
 const TURN_MESSAGE_PREVIEW_CHARS: usize = 72;
 const ROLLOUT_CACHE_FORMAT_VERSION: u32 = 3;
 // Bump when the projected event schema or replay semantics change.
-const ROLLOUT_PARSER_REVISION: u32 = 19;
+const ROLLOUT_PARSER_REVISION: u32 = 20;
 // Keep the historical flat namespace as a read-only migration source. The
 // active cache lives below a format/parser generation so an incompatible old
 // entry can neither shadow a current entry nor consume the current budget.
@@ -364,6 +362,8 @@ struct TokenCountEvent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_explicit_timestamp: bool,
     line_number: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_id: Option<Box<str>>,
     total_usage: Option<TokenUsage>,
     #[serde(default)]
     last_usage: Option<TokenUsage>,
@@ -385,7 +385,8 @@ struct CachedRateLimits {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TokenCounterSample {
+struct TokenCounterSample<'a> {
+    turn_id: Option<&'a str>,
     total: Option<TokenUsage>,
     last: Option<TokenUsage>,
 }
@@ -964,7 +965,11 @@ struct ThreadBuilder {
 }
 
 impl ThreadBuilder {
-    fn counter_turn_id(&self) -> Option<&str> {
+    fn counter_turn_id(&self, explicit: Option<&str>) -> Option<&str> {
+        if let Some(id) = explicit {
+            // Never attach an unknown explicit owner to the active turn.
+            return self.turns.get(id).map(|turn| turn.turn_id.as_str());
+        }
         self.active_turn_ids
             .last()
             .map(String::as_str)
@@ -998,19 +1003,41 @@ struct TurnCausality {
 enum TurnCausalityEvidence {
     #[default]
     Unobserved,
+    RootOnly(String),
     Observed(TurnCausality),
     Conflicting,
 }
 
 impl TurnCausalityEvidence {
-    fn observe(&mut self, causality: &Self) {
-        if *causality == Self::Unobserved {
-            return;
-        }
+    fn root_turn_id(&self) -> Option<&str> {
         match self {
-            Self::Unobserved => self.clone_from(causality),
-            Self::Observed(_) if *self != *causality => *self = Self::Conflicting,
-            Self::Observed(_) | Self::Conflicting => {}
+            Self::RootOnly(root) => Some(root),
+            Self::Observed(value) => value.root_turn_id.as_deref(),
+            Self::Unobserved | Self::Conflicting => None,
+        }
+    }
+
+    fn observe(&mut self, turn_id: &str, causality: &Self) {
+        match (&*self, causality) {
+            (_, Self::Unobserved) | (Self::Conflicting, _) => {}
+            (Self::Unobserved, _) => self.clone_from(causality),
+            // Copies can omit turn_attribution but still provide a root.
+            // A matching root neither establishes nor erases a parent link.
+            (Self::RootOnly(root), Self::Observed(value))
+            | (Self::Observed(value), Self::RootOnly(root)) => {
+                *self = if value.root_turn_id.as_ref().is_some_and(|id| id != root)
+                    || (value.parent_turn_id.is_some() && root == turn_id)
+                {
+                    Self::Conflicting
+                } else {
+                    Self::Observed(TurnCausality {
+                        parent_turn_id: value.parent_turn_id.clone(),
+                        root_turn_id: Some(root.clone()),
+                    })
+                };
+            }
+            _ if *self != *causality => *self = Self::Conflicting,
+            _ => {}
         }
     }
 }
@@ -6014,6 +6041,8 @@ fn cache_event_message(
                     timestamp,
                     has_explicit_timestamp: explicit_timestamp.is_some(),
                     line_number,
+                    turn_id: nonempty_string_field_in(payload, &["turn_id", "turnId"])
+                        .map(Box::from),
                     total_usage,
                     last_usage,
                     rate_limits,
@@ -6028,10 +6057,14 @@ fn parse_turn_causality(
     payload: &Map<String, Value>,
     turn_id: &str,
 ) -> Option<TurnCausalityEvidence> {
-    let attribution = payload
+    let envelope_root = nonempty_string_field_in(payload, &["root_turn_id", "rootTurnId"]);
+    let Some(attribution) = payload
         .get("turn_attribution")
         .or_else(|| payload.get("turnAttribution"))
-        .filter(|value| !value.is_null())?;
+        .filter(|value| !value.is_null())
+    else {
+        return envelope_root.map(|root| TurnCausalityEvidence::RootOnly(root.to_owned()));
+    };
     let Some(attribution) = attribution.as_object() else {
         return Some(TurnCausalityEvidence::Conflicting);
     };
@@ -6040,7 +6073,6 @@ fn parse_turn_causality(
     }
     let parent = nonempty_string_field_in(attribution, &["parent_turn_id", "parentTurnId"]);
     let root = nonempty_string_field_in(attribution, &["root_turn_id", "rootTurnId"]);
-    let envelope_root = nonempty_string_field_in(payload, &["root_turn_id", "rootTurnId"]);
     if parent == Some(turn_id)
         || root
             .zip(envelope_root)
@@ -6366,11 +6398,11 @@ fn replay_rollout_file(
     }
 
     let covered_prefixes = covered_request_prefixes(&parsed.events, as_of);
-    let mut pending_request = None;
+    let mut pending_mirror = PendingMirror::default();
     let mut timing = RequestTiming::default();
     for (event_index, event) in parsed.events.iter().enumerate() {
         if !event_is_visible(event) {
-            pending_request = None;
+            pending_mirror = PendingMirror::default();
             timing.reset_turns();
             if matches!(event, ParsedEvent::ForeignCounterBaseline { .. })
                 || matches!(event, ParsedEvent::TokenCount(counter) if counter.total_usage.is_some())
@@ -6391,7 +6423,6 @@ fn replay_rollout_file(
         }
         match event {
             ParsedEvent::RequestUsage(request) => {
-                pending_request = Some(request.as_ref());
                 let RequestUsageEvent {
                     timestamp,
                     has_explicit_timestamp,
@@ -6513,11 +6544,12 @@ fn replay_rollout_file(
                 started_at,
                 causality,
             } => {
-                pending_request = None;
                 timing.start_turn(turn_id);
                 activate_turn(thread, turn_id, started_at.unwrap_or(*timestamp));
                 if let Some(causality) = causality {
-                    ensure_turn(thread, turn_id).causality.observe(causality);
+                    ensure_turn(thread, turn_id)
+                        .causality
+                        .observe(turn_id, causality);
                 }
             }
             ParsedEvent::TaskComplete {
@@ -6560,18 +6592,18 @@ fn replay_rollout_file(
                     timestamp,
                     has_explicit_timestamp,
                     line_number,
+                    turn_id,
                     total_usage,
                     last_usage,
                     rate_limits,
                 } = counter.as_ref();
-                // Check the mirror against the same ownership stack that will
-                // receive this counter, including resumed and just-finished turns.
-                let counter_turn = thread.counter_turn_id();
-                let covered =
-                    counter_mirrors_request(pending_request.take(), counter_turn, counter)
-                        || counter_turn
-                            .and_then(|id| covered_prefixes.get(id))
-                            .is_some_and(|end| event_index <= *end);
+                let mirror_owner = pending_mirror.take_owner(thread, counter);
+                let owner = mirror_owner.or(turn_id.as_deref());
+                let covered = mirror_owner.is_some()
+                    || thread
+                        .counter_turn_id(owner)
+                        .and_then(|id| covered_prefixes.get(id))
+                        .is_some_and(|end| event_index <= *end);
                 let observed_at = has_explicit_timestamp.then_some(*timestamp);
                 let previous_cumulative = thread.previous_cumulative;
                 if *total_usage != previous_cumulative
@@ -6588,6 +6620,7 @@ fn replay_rollout_file(
                 apply_token_count(
                     thread,
                     TokenCounterSample {
+                        turn_id: owner,
                         total: if covered { None } else { *total_usage },
                         last: *last_usage,
                     },
@@ -6619,16 +6652,7 @@ fn replay_rollout_file(
                 }
             }
         }
-        if matches!(
-            event,
-            ParsedEvent::TurnContext { .. }
-                | ParsedEvent::TaskComplete { .. }
-                | ParsedEvent::TurnAborted { .. }
-        ) && pending_request
-            .is_some_and(|request| thread.counter_turn_id() != Some(&request.turn_id))
-        {
-            pending_request = None;
-        }
+        pending_mirror.observe(event, thread);
     }
     if as_of.is_none()
         && let Some(updated_at) = parsed.activity_updated_at
@@ -6868,7 +6892,7 @@ fn finish_turn(
 
 fn apply_token_count(
     thread: &mut ThreadBuilder,
-    usage: TokenCounterSample,
+    usage: TokenCounterSample<'_>,
     rate_limits: Option<&CachedRateLimits>,
     timestamp: UtcTimestamp,
     path: &Path,
@@ -6879,7 +6903,7 @@ fn apply_token_count(
         dataset.rate_observations.push(RateObservation {
             timestamp,
             thread_id: thread.thread_id.clone(),
-            turn_id: thread.counter_turn_id().map(str::to_owned),
+            turn_id: thread.counter_turn_id(usage.turn_id).map(str::to_owned),
             limit_id: rate_limits.limit_id.clone(),
             primary: rate_limits.primary.clone(),
             secondary: rate_limits.secondary.clone(),
@@ -6963,7 +6987,7 @@ fn apply_token_count(
     });
 
     thread.token_usage.add_assign(delta);
-    let turn_id = thread.counter_turn_id().map(str::to_owned);
+    let turn_id = thread.counter_turn_id(usage.turn_id).map(str::to_owned);
     let (model, service_tier) = turn_id
         .as_deref()
         .and_then(|turn_id| thread.turns.get(turn_id))

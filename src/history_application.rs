@@ -954,8 +954,9 @@ fn history_projection_sql_revision(
     let sources = selected
         .map(|source| {
             let remote_selected = source.kind() == SourceKind::Ssh
-                && !(runtime.redaction_profile() == RedactionProfile::Redacted
-                    && source.aggregate_redaction_profile() == RedactionProfile::PreviewEnabled);
+                && runtime
+                    .redaction_profile()
+                    .can_read(source.aggregate_redaction_profile());
             let (active, publication_revision) = if remote_selected {
                 (
                     reader.active_remote_history_ref(

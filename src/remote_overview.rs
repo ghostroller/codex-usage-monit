@@ -22,7 +22,9 @@ use crate::history::{
     HISTORY_PROJECT_BREAKDOWN_REVISION, HistoryData, LocalHalfHourBucket, LocalProjectUsageGroup,
     LocalUsageGroup, current_history_estimator_revision,
 };
-use crate::history_query::WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING;
+use crate::history_query::{
+    ACCOUNT_QUOTA_UNAVAILABLE_WARNING, WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING,
+};
 use crate::source_identity::NodeId;
 use crate::time::{Duration, UtcTimestamp};
 
@@ -39,7 +41,7 @@ pub(crate) struct RemoteOverviewHistory {
     warnings: Arc<Vec<String>>,
     /// At least one unified-history warning means that the all-source API
     /// total itself may be incomplete or duplicated. Project-label, tree,
-    /// and weekly-projection warnings deliberately do not set this bit.
+    /// quota and weekly-projection warnings leave this bit clear.
     api_history_warning: bool,
     /// Included SSH node IDs and presentation labels. IDs classify scoped
     /// `raw@node` identities; labels are used only for visible source names.
@@ -967,18 +969,19 @@ fn remote_bucket_reason_affects_api_total(reason: &str) -> bool {
 fn remote_history_warning_affects_api_total(warning: &str) -> bool {
     // These warnings only affect project naming, tree placement, or an exact
     // source selector that AllIncluded intentionally omitted, or the separate
-    // weekly projection. Every other warning is conservatively treated as
+    // quota and weekly projections. Every other warning is conservatively treated as
     // possible source/replica loss.
-    ![
-        "project_mapping_partial",
-        "project_mapping_unavailable",
-        "project_mapping_registration_failed",
-        "replica_project_conflict",
-        "source_selection_excluded_from_aggregates",
-        WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING,
-    ]
-    .iter()
-    .any(|prefix| warning == *prefix || warning.starts_with(&format!("{prefix}:")))
+    let code = warning.split_once(':').map_or(warning, |(code, _)| code);
+    !matches!(
+        code,
+        "project_mapping_partial"
+            | "project_mapping_unavailable"
+            | "project_mapping_registration_failed"
+            | "replica_project_conflict"
+            | "source_selection_excluded_from_aggregates"
+            | ACCOUNT_QUOTA_UNAVAILABLE_WARNING
+            | WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING
+    )
 }
 
 fn classify_thread(
@@ -1679,9 +1682,9 @@ mod tests {
     }
 
     #[test]
-    fn weekly_projection_failure_preserves_complete_unified_api_totals() {
+    fn quota_and_weekly_projection_failures_preserve_complete_unified_api_totals() {
         let node = "node-0123456789abcdef0123456789abcdef";
-        let history = HistoryData {
+        let mut history = HistoryData {
             half_hour_buckets: vec![bucket(
                 at(11, 0),
                 vec![group(
@@ -1703,38 +1706,42 @@ mod tests {
             project_remote_overview_history(&history, &[analysis(300, at(10, 0))], at(12, 0))
         };
         let healthy = project(&history);
-        let mut failed_weekly = history;
-        failed_weekly
-            .warnings
-            .push("weekly_history_projection_unavailable: resource budget exceeded".into());
-        let isolated = project(&failed_weekly);
-        assert_eq!(
-            isolated.windows[0].api_equivalent_cost,
-            healthy.windows[0].api_equivalent_cost
-        );
+        for code in [
+            WEEKLY_HISTORY_PROJECTION_UNAVAILABLE_WARNING,
+            ACCOUNT_QUOTA_UNAVAILABLE_WARNING,
+        ] {
+            let warning = format!("{code}: resource budget exceeded");
+            history.warnings = vec![warning.clone()];
+            let isolated = project(&history);
+            let window = &isolated.windows[0];
+            assert_eq!(
+                window.api_equivalent_cost,
+                healthy.windows[0].api_equivalent_cost
+            );
+            assert!(!window.api_equivalent_cost.as_ref().unwrap().is_partial());
+            assert_eq!(window.model_token_usage.total_tokens, 40);
+            assert!(
+                window
+                    .partial_reasons
+                    .contains(&"remote_unified_history_warning".to_owned())
+            );
+            assert!(
+                !window
+                    .partial_reasons
+                    .contains(&"remote_api_history_warning".to_owned())
+            );
+            assert!(isolated.warnings.iter().any(|w| w.contains(&warning)));
+        }
+
+        history.warnings.push("source data missing".to_owned());
+        let mixed = project(&history);
         assert!(
-            !isolated.windows[0]
+            mixed.windows[0]
                 .api_equivalent_cost
                 .as_ref()
                 .unwrap()
-                .is_partial()
-        );
-        assert_eq!(isolated.windows[0].model_token_usage.total_tokens, 40);
-        assert!(
-            isolated.windows[0]
-                .partial_reasons
-                .contains(&"remote_unified_history_warning".to_owned())
-        );
-        assert!(
-            !isolated.windows[0]
                 .partial_reasons
                 .contains(&"remote_api_history_warning".to_owned())
-        );
-        assert!(
-            isolated
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("weekly_history_projection_unavailable"))
         );
     }
 

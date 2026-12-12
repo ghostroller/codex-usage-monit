@@ -152,9 +152,10 @@ impl RemoteSyncAttempt<'_> {
         let binding =
             build_remote_delta_ingest_binding(self.selected, self.runtime.profile_id().clone())
                 .map_err(RemoteAttemptError::Binding)?;
-        let mut local = SqliteRemoteDeltaLocalPhases::new(
+        let mut local = SqliteRemoteDeltaLocalPhases::new_with_project_mapping_store(
             self.runtime.ownership(),
             self.runtime.source_history(),
+            self.runtime.project_mapping_store().clone(),
         );
         let position = preflight_remote_delta_position(
             self.store,

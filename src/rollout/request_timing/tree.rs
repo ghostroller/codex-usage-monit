@@ -98,18 +98,14 @@ pub(super) fn aggregate_turns(
             else {
                 continue;
             };
-            match &parent_turn.causality {
-                TurnCausalityEvidence::Conflicting => continue,
-                TurnCausalityEvidence::Observed(parent)
-                    if causality
-                        .root_turn_id
-                        .as_ref()
-                        .zip(parent.root_turn_id.as_ref())
-                        .is_some_and(|(child, parent)| child != parent) =>
-                {
-                    continue;
-                }
-                _ => {}
+            if matches!(parent_turn.causality, TurnCausalityEvidence::Conflicting)
+                || causality
+                    .root_turn_id
+                    .as_deref()
+                    .zip(parent_turn.causality.root_turn_id())
+                    .is_some_and(|(child, parent)| child != parent)
+            {
+                continue;
             }
             children
                 .entry((parent_thread_id, parent_turn.turn_id.as_str()))

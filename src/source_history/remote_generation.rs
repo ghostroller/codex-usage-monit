@@ -1021,7 +1021,7 @@ impl SourceHistoryStore {
     /// Sweeps every generation not reachable from the active manifest or the
     /// caller's complete protected set. The source ingest lock protects the
     /// caller's references while one SQL write transaction handles the sweep.
-    fn sweep_remote_history_generations_on(
+    pub(crate) fn sweep_remote_history_generations_on(
         &self,
         connection: &rusqlite::Connection,
         source_id: &NodeId,
@@ -1295,50 +1295,6 @@ impl SourceHistoryWriter<'_, '_, '_> {
                 candidate_generation,
                 candidate_binding,
                 activated_at,
-            )
-        })
-    }
-
-    /// Deletes one explicitly selected, unreferenced remote history
-    /// generation. The caller supplies the protected set. The write transaction
-    /// rechecks the active manifest before deleting the generation.
-    pub(crate) fn garbage_collect_remote_history_generation(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        candidate: &SourceHistoryRemoteGenerationId,
-        protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
-    ) -> io::Result<RemoteHistoryGenerationGcOutcome> {
-        self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store, connection| {
-            store.garbage_collect_remote_history_generation_on(
-                connection,
-                source_id,
-                redaction_profile,
-                candidate,
-                protected,
-            )
-        })
-    }
-
-    /// Performs one bounded trace-and-sweep pass. The caller must hold the
-    /// source-wide ingest lock and supply the complete generation protection
-    /// set from every binding namespace for this source/redaction pair.
-    pub(crate) fn sweep_remote_history_generations(
-        &self,
-        source_id: &NodeId,
-        redaction_profile: RedactionProfile,
-        protected: &BTreeSet<SourceHistoryRemoteGenerationId>,
-        max_work: usize,
-    ) -> io::Result<RemoteHistoryGenerationSweepReport> {
-        self.validate_redaction(redaction_profile)?;
-        self.transaction_fenced(|store, connection| {
-            store.sweep_remote_history_generations_on(
-                connection,
-                source_id,
-                redaction_profile,
-                protected,
-                max_work,
             )
         })
     }

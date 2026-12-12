@@ -606,8 +606,8 @@ impl<'a> SqliteRemoteDeltaLocalPhases<'a> {
         Self::new_with_project_mapping_store(ownership_store, history_store, project_mapping_store)
     }
 
-    /// Explicit mapping-store injection for isolated runtimes and tests.
-    /// Production construction uses the discovered user configuration store.
+    /// Use the runtime's mapping store so remote observations and history
+    /// queries share the same file, including in a managed recorder service.
     pub fn new_with_project_mapping_store(
         ownership_store: &'a HistoryOwnershipStore,
         history_store: &'a SourceHistoryStore,

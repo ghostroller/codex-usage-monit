@@ -379,6 +379,7 @@ fn rollout_memory_chunk_boundary_keeps_global_counter_indices_and_baseline_cow_l
         timestamp: at,
         has_explicit_timestamp: true,
         line_number: 257,
+        turn_id: None,
         total_usage: Some(usage),
         last_usage: Some(usage),
         rate_limits: None,
@@ -436,6 +437,7 @@ fn rollout_memory_shared_prefix_comparison_retains_float_value_semantics() {
         timestamp: at,
         has_explicit_timestamp: true,
         line_number: 1,
+        turn_id: None,
         total_usage: None,
         last_usage: None,
         rate_limits: Some(Box::new(CachedRateLimits {

@@ -5110,7 +5110,10 @@ fn excluded_exact_source_is_labeled_as_inspect_only_instead_of_unavailable() {
 fn detached_recorded_ssh_source_remains_in_the_source_cycle() {
     let mut app = interaction_test_app(1, 1);
     let detached_id: NodeId = "node-44444444444444444444444444444444".parse().unwrap();
-    app.history_remote_sources = vec![(detached_id.clone(), "retired-build-host".to_string())];
+    let mut detached =
+        SourceMetadata::new(detached_id.clone(), SourceKind::Ssh, "retired-build-host").unwrap();
+    detached.set_detached(true);
+    app.remote_sources.history_sources = vec![detached];
 
     assert_eq!(
         app.history_source_choices(),
@@ -10993,6 +10996,110 @@ fn tui_runtime_test_observation(starts_at: UtcTimestamp, tokens: u64) -> History
 }
 
 #[test]
+fn redacted_tui_excludes_remote_preview_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("codex-home");
+    std::fs::create_dir(&home).unwrap();
+    let root = dir.path().join("state/history-v1");
+    let mut app = interaction_test_app(0, 0);
+    let now = app.snapshot.as_of;
+    let mut live = remote_live_fixture(now, true);
+    live.snapshot.tasks[0].title_preview = Some("SECRET_TITLE".into());
+    live.snapshot.turns[0].message_preview = Some("SECRET_MESSAGE".into());
+    {
+        let mut preview = HistoryRuntime::new(root.clone(), &home, false).unwrap();
+        let lease = acquire_runtime_profile_lease(&preview).unwrap();
+        let TuiHistoryRuntimePreparation::Ready(warnings) =
+            prepare_tui_history_runtime(&mut preview, &lease, now);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let OwnershipManifestStatus::Initialized(manifest) =
+            preview.ownership().load_manifest().unwrap()
+        else {
+            panic!("uninitialized")
+        };
+        let guard = preview.ownership().acquire_writer_lease().unwrap();
+        let auth = preview
+            .ownership()
+            .authorize_v2_write(&guard, &manifest)
+            .unwrap();
+        let writer = preview.source_history().writer(&auth).unwrap();
+        writer
+            .save_source_metadata(
+                &SourceMetadata::new_with_redaction_profile(
+                    live.source_generation.node_id.clone(),
+                    SourceKind::Ssh,
+                    "dev-server",
+                    RedactionProfile::PreviewEnabled,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        writer
+            .record_remote_live_state(
+                &live.source_generation,
+                &live.revisions,
+                RedactionProfile::PreviewEnabled,
+                live.journal_generation.unwrap(),
+                true,
+                &crate::remote_protocol::RemoteLiveState {
+                    live_revision: live.live_revision,
+                    snapshot: Some(live.snapshot.clone()),
+                },
+                &[],
+                live.remote_observed_at,
+                live.received_at,
+                true,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let allowed = preview
+            .source_history()
+            .load_included_remote_live_states(RedactionProfile::PreviewEnabled)
+            .unwrap();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(
+            allowed[0].snapshot.tasks[0].title_preview.as_deref(),
+            Some("SECRET_TITLE")
+        );
+        assert_eq!(
+            allowed[0].snapshot.turns[0].message_preview.as_deref(),
+            Some("SECRET_MESSAGE")
+        );
+    }
+    let mut redacted = HistoryRuntime::new(root, &home, true).unwrap();
+    let lease = acquire_runtime_profile_lease(&redacted).unwrap();
+    let TuiHistoryRuntimePreparation::Ready(warnings) =
+        prepare_tui_history_runtime(&mut redacted, &lease, now);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut store = TuiHistoryStore::runtime(redacted, Some(lease), Vec::new());
+    app.local_redact_content = true;
+    let live = store.load_remote_live_states().unwrap();
+    assert!(live.is_empty());
+    let history = store.load_remote_overview_history(None, now).unwrap();
+    app.apply_overview_delivery(None, false, Some(Ok(live)), Some(Ok(history)), now);
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(180, 50)).unwrap();
+    terminal
+        .draw(|frame| render_at(frame, &mut app, now))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text = buffer_rect_text(buffer, *buffer.area());
+    assert!(
+        !app.snapshot
+            .tasks
+            .iter()
+            .any(|row| row.title.contains("SECRET_TITLE"))
+    );
+    assert!(
+        !app.snapshot
+            .turns
+            .iter()
+            .any(|row| row.message_preview.as_deref() == Some("SECRET_MESSAGE"))
+    );
+    assert!(!text.contains("SECRET_"));
+}
+
+#[test]
 fn canonical_tui_history_runtime_activates_v2_and_aggregates_remote_history() {
     let directory = tempfile::tempdir().unwrap();
     let codex_home = directory.path().join("codex-home");
@@ -11539,7 +11646,7 @@ fn application_refresh_shares_quota_with_background_overview_and_invalidates_quo
         );
         assert_eq!(crate::history_application::stage_calls() - stages_before, 1);
     });
-    assert!(store.projection_cache_valid(&selection, since, false));
+    assert!(store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve));
     source_store
         .update_source_metadata(&remote_id, |source| {
             source.set_quota_matches_local_account(true);
@@ -11547,7 +11654,7 @@ fn application_refresh_shares_quota_with_background_overview_and_invalidates_quo
         })
         .unwrap();
     assert!(
-        !store.projection_cache_valid(&selection, since, false),
+        !store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve),
         "another source's quota policy invalidates an exact-local cache"
     );
     let reloaded = store
@@ -11621,7 +11728,7 @@ fn v2_projection_cache_matches_a_fresh_query_while_new_data_is_only_staged() {
         10
     );
     assert_eq!(store.projection_cache_delivery_clones, 0);
-    assert!(store.projection_cache_valid(&selection, since, false));
+    assert!(store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve));
     assert_eq!(
         store.projection_cache_delivery_clones, 0,
         "a validity probe must not clone the cached projection"
@@ -11644,7 +11751,9 @@ fn v2_projection_cache_matches_a_fresh_query_while_new_data_is_only_staged() {
     );
 
     store.stage(&tui_runtime_test_observation(starts_at, 20));
-    let cached = store.cached_projection(&selection, since, false).unwrap();
+    let cached = store
+        .cached_projection(&selection, since, TuiHistoryCacheEffect::Preserve)
+        .unwrap();
     let fresh = match &mut store.backend {
         TuiHistoryBackend::Runtime(runtime) => {
             runtime
@@ -11690,29 +11799,31 @@ fn v2_projection_cache_rebases_only_a_proven_noop_local_revision() {
 
     store.stage(&observation);
     let write_result = store.flush_staged();
-    assert_eq!(
-        tui_history_cache_effect(&write_result),
-        TuiHistoryCacheEffect::RebaseRevision
-    );
+    let effect = tui_history_cache_effect(&write_result);
     let report = match &write_result {
         Ok(Some(report)) => report,
         other => panic!("unexpected write result: {other:?}"),
     };
+    assert_eq!(
+        effect,
+        TuiHistoryCacheEffect::RebaseRevision(report.revision)
+    );
     assert_eq!(report.account.shards_written, 0);
     assert_eq!(report.buckets.shards_written, 0);
     assert_eq!(report.weekly.shards_written, 0);
     assert_eq!(report.session_digests.shards_written, 0);
     assert_eq!(report.garbage_collection.shards_pruned, 0);
-    assert!(store.cached_projection(&selection, since, true).is_some());
+    assert!(store.cached_projection(&selection, since, effect).is_some());
     let rebased_revision = &store.projection_cache.as_ref().unwrap().revision;
     assert!(
         original_revision.same_query_inputs_except_local_revision(rebased_revision),
         "a no-op write may advance only the local observation revision"
     );
-    assert_ne!(
-        original_revision.local_observation_revision,
-        rebased_revision.local_observation_revision
+    assert_eq!(
+        original_revision.local_observation_revision + 1,
+        report.revision
     );
+    assert_eq!(rebased_revision.local_observation_revision, report.revision);
 
     let mut durable_change = report.clone();
     durable_change.buckets.shards_written = 1;
@@ -11742,13 +11853,17 @@ fn v2_projection_cache_rebases_only_a_proven_noop_local_revision() {
             .cached_projection(
                 &HistorySourceSelection::Local(local_source_id),
                 since,
-                false,
+                TuiHistoryCacheEffect::Preserve,
             )
             .is_none()
     );
     assert!(
         store
-            .cached_projection(&selection, since + SignedDuration::minutes(15), false)
+            .cached_projection(
+                &selection,
+                since + SignedDuration::minutes(15),
+                TuiHistoryCacheEffect::Preserve
+            )
             .is_none()
     );
 
@@ -11818,7 +11933,7 @@ fn v2_projection_cache_reloads_after_sqlite_batch_rollback_and_retry() {
             10
         );
         assert!(previous.query_error.is_none());
-        assert!(store.projection_cache_valid(&selection, since, false));
+        assert!(store.projection_cache_valid(&selection, since, TuiHistoryCacheEffect::Preserve));
 
         let (recovered, _) = stage_and_load_history_selected_with_mode(
             &mut store,
