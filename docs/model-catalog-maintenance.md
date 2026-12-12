@@ -51,6 +51,58 @@ that capability if the protocol changes; a tier's UI description such as
    [`testing.md`](testing.md) for platform coverage and integration/release gates.
    Report what changed, the verified pricing basis, and any remaining unknowns.
 
+### Pricing audit on December 12, 2026
+
+On December 12 the OpenAI Docs connector returned the [API price tables](https://developers.openai.com/api/docs/pricing.md),
+[Codex rate card](https://learn.chatgpt.com/docs/pricing.md), [Speed](https://learn.chatgpt.com/docs/agent-configuration/speed),
+[Codex models](https://learn.chatgpt.com/docs/models) and [API models](https://developers.openai.com/api/docs/models).
+The [December 11 launch](https://learn.chatgpt.com/docs/whats-new/gpt-63-astra)
+and [API changelog](https://developers.openai.com/api/docs/changelog) confirm
+`gpt-6.3-astra`. The rows below cover the changes since the November audit.
+
+API prices in USD per million tokens use input / cached input / 30-minute
+cache write / output. Long rates apply to the whole request above 272,000
+input tokens. Each row also qualifies for the optional Longx estimate.
+
+| Exact ID | Standard short | Standard long | Fast short | Fast long |
+| --- | --- | --- | --- | --- |
+| [`gpt-6.3-astra`](https://developers.openai.com/api/docs/models/gpt-6.3-astra) | 8 / 0.4 / 10 / 40 | 16 / 0.8 / 20 / 60 | 16 / 0.8 / 20 / 80 | 32 / 1.6 / 40 / 120 |
+| [`gpt-5.6-sol`](https://developers.openai.com/api/docs/models/gpt-5.6-sol) | 5 / 0.5 / 6.25 / 30 | 10 / 1 / 12.5 / 45 | 10 / 1 / 12.5 / 60 | 20 / 2 / 25 / 90 |
+| [`gpt-6-cyber`](https://developers.openai.com/api/docs/models/gpt-6-cyber) | 20 / 2 / 25 / 100 | 40 / 4 / 50 / 150 | unavailable | unavailable |
+
+Codex credits per million tokens use input / cached input / output.
+
+| Model | Standard | Fast (included usage estimate) |
+| --- | --- | --- |
+| GPT-6.3 Astra | 200 / 10 / 1,000 | 400 / 20 / 2,000 |
+| GPT-5.6 Sol and Daybreak Blue | 125 / 12.5 / 750 | 312.5 / 31.25 / 1,875 (legacy multiplier) |
+| GPT-6 Cyber (approved Daybreak Red access) | 500 / 50 / 2,500 | unavailable |
+
+- GPT-6.3 Astra has a 2x Fast multiplier for both included and purchased
+  usage. None of these three models has an [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode)
+  rate. The four November Ultrafast mappings and their cutoff remain unchanged.
+- The GPT-5.6 Sol purchased-credit promotion has ended. The Codex card only
+  guarantees the previous rate through at least November 21. The earlier
+  [API notice](https://developers.openai.com/api/docs/pricing?context-length=long)
+  named November 30 without a time zone. Neither source establishes an exact
+  switchover. The catalog uses current Sol prices even when rebuilding older
+  rollouts, so estimates can differ from promotional bills. The 2.5x Fast
+  credit weight is retained for compatibility. The current Fast table omits it.
+- The [Business and Enterprise/Edu rate card](https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing)
+  distinguishes GPT-6 Cyber from older Daybreak Red models and explicitly
+  excludes Fast and Ultrafast. The deprecated [Blue](https://developers.openai.com/api/docs/models/gpt-daybreak-blue-latest)
+  and [Red](https://developers.openai.com/api/docs/models/gpt-daybreak-red-latest)
+  snapshots still point to GPT-5.6 Sol and GPT-5.6 Cyber. Keep those compatibility
+  mappings and the documented `gpt-5.6` alias. [Live routing](https://developers.openai.com/api/docs/guides/daybreak)
+  can vary by account. Other specialized configurations without verified
+  model-specific context rules remain outside this catalog.
+- EST uses the general included-usage weights. It does not apply the Business
+  Fast discount (Standard through December 31, 2026). Enterprise Codex usage
+  with ChatGPT sign-in has no long-context surcharge. Longx remains off by default.
+
+Bundled estimator and API catalog revisions are `11` and `8`. The complete
+example uses `12` and `9`. See the [rate matrices](codex-data-capabilities.md).
+
 ### Pricing audit on November 18, 2026
 
 The OpenAI Docs connector retrieved both pricing Markdown sources, Codex Models

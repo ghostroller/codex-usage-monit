@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 use crate::time::UtcTimestamp;
 
 pub(crate) const MODEL_CATALOG_VERSION: u32 = 1;
-pub(crate) const BUNDLED_ESTIMATOR_REVISION: u32 = 10;
-pub(crate) const BUNDLED_API_PRICING_CATALOG_REVISION: u32 = 7;
-pub(crate) const BUNDLED_API_PRICING_RATES_AS_OF: &str = "2026-11-18";
+pub(crate) const BUNDLED_ESTIMATOR_REVISION: u32 = 11;
+pub(crate) const BUNDLED_API_PRICING_CATALOG_REVISION: u32 = 8;
+pub(crate) const BUNDLED_API_PRICING_RATES_AS_OF: &str = "2026-12-12";
 pub(crate) const BUNDLED_API_PRICING_SOURCE_URL: &str =
     "https://developers.openai.com/api/docs/pricing";
 
@@ -1183,34 +1183,51 @@ fn bundled_catalog() -> ModelCatalog {
 
     // Credits use included-usage multipliers. API cache writes use the
     // 30-minute rates. See docs/model-catalog-maintenance.md.
+    // GPT-6.3 and GPT-6.2 Astra share Standard and Fast prices, but only
+    // the latter has an Ultrafast row.
+    let astra_standard_credit = CreditTokenRates::new(1_600, 80, 8_000);
+    let astra_fast_credit = CreditTokenRates::new(3_200, 160, 16_000);
+    let astra_standard_api = api_tier(
+        ApiTokenRates::new(8_000_000, 400_000, Some(10_000_000), 40_000_000),
+        ApiLongContextRates::Published(ApiTokenRates::new(
+            16_000_000,
+            800_000,
+            Some(20_000_000),
+            60_000_000,
+        )),
+    );
+    let astra_fast_api = api_tier(
+        ApiTokenRates::new(16_000_000, 800_000, Some(20_000_000), 80_000_000),
+        ApiLongContextRates::Published(ApiTokenRates::new(
+            32_000_000,
+            1_600_000,
+            Some(40_000_000),
+            120_000_000,
+        )),
+    );
+    catalog.insert_builtin(
+        &["gpt-6.3-astra"],
+        ModelEntry {
+            credit: credit_model(astra_standard_credit, Some(astra_fast_credit), None, true),
+            api: Some(ApiModelRates {
+                standard: astra_standard_api,
+                fast: Some(astra_fast_api),
+                ultrafast: None,
+            }),
+        },
+    );
     catalog.insert_builtin(
         &["gpt-6.2-astra"],
         ModelEntry {
             credit: credit_model(
-                CreditTokenRates::new(1_600, 80, 8_000),
-                Some(CreditTokenRates::new(3_200, 160, 16_000)),
+                astra_standard_credit,
+                Some(astra_fast_credit),
                 Some(CreditTokenRates::new(9_600, 480, 48_000)),
                 true,
             ),
             api: Some(ApiModelRates {
-                standard: api_tier(
-                    ApiTokenRates::new(8_000_000, 400_000, Some(10_000_000), 40_000_000),
-                    ApiLongContextRates::Published(ApiTokenRates::new(
-                        16_000_000,
-                        800_000,
-                        Some(20_000_000),
-                        60_000_000,
-                    )),
-                ),
-                fast: Some(api_tier(
-                    ApiTokenRates::new(16_000_000, 800_000, Some(20_000_000), 80_000_000),
-                    ApiLongContextRates::Published(ApiTokenRates::new(
-                        32_000_000,
-                        1_600_000,
-                        Some(40_000_000),
-                        120_000_000,
-                    )),
-                )),
+                standard: astra_standard_api,
+                fast: Some(astra_fast_api),
                 ultrafast: Some(ApiUltrafastRates {
                     rates: api_tier(
                         ApiTokenRates::new(48_000_000, 2_400_000, Some(60_000_000), 240_000_000),
@@ -1486,29 +1503,31 @@ fn bundled_catalog() -> ModelCatalog {
             "gpt-daybreak-blue-latest",
         ],
         ModelEntry {
+            // The current card no longer lists Fast for Sol. Retain the
+            // historical 2.5x included-usage weight on its new base rates.
             credit: credit_model(
-                CreditTokenRates::new(800, 80, 4_000),
-                Some(CreditTokenRates::new(2_000, 200, 10_000)),
+                CreditTokenRates::new(1_000, 100, 6_000),
+                Some(CreditTokenRates::new(2_500, 250, 15_000)),
                 None,
                 true,
             ),
             api: Some(ApiModelRates {
                 standard: api_tier(
-                    ApiTokenRates::new(4_000_000, 400_000, Some(5_000_000), 20_000_000),
+                    ApiTokenRates::new(5_000_000, 500_000, Some(6_250_000), 30_000_000),
                     ApiLongContextRates::Published(ApiTokenRates::new(
-                        8_000_000,
-                        800_000,
-                        Some(10_000_000),
-                        30_000_000,
+                        10_000_000,
+                        1_000_000,
+                        Some(12_500_000),
+                        45_000_000,
                     )),
                 ),
                 fast: Some(api_tier(
-                    ApiTokenRates::new(8_000_000, 800_000, Some(10_000_000), 40_000_000),
+                    ApiTokenRates::new(10_000_000, 1_000_000, Some(12_500_000), 60_000_000),
                     ApiLongContextRates::Published(ApiTokenRates::new(
-                        16_000_000,
-                        1_600_000,
-                        Some(20_000_000),
-                        60_000_000,
+                        20_000_000,
+                        2_000_000,
+                        Some(25_000_000),
+                        90_000_000,
                     )),
                 )),
                 ultrafast: None,
@@ -1678,6 +1697,25 @@ fn bundled_catalog() -> ModelCatalog {
         },
     );
     catalog.insert_builtin(
+        &["gpt-6-cyber"],
+        ModelEntry {
+            credit: credit_model(CreditTokenRates::new(4_000, 400, 20_000), None, None, true),
+            api: Some(ApiModelRates {
+                standard: api_tier(
+                    ApiTokenRates::new(20_000_000, 2_000_000, Some(25_000_000), 100_000_000),
+                    ApiLongContextRates::Published(ApiTokenRates::new(
+                        40_000_000,
+                        4_000_000,
+                        Some(50_000_000),
+                        150_000_000,
+                    )),
+                ),
+                fast: None,
+                ultrafast: None,
+            }),
+        },
+    );
+    catalog.insert_builtin(
         &[
             "gpt-5.6-cyber",
             "daybreak-red-latest",
@@ -1752,9 +1790,18 @@ mod tests {
     }
 
     #[test]
-    fn bundled_gpt_6_models_keep_fractional_rates_exact() {
+    fn bundled_standard_and_fast_models_keep_fractional_rates_exact() {
         let catalog = bundled_catalog();
         let cases = [
+            (
+                "gpt-6.3-astra",
+                CreditTokenRates::new(1_600, 80, 8_000),
+                CreditTokenRates::new(3_200, 160, 16_000),
+                ApiTokenRates::new(8_000_000, 400_000, Some(10_000_000), 40_000_000),
+                ApiTokenRates::new(16_000_000, 800_000, Some(20_000_000), 60_000_000),
+                ApiTokenRates::new(16_000_000, 800_000, Some(20_000_000), 80_000_000),
+                ApiTokenRates::new(32_000_000, 1_600_000, Some(40_000_000), 120_000_000),
+            ),
             (
                 "gpt-6.2-astra",
                 CreditTokenRates::new(1_600, 80, 8_000),
@@ -1809,6 +1856,15 @@ mod tests {
                 ApiTokenRates::new(200_000, 20_000, Some(250_000), 1_000_000),
                 ApiTokenRates::new(400_000, 40_000, Some(500_000), 1_500_000),
             ),
+            (
+                "gpt-5.6-sol",
+                CreditTokenRates::new(1_000, 100, 6_000),
+                CreditTokenRates::new(2_500, 250, 15_000),
+                ApiTokenRates::new(5_000_000, 500_000, Some(6_250_000), 30_000_000),
+                ApiTokenRates::new(10_000_000, 1_000_000, Some(12_500_000), 45_000_000),
+                ApiTokenRates::new(10_000_000, 1_000_000, Some(12_500_000), 60_000_000),
+                ApiTokenRates::new(20_000_000, 2_000_000, Some(25_000_000), 90_000_000),
+            ),
         ];
         for (model, standard, fast, short, long, fast_short, fast_long) in cases {
             let entry = catalog.models.get(model).unwrap();
@@ -1839,6 +1895,9 @@ mod tests {
             "gpt-6",
             "gpt-6.1",
             "gpt-6.2",
+            "gpt-6.3",
+            "gpt-6.3-astra-latest",
+            "gpt-6-cyber-latest",
             "gpt-6.2-astra-latest",
             "gpt-6.2-sol-latest",
             "gpt-6.1-sol-latest",
@@ -1847,6 +1906,35 @@ mod tests {
             "gpt-6-luna-latest",
         ] {
             assert_eq!(lookup(Some(unlisted)), None, "{unlisted}");
+        }
+    }
+
+    #[test]
+    fn gpt_6_cyber_is_standard_only_and_distinct_from_legacy_daybreak_red() {
+        let cyber = lookup(Some("gpt-6-cyber")).unwrap();
+        assert_eq!(
+            cyber.credit,
+            credit_model(CreditTokenRates::new(4_000, 400, 20_000), None, None, true)
+        );
+        let api = cyber.api.unwrap();
+        assert_eq!(
+            api.standard.short,
+            ApiTokenRates::new(20_000_000, 2_000_000, Some(25_000_000), 100_000_000)
+        );
+        assert_eq!(
+            api.standard.long,
+            ApiLongContextRates::Published(ApiTokenRates::new(
+                40_000_000,
+                4_000_000,
+                Some(50_000_000),
+                150_000_000
+            ))
+        );
+        assert_eq!(api.fast, None);
+        assert_eq!(api.ultrafast, None);
+        for alias in ["daybreak-red-latest", "gpt-daybreak-red-latest"] {
+            assert_eq!(lookup(Some(alias)), lookup(Some("gpt-5.6-cyber")));
+            assert_ne!(lookup(Some(alias)), Some(cyber));
         }
     }
 

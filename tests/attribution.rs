@@ -187,9 +187,9 @@ fn estimates_each_entity_from_codex_gauge_and_local_token_share() {
     let limits = vec![codex_limit(now, 40.0, 300, reset)];
     let calls = vec![
         call(at(8, 59), "old", "old-turn", Some("gpt-old"), 900),
-        call(at(10, 0), "a", "a-turn", Some("gpt-5.6-sol"), 100),
-        call(at(11, 0), "a", "a-turn", Some("gpt-5.6-sol"), 200),
-        call(at(11, 30), "b", "b-turn", Some("gpt-5.5"), 100),
+        call(at(10, 0), "a", "a-turn", Some("gpt-6.3-astra"), 100),
+        call(at(11, 0), "a", "a-turn", Some("gpt-6.3-astra"), 200),
+        call(at(11, 30), "b", "b-turn", Some("gpt-5.6-sol"), 100),
     ];
     let mut tasks = vec![
         task("a", TaskStatus::Completed),
@@ -217,28 +217,32 @@ fn estimates_each_entity_from_codex_gauge_and_local_token_share() {
         "current_codex_gauge_credit_rate_weighted_proxy"
     );
 
+    let astra_weight = 300.0 * 200.0;
+    let sol_weight = 100.0 * 125.0;
+    let astra_quota = 40.0 * astra_weight / (astra_weight + sol_weight);
+    let sol_quota = 40.0 * sol_weight / (astra_weight + sol_weight);
     assert_eq!(tasks[0].window_token_usage, tokens(300));
     assert_close(tasks[0].local_token_share_percent, 75.0);
-    assert_close(tasks[0].estimated_quota_percent, 28.235294117647058);
+    assert_close(tasks[0].estimated_quota_percent, astra_quota);
     assert_eq!(tasks[0].quota_confidence, Confidence::Low);
     assert_eq!(tasks[1].window_token_usage, tokens(100));
     assert_close(tasks[1].local_token_share_percent, 25.0);
-    assert_close(tasks[1].estimated_quota_percent, 11.764705882352942);
+    assert_close(tasks[1].estimated_quota_percent, sol_quota);
     assert_eq!(tasks[2].window_token_usage, TokenUsage::default());
     assert_close(tasks[2].estimated_quota_percent, 0.0);
     assert_eq!(tasks[2].quota_confidence, Confidence::Unknown);
 
-    assert_close(turns[0].estimated_quota_percent, 28.235294117647058);
-    assert_close(turns[1].estimated_quota_percent, 11.764705882352942);
+    assert_close(turns[0].estimated_quota_percent, astra_quota);
+    assert_close(turns[1].estimated_quota_percent, sol_quota);
     assert_close(turns[2].estimated_quota_percent, 0.0);
 
     assert_eq!(models.len(), 2);
-    assert_eq!(models[0].model, "gpt-5.5");
-    assert_close(models[0].estimated_quota_percent, 11.764705882352942);
-    assert_eq!(models[1].model, "gpt-5.6-sol");
+    assert_eq!(models[0].model, "gpt-5.6-sol");
+    assert_close(models[0].estimated_quota_percent, sol_quota);
+    assert_eq!(models[1].model, "gpt-6.3-astra");
     assert_eq!(models[1].token_usage, tokens(300));
     assert_close(models[1].local_token_share_percent, 75.0);
-    assert_close(models[1].estimated_quota_percent, 28.235294117647058);
+    assert_close(models[1].estimated_quota_percent, astra_quota);
     assert_eq!(models[1].quota_confidence, Confidence::Low);
 }
 
@@ -382,8 +386,8 @@ fn observations_do_not_change_the_simple_estimate() {
     let reset = at(14, 0);
     let limits = vec![codex_limit(now, 34.0, 300, reset)];
     let calls = vec![
-        call(at(11, 0), "a", "a-turn", Some("gpt-5.6-sol"), 100),
-        call(at(11, 30), "b", "b-turn", Some("gpt-5.5"), 300),
+        call(at(11, 0), "a", "a-turn", Some("gpt-6.3-astra"), 100),
+        call(at(11, 30), "b", "b-turn", Some("gpt-5.6-sol"), 300),
     ];
     let observations = vec![
         observation(at(10, 0), 99.0, 300, reset + Duration::minutes(30)),
@@ -395,13 +399,15 @@ fn observations_do_not_change_the_simple_estimate() {
     let with = analyze_windows(&[], &[], &calls, &observations, &limits, now);
 
     assert_eq!(with, without);
+    let astra_weight = 100.0 * 200.0;
+    let sol_weight = 300.0 * 125.0;
     assert_close(
         with[0].threads[0].usage.estimated_quota_percent,
-        7.157894736842105,
+        34.0 * astra_weight / (astra_weight + sol_weight),
     );
     assert_close(
         with[0].threads[1].usage.estimated_quota_percent,
-        26.842105263157894,
+        34.0 * sol_weight / (astra_weight + sol_weight),
     );
 }
 
@@ -976,10 +982,10 @@ fn five_hour_and_weekly_cycles_use_independent_codex_denominators() {
             on(8, 8, 0),
             "week-only",
             "week-turn",
-            Some("gpt-5.6-sol"),
+            Some("gpt-6.3-astra"),
             300,
         ),
-        call(at(10, 0), "recent", "recent-turn", Some("gpt-5.5"), 100),
+        call(at(10, 0), "recent", "recent-turn", Some("gpt-5.6-sol"), 100),
     ];
 
     let analyses = analyze_windows(&[], &[], &calls, &[], &limits, now);
@@ -1008,13 +1014,18 @@ fn five_hour_and_weekly_cycles_use_independent_codex_denominators() {
         .iter()
         .find(|row| row.thread_id == "week-only")
         .unwrap();
+    let astra_weight = 300.0 * 200.0;
+    let sol_weight = 100.0 * 125.0;
     assert_close(weekly_recent.usage.local_token_share_percent, 25.0);
     assert_close(
         weekly_recent.usage.estimated_quota_percent,
-        14.705882352941176,
+        50.0 * sol_weight / (astra_weight + sol_weight),
     );
     assert_close(weekly_old.usage.local_token_share_percent, 75.0);
-    assert_close(weekly_old.usage.estimated_quota_percent, 35.294117647058826);
+    assert_close(
+        weekly_old.usage.estimated_quota_percent,
+        50.0 * astra_weight / (astra_weight + sol_weight),
+    );
 }
 
 #[test]

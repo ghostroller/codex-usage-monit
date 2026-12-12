@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Add Standard and Fast rates for GPT-6.3 Astra and Standard rates for GPT-6 Cyber, including long-context API prices and 30-minute cache writes.
+
+### Changed
+
+- Use post-promotion API prices and Codex credit weights for GPT-5.6 Sol and Daybreak Blue. Rebuilt estimates for older rollouts may differ from promotional charges. See the [December pricing audit](docs/model-catalog-maintenance.md#pricing-audit-on-december-12-2026).
+- Advance the bundled estimator and API catalog revisions to 11 and 8. The complete override example uses 12 and 9.
+
 ## [0.7.4] - 2026-11-23
 
 ### Fixed
