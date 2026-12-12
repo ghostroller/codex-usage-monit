@@ -589,6 +589,31 @@ impl SourceHistoryStore {
         )
     }
 
+    /// Distinguishes a deleted bootstrap from an invalid or misbound generation.
+    pub(crate) fn has_remote_history_generation_on(
+        &self,
+        connection: &rusqlite::Connection,
+        source: &NodeId,
+        redaction: RedactionProfile,
+        generation: &SourceHistoryRemoteGenerationId,
+        binding: &SourceHistoryRemoteBinding,
+    ) -> io::Result<bool> {
+        match self.sqlite_remote_generation(
+            connection,
+            &self.sqlite_database(),
+            source,
+            redaction,
+            generation,
+        ) {
+            Ok(existing) if &existing.metadata.binding == binding => Ok(true),
+            Ok(_) => Err(invalid_data(
+                "remote SQL generation is bound to another bootstrap",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn ensure_remote_history_generation_on(
         &self,
         connection: &rusqlite::Connection,
@@ -602,19 +627,12 @@ impl SourceHistoryStore {
         let database = self.sqlite_database();
         require_ssh_source(&self.sqlite_source_metadata(connection, source, None)?)?;
         self.sqlite_remote_capacity(connection, &database, source, redaction, generation)?;
-        let key = self.sqlite_remote_generation_key(&database, source, redaction, generation)?;
-        if let Some(existing) = database::state::<SqliteRemoteGeneration>(connection, &key)? {
-            existing
-                .metadata
-                .validate_ready(&self.profile_id, source, redaction, generation)?;
-            if &existing.metadata.binding != binding {
-                return Err(invalid_data(
-                    "remote SQL generation is bound to another bootstrap",
-                ));
-            }
-            existing.metadata.generation.validate()?;
+        if self
+            .has_remote_history_generation_on(connection, source, redaction, generation, binding)?
+        {
             return Ok(());
         }
+        let key = self.sqlite_remote_generation_key(&database, source, redaction, generation)?;
         let value = SqliteRemoteGeneration {
             metadata: RemoteGenerationMetadata::bootstrap(
                 self.profile_id.clone(),

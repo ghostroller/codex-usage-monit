@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn native_usage_distinguishes_omitted_components_from_invalid_counts() {
+    use serde_json::json;
+    for invalid in [
+        json!({"input_tokens": -100}),
+        json!({"inputTokens": "bad", "input_tokens": 1, "totalTokens": 1}),
+        json!({"outputTokens": 1.5, "total_tokens": 0}),
+        json!({"input_tokens": 1, "cached_input_tokens": null}),
+        json!({"total_tokens": "18446744073709551616"}),
+        json!({"output_tokens": 30, "reasoningOutputTokens": 31}),
+    ] {
+        assert!(parse_native_usage(&invalid).is_none(), "{invalid}");
+    }
+    let partial = parse_native_usage(&json!({"inputTokens": "12", "output_tokens": 3})).unwrap();
+    assert_eq!(partial.total_tokens, 15);
+    assert_eq!(partial.cached_input_tokens, 0);
+    assert_eq!(
+        parse_native_usage(&json!({"totalTokens": 0})),
+        Some(TokenUsage::default())
+    );
+}
+
+#[test]
 fn root_only_replays_validate_but_do_not_establish_turn_links() {
     let matching = TurnCausalityEvidence::RootOnly("root".into());
     let full = TurnCausalityEvidence::Observed(TurnCausality {

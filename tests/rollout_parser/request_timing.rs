@@ -174,6 +174,208 @@ fn equal_legacy_request_survives_with_or_without_a_preceding_counter() {
 }
 
 #[test]
+fn combined_inner_counter_clears_the_earlier_outer_request_in_either_order() {
+    for owner in [Some("inner"), None] {
+        for counter_first in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let mut outer = request(2_000, "first", 300);
+            outer["payload"]["turn_token_usage"] = usage(100, 0, 300, 0, 400);
+            let mut inner = turn_request(4_001, "inner", "second", 400);
+            inner["payload"]["turn_token_usage"] = usage(100, 0, 400, 0, 500);
+            let mut combined = counter(if counter_first { 4_000 } else { 4_002 }, owner);
+            combined["payload"]["info"]["total_token_usage"] = usage(200, 0, 700, 0, 900);
+            combined["payload"]["info"]["last_token_usage"] = usage(100, 0, 400, 0, 500);
+            let mut last = counter(8_001, Some("outer"));
+            last["payload"]["info"]["total_token_usage"] = usage(300, 0, 1_000, 0, 1_300);
+            let mut rows = vec![
+                row(0, "session_meta", json!({"id":"owner"})),
+                task(0, "task_started", "outer"),
+                outer,
+                task(2_100, "task_started", "inner"),
+            ];
+            rows.extend(if counter_first {
+                [combined, inner]
+            } else {
+                [inner, combined]
+            });
+            rows.extend([
+                task(4_003, "task_complete", "inner"),
+                output(5_000),
+                row(
+                    8_000,
+                    "response_item",
+                    json!({"type":"message","role":"assistant","turn_id":"outer"}),
+                ),
+                last,
+            ]);
+            write_jsonl(
+                &dir.path().join("sessions/rollout-request.jsonl"),
+                &rows,
+                false,
+            );
+            if counter_first {
+                let partial = scan_rollouts(&config(dir.path()), at(4_000)).unwrap();
+                assert_eq!(partial.tasks[0].token_usage.total_tokens, 900);
+                assert_eq!(partial.calls.len(), 2);
+                assert_eq!(partial.calls[1].turn_id.as_deref(), Some("inner"));
+                assert_eq!(partial.calls[1].tokens.total_tokens, 500);
+                assert_eq!(
+                    partial.calls[1].timestamp.to_rfc3339_millis_z(),
+                    timestamp(at(4_000))
+                );
+            }
+            let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+            assert_eq!(dataset.calls.len(), 3);
+            assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1_300);
+            assert_eq!(dataset.calls[2].turn_id.as_deref(), Some("outer"));
+            assert_eq!(
+                dataset.calls[2].timestamp.to_rfc3339_millis_z(),
+                timestamp(at(8_001))
+            );
+        }
+    }
+}
+
+fn combined_counter_with_new_output(legacy_prefix: bool) -> Vec<Value> {
+    let mut rows = vec![
+        row(0, "session_meta", json!({"id":"owner"})),
+        task(0, "task_started", "outer"),
+        row(0, "turn_context", json!({"turn_id":"outer"})),
+    ];
+    let mut first = request(5_000, "first", 300);
+    let mut combined = counter(9_001, Some("outer"));
+    if legacy_prefix {
+        let mut prefix = counter(2_000, Some("outer"));
+        let tokens = usage(100, 0, 400, 0, 500);
+        prefix["payload"]["info"] = json!({"total_token_usage":tokens,"last_token_usage":tokens});
+        rows.extend([prefix, output(2_500)]);
+        first["payload"]["turn_token_usage"] = usage(200, 0, 700, 0, 900);
+        combined["payload"]["info"]["total_token_usage"] = usage(300, 0, 1_000, 0, 1_300);
+    } else {
+        first["payload"]["turn_token_usage"] = usage(100, 0, 300, 0, 400);
+        combined["payload"]["info"]["total_token_usage"] = usage(200, 0, 600, 0, 800);
+    }
+    rows.extend([
+        first,
+        output(7_000),
+        row(
+            9_000,
+            "response_item",
+            json!({"type":"message","role":"assistant","turn_id":"outer"}),
+        ),
+        combined,
+    ]);
+    rows
+}
+
+#[test]
+fn preceding_counter_cannot_hide_an_extra_request_in_a_new_inner_turn() {
+    let dir = TempDir::new().unwrap();
+    let mut combined = counter(4_000, Some("inner"));
+    combined["payload"]["info"]["total_token_usage"] = usage(200, 0, 600, 0, 800);
+    let mut inner = turn_request(4_001, "inner", "second", 300);
+    inner["payload"]["turn_token_usage"] = usage(200, 0, 600, 0, 800);
+    let rows = [
+        row(0, "session_meta", json!({"id":"owner"})),
+        task(0, "task_started", "outer"),
+        request(2_000, "first", 300),
+        task(2_100, "task_started", "inner"),
+        combined,
+        inner,
+    ];
+    write_jsonl(
+        &dir.path().join("sessions/rollout-request.jsonl"),
+        &rows,
+        false,
+    );
+    let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+    assert_eq!(dataset.calls.len(), 3);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1_200);
+    assert_eq!(dataset.calls[1].turn_id.as_deref(), Some("inner"));
+    assert_eq!(dataset.calls[2].turn_id.as_deref(), Some("inner"));
+}
+
+#[test]
+fn preceding_counter_pairs_with_the_native_suffix_only_when_visible() {
+    for legacy_prefix in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut rows = combined_counter_with_new_output(legacy_prefix);
+        let mut second = request(9_002, "second", 300);
+        if legacy_prefix {
+            second["payload"]["turn_token_usage"] = usage(300, 0, 1_000, 0, 1_300);
+            let mut repeated = rows.last().unwrap().clone();
+            repeated["payload"]["rate_limits"] = json!({
+                "limit_id":"codex","primary":{"used_percent":10,"window_minutes":300}
+            });
+            rows.push(repeated);
+        } else {
+            rows.push(row(
+                9_001,
+                "event_msg",
+                json!({"type":"token_count","rate_limits":{
+                    "limit_id":"codex","primary":{"used_percent":10,"window_minutes":300}
+                }}),
+            ));
+        }
+        rows.push(second);
+        write_jsonl(
+            &dir.path().join("sessions/rollout-request.jsonl"),
+            &rows,
+            false,
+        );
+        let mut cache = RolloutCache::new();
+        let (calls, total, output) = if legacy_prefix {
+            (3, 1_300, 1_000)
+        } else {
+            (2, 800, 600)
+        };
+        for (now, last_request) in [(9_001, 9_001), (60_000, 9_002)] {
+            let dataset = cache.scan(&config(dir.path()), at(now)).unwrap();
+            assert_eq!(dataset.calls.len(), calls);
+            assert_eq!(dataset.tasks[0].token_usage.total_tokens, total);
+            assert_eq!(dataset.rate_observations.len(), 1);
+            assert_eq!(
+                dataset
+                    .calls
+                    .last()
+                    .unwrap()
+                    .timestamp
+                    .to_rfc3339_millis_z(),
+                timestamp(at(last_request))
+            );
+            let speed = dataset.turns[0].estimated_output_speed.unwrap();
+            assert_eq!(speed.output_tokens, output);
+        }
+    }
+}
+
+#[test]
+fn preceding_counter_keeps_a_distinct_legacy_call_or_repeated_response() {
+    let mut distinct = request(9_002, "third", 300);
+    distinct["payload"]["turn_token_usage"] = usage(300, 0, 900, 0, 1_200);
+    for (next, expected) in [
+        (distinct, 1_200),
+        (request(11_000, "later", 300), 1_200),
+        (request(9_002, "first", 300), 800),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut rows = combined_counter_with_new_output(false);
+        rows.push(next);
+        write_jsonl(
+            &dir.path().join("sessions/rollout-request.jsonl"),
+            &rows,
+            false,
+        );
+        let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, expected);
+        assert_eq!(
+            dataset.calls[1].timestamp.to_rfc3339_millis_z(),
+            timestamp(at(9_001))
+        );
+    }
+}
+
+#[test]
 fn delayed_counter_covering_two_native_requests_cannot_be_split_again() {
     for second_turn in ["outer", "inner"] {
         let dir = TempDir::new().unwrap();

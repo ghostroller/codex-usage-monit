@@ -203,6 +203,14 @@ impl<'a> RequestTiming<'a> {
         window
     }
 
+    pub(super) fn has_seen_response(&self, response_id: &str) -> bool {
+        self.seen_native.contains(response_id)
+    }
+
+    pub(super) fn is_current_task(&self, turn_id: &str) -> bool {
+        self.turn_id.as_deref() == Some(turn_id) && self.open_task_starts.contains(turn_id)
+    }
+
     /// A tool result alone can precede a delayed mirror. A fresh input followed
     /// by model output establishes that another request has actually started.
     pub(super) fn has_output_after_native(&self, request: &RequestUsageEvent) -> bool {

@@ -345,9 +345,17 @@ pub fn prepare_remote_source_metadata(
                 let metadata = writer.update_source_metadata(&source.node_id, |metadata| {
                     metadata.set_display_label(selected.host().id())
                 })?;
-                if target_profile == RedactionProfile::Redacted {
-                    // Finish any previously queued SQL preview retirement
-                    // before networking without changing aggregate visibility.
+                if target_profile == RedactionProfile::Redacted
+                    && metadata.aggregate_redaction_profile() == RedactionProfile::Redacted
+                {
+                    // An unfinished first preview bootstrap is already hidden.
+                    // Fence its cursors before deleting any staged history, as
+                    // we do when retiring a published preview in finalize.
+                    queue_remote_preview_ingest_retirement(
+                        runtime.source_history(),
+                        &source.node_id,
+                        writer,
+                    )?;
                     let _ = writer.retry_remote_source_redaction_retirement(&source.node_id)?;
                     let _ = retry_remote_preview_ingest_retirement(
                         runtime.source_history(),
@@ -635,6 +643,28 @@ mod tests {
             .unwrap()
         }
 
+        fn switch_to_redacted(&mut self) -> RemoteSyncHostSnapshot {
+            self.config = self
+                .store
+                .update(
+                    self.config.config_revision(),
+                    RemotesConfigMutation::edit_host(
+                        "dev",
+                        RemoteHostEdit {
+                            ssh_host: None,
+                            agent_executable: None,
+                            redact_content: Some(true),
+                        },
+                    ),
+                )
+                .unwrap();
+            self.runtime =
+                HistoryRuntime::new(self.state_root.join("history-v1"), &self.codex_home, true)
+                    .unwrap();
+            self.runtime.ensure_v2_active().unwrap();
+            self.selected()
+        }
+
         fn set_existing_policy(&self, profile: RedactionProfile) {
             let lease = self.runtime.ownership().acquire_writer_lease().unwrap();
             let OwnershipManifestStatus::Initialized(manifest) =
@@ -844,6 +874,52 @@ mod tests {
     }
 
     #[test]
+    fn prepare_checks_ingest_retirement_before_removing_hidden_preview_history() {
+        let mut fixture = Fixture::new();
+        prepare_remote_source_metadata(&fixture.store, &fixture.selected(), &fixture.runtime)
+            .unwrap();
+        fixture.set_existing_policy(RedactionProfile::Redacted);
+        let preview = RedactionProfile::PreviewEnabled;
+        fixture.create_matching_active_generation(preview);
+        let selected = fixture.switch_to_redacted();
+        let history = fixture.runtime.source_history();
+        let source = &fixture.remote_source.node_id;
+        let database = history.sqlite_database();
+        let key = format!(
+            "remote-ingest-retirement/{}/{}",
+            history.profile_id().as_str(),
+            source.as_str()
+        );
+        // Prevent the marker from being queued. Preparation must fail before
+        // it can delete any of the unpublished preview's history.
+        database
+            .write(|connection| {
+                crate::source_history::database::set_state(connection, &key, &false)
+            })
+            .unwrap();
+        let error = prepare_remote_source_metadata(&fixture.store, &selected, &fixture.runtime)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            history
+                .active_remote_history_ref(source, preview)
+                .unwrap()
+                .is_some()
+        );
+
+        database
+            .write(|connection| crate::source_history::database::delete_state(connection, &key))
+            .unwrap();
+        prepare_remote_source_metadata(&fixture.store, &selected, &fixture.runtime).unwrap();
+        assert!(
+            history
+                .active_remote_history_ref(source, preview)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn finalized_preview_to_redacted_switch_retires_old_preview_namespace() {
         let mut fixture = Fixture::new();
         let preview_selected = fixture.selected();
@@ -878,28 +954,7 @@ mod tests {
             .unwrap();
         assert!(preview_active.is_some());
 
-        fixture.config = fixture
-            .store
-            .update(
-                fixture.config.config_revision(),
-                RemotesConfigMutation::edit_host(
-                    "dev",
-                    RemoteHostEdit {
-                        ssh_host: None,
-                        agent_executable: None,
-                        redact_content: Some(true),
-                    },
-                ),
-            )
-            .unwrap();
-        fixture.runtime = HistoryRuntime::new(
-            fixture.state_root.join("history-v1"),
-            &fixture.codex_home,
-            true,
-        )
-        .unwrap();
-        fixture.runtime.ensure_v2_active().unwrap();
-        let redacted_selected = fixture.selected();
+        let redacted_selected = fixture.switch_to_redacted();
 
         // Preparation cannot remove the namespace that source metadata still
         // exposes; only a matching redacted active generation authorizes the

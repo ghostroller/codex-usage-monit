@@ -6,11 +6,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- Count delayed usage counters once across nested turns and quota updates, while preserving separate requests with identical token counts.
-- Reconcile active and archived copies with compatible turn metadata. Retain a child session's own requests even when its first turn has no start event.
+- Count usage once when a cumulative counter arrives before or after a request, including across nested turns, mixed log formats and quota updates. Preserve separate requests with identical token counts.
+- Reconcile active and archived copies even when ignored records shift line numbers. Keep inherited messages and usage out of child sessions when a malformed request precedes the first valid child request.
 - Keep output speed estimates independent of interleaved counters and duplicate attribution order. Exclude descendants with conflicting root IDs from combined turn speed.
 - Keep remote previews out of the TUI after restarting with `--redact-content` and mark incompatible retained sources as unavailable.
 - Resume interrupted SSH syncs after catalog switches, protect live data from rejected downgrades, and allow sync to finish when changing the content redaction setting.
+- Restart a preview sync from the first page if interrupted redaction cleanup removed the history behind its saved cursor.
 - Reclaim superseded remote history after catalog changes and honor the recorder service's configured project mapping file during sync.
 - Refresh Summary and Trends after concurrent recorder writes and update the source picker when retained SSH sources change.
 - Keep complete API cost totals marked as complete when only account quota history is unavailable.

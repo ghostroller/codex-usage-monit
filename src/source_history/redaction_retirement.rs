@@ -107,19 +107,6 @@ impl SourceHistoryWriter<'_, '_, '_> {
 }
 
 impl SourceHistoryStore {
-    pub(crate) fn preview_retired_on(
-        &self,
-        connection: &rusqlite::Connection,
-        source: &NodeId,
-    ) -> io::Result<bool> {
-        let metadata = self.sqlite_source_metadata(connection, source, None)?;
-        require_remote_source(&metadata)?;
-        Ok(
-            metadata.aggregate_redaction_profile() == RedactionProfile::Redacted
-                && !sqlite_preview_exists(self, &self.sqlite_database(), connection, source)?,
-        )
-    }
-
     fn publish_redaction_profile_on(
         &self,
         connection: &rusqlite::Connection,

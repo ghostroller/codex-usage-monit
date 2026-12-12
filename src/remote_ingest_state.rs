@@ -953,9 +953,9 @@ impl RemoteDeltaIngestSession<'_> {
         Ok(())
     }
 
-    // A crash after publishing redacted metadata can leave preview cursors
-    // behind. The durable marker alone is insufficient: a later, legitimate
-    // preview bootstrap may already have committed pages in its namespace.
+    // Older redacted syncs could delete a hidden bootstrap before writing
+    // the retirement marker. Conversely, the marker outlives retirement and
+    // can coexist with a new bootstrap. Check the actual staged generation.
     fn finish_interrupted_preview_retirement(
         &mut self,
         writer: &SourceHistoryWriter<'_, '_, '_>,
@@ -967,29 +967,33 @@ impl RemoteDeltaIngestSession<'_> {
         let next = StoredRemoteDeltaIngestState::new(binding.clone());
         let reset = store.sqlite_database().write(|connection| {
             let key = sqlite_ingest_retirement_key(profile, source);
-            let Some(marker) =
+            if let Some(marker) =
                 database::state::<StoredRemoteIngestProfileRetirement>(connection, &key)?
-            else {
-                return Ok(false);
-            };
-            marker.validate(profile, source)?;
-            if !store.preview_retired_on(connection, source)? {
+            {
+                marker.validate(profile, source)?;
+            }
+            if store
+                .sqlite_source_metadata(connection, source, None)?
+                .aggregate_redaction_profile()
+                != RedactionProfile::Redacted
+            {
                 return Ok(false);
             }
-            sqlite_remove_ingest_namespace(
-                connection,
-                profile,
-                source,
-                RedactionProfile::PreviewEnabled,
-            )?;
-            database::set_state(
-                connection,
-                &self.store.sqlite_anchor_key(),
-                &StoredRemoteDeltaIngestAnchor {
-                    format_version: INGEST_ANCHOR_FORMAT_VERSION,
-                    binding: binding.clone(),
-                },
-            )?;
+            if let Some(bootstrap) = &self.state.bootstrap {
+                if store.has_remote_history_generation_on(
+                    connection,
+                    source,
+                    binding.redaction_profile,
+                    &source_history_generation(&bootstrap.generation)?,
+                    &source_history_binding(binding)?,
+                )? {
+                    return Ok(false);
+                }
+            } else if self.state.active.is_none() {
+                return Ok(false);
+            }
+            // Only reset this binding. A different catalog may already have
+            // started a valid bootstrap since the interrupted retirement.
             self.store.prepare_state(&next)?.publish(connection)?;
             self.validate_fence()?;
             writer.validate()?;
@@ -1528,13 +1532,9 @@ fn apply_remote_delta_records(
                 validate_binding_does_not_roll_back(active.binding(), &binding)?;
             }
             let generation = source_history_generation(generation)?;
-            store.ensure_remote_history_generation_on(
-                connection,
-                source_id,
-                redaction_profile,
-                &generation,
-                &binding,
-            )?;
+            // The initial bootstrap transaction already created this generation.
+            // Never recreate it for a late response after retirement: the
+            // continuation would publish a suffix without its earlier pages.
             store.apply_remote_history_generation_page_on(
                 connection,
                 source_id,
@@ -3205,6 +3205,72 @@ mod tests {
             partial
         );
         assert!(history.load_remote_live_state(source).unwrap().is_none());
+    }
+
+    #[test]
+    fn hidden_preview_retirement_without_marker_restarts_only_the_deleted_generation() {
+        let root = tempdir().unwrap();
+        let (_, history) = live_sync_stores(root.path());
+        let profile = RedactionProfile::PreviewEnabled;
+        let ownership = HistoryOwnershipStore::new(
+            root.path().join("history"),
+            PROFILE.parse().unwrap(),
+            profile,
+        );
+        let mut binding = live_binding_with(1, 10);
+        binding.redaction_profile = profile;
+        let source = &binding.source.node_id;
+        let mut phases = SqliteRemoteDeltaLocalPhases::new(&ownership, &history);
+        let first = phases.recover_and_position(&binding, at(30, 4, 1)).unwrap();
+        let partial =
+            commit_live_delta(&mut phases, &binding, &first, one_change_page(22, 1, true)).unwrap();
+        assert!(partial.delta_cursor.is_some());
+        assert_eq!(
+            phases.recover_and_position(&binding, at(30, 4, 3)).unwrap(),
+            partial
+        );
+
+        // Simulate older preparation stopping between removing the hidden
+        // preview history and recording its first ingest retirement marker.
+        with_sqlite_history_writer(
+            &root.path().join("history"),
+            RedactionProfile::Redacted,
+            |_, writer| {
+                writer
+                    .retry_remote_source_redaction_retirement(source)
+                    .unwrap();
+            },
+        );
+        // Even a request matching the surviving cursor and missing live
+        // baseline cannot recreate the generation from just its final page.
+        let stale = RemoteDeltaNextRequestPosition {
+            known_live_revision: None,
+            ..partial
+        };
+        let late = commit_live_delta(&mut phases, &binding, &stale, empty_page(22, 1)).unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::NotFound);
+
+        // Another catalog can start before the original binding returns.
+        // Keep its valid pages while resetting the orphaned position.
+        let mut other = binding.clone();
+        other.revisions.model_catalog_fingerprint =
+            crate::remote_protocol::test_model_catalog_fingerprint(2);
+        let start = phases.recover_and_position(&other, at(30, 4, 4)).unwrap();
+        let page =
+            commit_live_delta(&mut phases, &other, &start, one_change_page(22, 1, true)).unwrap();
+        let restarted = phases.recover_and_position(&binding, at(30, 4, 5)).unwrap();
+        assert_eq!(restarted, first);
+        assert_eq!(
+            phases.recover_and_position(&other, at(30, 4, 6)).unwrap(),
+            page
+        );
+        commit_live_delta(&mut phases, &other, &page, empty_page(22, 1)).unwrap();
+        with_sqlite_history_writer(&root.path().join("history"), profile, |_, writer| {
+            writer
+                .publish_remote_source_redaction_profile(source, profile)
+                .unwrap();
+        });
+        assert_eq!(loaded_bucket_totals(&history, &other), vec![100]);
     }
 
     #[test]

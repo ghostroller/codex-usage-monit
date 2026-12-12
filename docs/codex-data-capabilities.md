@@ -169,7 +169,11 @@ Summary 的用户轮次归属采用更严格的事件外键：父 rollout 中 `s
 
 工具最多保留每个 turn 首条用户消息的 72 字符摘要。有显式 `turn_id` 时直接归属；没有时只归入当前 active turn，若当前没有 active turn，则不猜测归属。部分 subagent turn 没有明文 `user_message`，摘要显示 `-`，不会从注入上下文反推。
 
-优先使用 owner thread 一致且 breakdown 有效的 `token_usage_record`，按 thread + response id 去重，包括重复 rollout 文件；同一请求身份出现冲突时排除该请求并报告 partial。只有原生请求的 turn 累计值证明完整前缀覆盖，或明确匹配紧随其后的 last usage 时，才跳过对应的旧 `token_count` 镜像。未覆盖的旧格式仍使用累计计数的安全单调增量。解析 fork 日志时，显式 thread ID 优先于 turn 的 UUIDv7 时间，只有两者都无法判定归属时才回退到启动时间。复制来的父计数可作为累计基线。子代理没有可信父计数基线时，只计入明确报告且有效的 last request。
+优先使用 owner thread 一致且 breakdown 有效的 `token_usage_record`，按 thread + response id 去重，包括重复 rollout 文件。同一请求身份出现冲突时排除该请求并报告 partial。原生请求的 turn 累计值能证明完整前缀覆盖，或原生请求明确匹配后续计数的 last usage 时，跳过对应的旧 `token_count` 镜像。
+
+若累计增量恰好覆盖尚未确认的原生用量和本次 last usage，先确认已覆盖的部分。末次请求的原生记录也可能晚于计数写入。匹配时要求同一轮次、用量一致、响应 ID 未重复，且两个显式时间戳相差不超过 100 毫秒。中间可插入纯配额记录或重复的同轮计数，已知的轮累计不能与该匹配冲突。查询截止时间之后的记录不参与配对。未覆盖的旧格式仍使用累计计数的安全单调增量。
+
+解析 fork 日志时，显式 thread ID 优先于 turn 的 UUIDv7 时间，只有两者都无法判定归属时才回退到启动时间。原生请求必须有有效的轮次、响应 ID 和用量才能结束继承段。缺省的用量分项可以按零处理，已提供的非法数字会使该请求失效。复制来的父计数可作为累计基线。子代理没有可信父计数基线时，只计入明确报告且有效的 last request。
 
 对话详情中的 `Estimated output speed` 用可确认的单次请求用量和估算时间窗计算。起点来自该轮的请求上下文、用户输入或工具结果，终点优先用逐请求用量记录。旧版 `token_count` 如果紧随工具结果在 100 毫秒内写入，使用工具结果之前记录的最后一个模型输出时间。只纳入输出至少 200 token、耗时至少 1 秒且速率不超过 10,000 tok/s 的样本。输出 token 用量可能包含推理 token。
 

@@ -3090,11 +3090,16 @@ fn child_native_usage_starts_own_history_without_a_task_started_event() {
             json!({"type": "token_usage_record", "timestamp": at(3), "payload": {
                 "thread_id": "child", "turn_id": "incomplete"
             }}),
-            json!({"type": "event_msg", "timestamp": at(2), "payload": {
-                "type": "user_message", "message": "inherited parent prompt"
+            json!({"type": "token_usage_record", "timestamp": at(3), "payload": {
+                "threadId": "child", "turn_id": "child", "response_id": "bad",
+                "usage": {"input_tokens": -100}
             }}),
             json!({"type": "event_msg", "timestamp": at(2), "payload": {
-                "type": "token_count", "info": {"total_token_usage": usage(100, 0, 400, 0, 500)}
+                "type": "user_message", "message": "inherited parent prompt", "turn_id": "parent"
+            }}),
+            json!({"type": "event_msg", "timestamp": at(2), "payload": {
+                "type": "token_count", "turn_id": "parent",
+                "info": {"total_token_usage": usage(100, 0, 400, 0, 500)}
             }}),
             request(1, "child"),
             json!({"type": "event_msg", "timestamp": at(0), "payload": {
@@ -3104,7 +3109,7 @@ fn child_native_usage_starts_own_history_without_a_task_started_event() {
         false,
     );
     let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
-    assert_eq!(dataset.stats.skipped_lines, 1);
+    assert_eq!(dataset.stats.skipped_lines, 2);
     assert_eq!(dataset.stats.ambiguous_token_resets, 0);
     assert_eq!(dataset.calls.len(), 1);
     assert_eq!(dataset.calls[0].thread_id, "child");
@@ -3833,6 +3838,113 @@ fn archived_prefix_combines_optional_turn_evidence_only_for_the_current_scan() {
         let divergent = scan_rollouts(&config, now).unwrap();
         assert!(
             divergent
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("non-overlapping content timestamp order"))
+        );
+    }
+}
+
+#[test]
+fn archived_prefix_ignores_line_shifts_and_preserves_active_counter_diagnostics() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |seconds| timestamp(now - SignedDuration::seconds(seconds));
+    let active = temp.path().join("sessions/rollout-active.jsonl");
+    let archived = temp.path().join("archived_sessions/rollout-copy.jsonl");
+    let records = [
+        json!({"timestamp": at(5), "type":"session_meta", "payload":{"id":"owner"}}),
+        json!({"timestamp": at(4), "type":"event_msg", "payload":{"type":"task_started","turn_id":"outer"}}),
+        json!({"timestamp": at(3), "type":"event_msg", "payload":{"type":"token_count","info":{
+            "total_token_usage":usage(100,0,300,0,400), "last_token_usage":usage(100,0,300,0,400)
+        }}}),
+        json!({"timestamp": at(2), "type":"event_msg", "payload":{"type":"token_count","turn_id":"outer","info":{
+            "total_token_usage":usage(300,0,900,0,1200), "last_token_usage":usage(200,0,600,0,800)
+        }}}),
+        json!({"timestamp": at(1), "type":"event_msg", "payload":{"type":"token_count","info":{
+            "total_token_usage":usage(10,0,30,0,40)
+        }}}),
+    ];
+    let mut copy = records.to_vec();
+    copy[4]["payload"]["turn_id"] = json!("outer");
+    copy.insert(0, json!({"type":"prelude","payload":{"ver":1}}));
+    write_jsonl(&active, &records, false);
+    write_jsonl(&archived, &copy, false);
+
+    let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1200);
+    assert_eq!(dataset.calls.len(), 2);
+    assert_eq!(dataset.stats.ambiguous_token_resets, 1);
+    assert!(dataset.warnings.iter().any(|warning| {
+        warning.contains("token counter reset") && warning.contains("rollout-active.jsonl line 5;")
+    }));
+
+    // The matching totals alone cannot establish an identical prefix.
+    copy[4]["payload"]["info"]["last_token_usage"] = usage(100, 0, 300, 0, 400);
+    write_jsonl(&archived, &copy, false);
+    let divergent = scan_rollouts(&config(temp.path()), now).unwrap();
+    assert!(
+        divergent
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("non-overlapping content timestamp order"))
+    );
+}
+
+#[test]
+fn archived_prefix_aligns_only_bounded_activity_away_from_request_pairs() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |seconds| timestamp(now - SignedDuration::seconds(seconds));
+    let active = temp.path().join("sessions/rollout-active.jsonl");
+    let archived = temp.path().join("archived_sessions/rollout-copy.jsonl");
+    let records = vec![
+        json!({"timestamp":at(8),"type":"session_meta","payload":{"id":"owner"}}),
+        json!({"timestamp":at(8),"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+        json!({"timestamp":at(7),"type":"turn_context","payload":{"turn_id":"a"}}),
+        json!({"timestamp":at(5),"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":usage(100,0,300,0,400), "last_token_usage":usage(100,0,300,0,400)
+        }}}),
+        json!({"timestamp":at(3),"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":usage(300,0,900,0,1200), "last_token_usage":usage(200,0,600,0,800)
+        }}}),
+    ];
+    let heartbeat = |seconds| json!({"timestamp":at(seconds),"type":"heartbeat","payload":{}});
+    for extra_in_archive in [true, false] {
+        let mut local = records.clone();
+        let mut copy = records.clone();
+        copy[3]["payload"]["turn_id"] = json!("a");
+        let longer = if extra_in_archive {
+            &mut copy
+        } else {
+            &mut local
+        };
+        longer.insert(3, heartbeat(6));
+        write_jsonl(&active, &local, false);
+        write_jsonl(&archived, &copy, false);
+        let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1200);
+        assert_eq!(dataset.calls.len(), 2);
+        assert_eq!(dataset.stats.ambiguous_token_resets, 0);
+    }
+
+    write_jsonl(&active, &records, false);
+    for (index, extra) in [
+        (3, heartbeat(8)), // Before the context's timestamp.
+        (3, heartbeat(4)), // Later than the next counter.
+        (4, heartbeat(4)), // After a counter, adjacency may affect pairing.
+        (5, heartbeat(2)), // Nothing bounds an archive-only tail.
+        (
+            3,
+            json!({"timestamp":at(6),"type":"compacted","payload":{}}),
+        ),
+    ] {
+        let mut copy = records.clone();
+        copy.insert(index, extra);
+        write_jsonl(&archived, &copy, false);
+        let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+        assert!(
+            dataset
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("non-overlapping content timestamp order"))

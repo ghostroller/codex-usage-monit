@@ -37,7 +37,7 @@ use request_timing::{RequestTiming, RequestTimingEvidence, TimingEvidenceKind, U
 const TURN_MESSAGE_PREVIEW_CHARS: usize = 72;
 const ROLLOUT_CACHE_FORMAT_VERSION: u32 = 3;
 // Bump when the projected event schema or replay semantics change.
-const ROLLOUT_PARSER_REVISION: u32 = 21;
+const ROLLOUT_PARSER_REVISION: u32 = 22;
 // Keep the historical flat namespace as a read-only migration source. The
 // active cache lives below a format/parser generation so an incompatible old
 // entry can neither shadow a current entry nor consume the current budget.
@@ -5775,32 +5775,22 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                 let Some(payload) = payload else {
                     continue;
                 };
-                let request = (|| {
-                    let turn_id = string_field_in(payload, &["turn_id"])?;
-                    let response_id = string_field_in(payload, &["response_id"])?;
-                    if turn_id.is_empty() || response_id.is_empty() || response_id.len() > 1024 {
-                        return None;
-                    }
-                    let usage = parse_token_usage(payload.get("usage")?)?;
-                    usage.has_valid_breakdown().then(|| {
-                        ParsedEvent::RequestUsage(Box::new(RequestUsageEvent {
-                            timestamp,
-                            has_explicit_timestamp: explicit_timestamp.is_some(),
-                            turn_id: turn_id.to_owned(),
-                            response_id: response_id.to_owned(),
-                            usage,
-                            turn_usage: payload
-                                .get("turn_token_usage")
-                                .and_then(parse_token_usage)
-                                .filter(|usage| usage.has_valid_breakdown()),
-                        }))
-                    })
-                })();
-                if let Some(request) = request {
+                if let Some(request) = native_request(payload) {
                     // A malformed request cannot end the inherited segment.
                     // Its following unscoped messages may still be the parent's.
                     replaying_foreign_history = false;
-                    parsed.events.push(request);
+                    parsed
+                        .events
+                        .push(ParsedEvent::RequestUsage(Box::new(RequestUsageEvent {
+                            timestamp,
+                            has_explicit_timestamp: explicit_timestamp.is_some(),
+                            turn_id: request.turn_id.to_owned(),
+                            response_id: request.response_id.to_owned(),
+                            usage: request.usage,
+                            turn_usage: payload
+                                .get("turn_token_usage")
+                                .and_then(parse_native_usage),
+                        })));
                 } else {
                     parsed.skipped_lines += 1;
                     request_timing::push_gap(&mut parsed.events, explicit_timestamp);
@@ -6434,7 +6424,8 @@ fn replay_rollout_file(
     let covered_prefixes = covered_request_prefixes(&parsed.events, as_of);
     let mut pending_mirror = PendingMirror::default();
     let mut timing = RequestTiming::default();
-    for (event_index, event) in parsed.events.iter().enumerate() {
+    let mut events = parsed.events.iter().enumerate();
+    while let Some((event_index, event)) = events.next() {
         if !event_is_visible(event) {
             pending_mirror = PendingMirror::default();
             timing.reset_turns();
@@ -6466,6 +6457,11 @@ fn replay_rollout_file(
                     ..
                 } = request.as_ref();
                 let turn = ensure_turn(thread, turn_id);
+                // During replay this is the visible turn prefix, including
+                // legacy calls. Final totals are rebuilt from deduplicated calls.
+                if !timing.has_seen_response(response_id) {
+                    turn.token_usage.add_assign(*usage);
+                }
                 let model = turn.model.clone();
                 let service_tier = turn.service_tier.clone();
                 let usage_event_id = native_usage_event_id(thread_id, response_id);
@@ -6637,6 +6633,10 @@ fn replay_rollout_file(
                     &timing,
                     &covered_prefixes,
                     event_index,
+                    events
+                        .clone()
+                        .map(|(_, event)| event)
+                        .take_while(|next| event_is_visible(next)),
                 );
                 let owner = covered_owner.or(turn_id.as_deref());
                 let covered = covered_owner.is_some();
@@ -7253,23 +7253,66 @@ fn parse_limit_window(value: &Value) -> Option<LimitWindow> {
     Some(LimitWindow::new(used_percent, duration, resets_at))
 }
 
+const TOKEN_USAGE_FIELDS: &[&str] = &[
+    "input_tokens",
+    "inputTokens",
+    "cached_input_tokens",
+    "cachedInputTokens",
+    "cache_write_input_tokens",
+    "cacheWriteInputTokens",
+    "output_tokens",
+    "outputTokens",
+    "reasoning_output_tokens",
+    "reasoningOutputTokens",
+    "total_tokens",
+    "totalTokens",
+];
+
+pub(crate) struct NativeRequest<'a> {
+    pub(crate) turn_id: &'a str,
+    pub(crate) response_id: &'a str,
+    pub(crate) usage: TokenUsage,
+}
+
+// Both detail and rollout readers must validate the same evidence before
+// ending a fork's inherited segment. The caller checks the thread owner.
+pub(crate) fn native_request(payload: &Map<String, Value>) -> Option<NativeRequest<'_>> {
+    let turn_id = string_field_in(payload, &["turn_id", "turnId"])?;
+    let response_id = string_field_in(payload, &["response_id", "responseId"])?;
+    if turn_id.trim().is_empty() || response_id.trim().is_empty() || response_id.len() > 1024 {
+        return None;
+    }
+    Some(NativeRequest {
+        turn_id,
+        response_id,
+        usage: parse_native_usage(payload.get("usage")?)?,
+    })
+}
+
+// Only omitted components may default to zero for native evidence.
+fn parse_native_usage(value: &Value) -> Option<TokenUsage> {
+    let fields = value.as_object()?;
+    let mut usage = parse_token_usage(value)?;
+    for key in TOKEN_USAGE_FIELDS {
+        if let Some(component) = fields.get(*key) {
+            unsigned_value(component)?;
+        }
+    }
+    if let Some(unclassified) = fields
+        .get("unclassified_tokens")
+        .or_else(|| fields.get("unclassifiedTokens"))
+    {
+        usage.unclassified_tokens = unsigned_value(unclassified)?;
+    }
+    usage.has_valid_breakdown().then_some(usage)
+}
+
 fn parse_token_usage(value: &Value) -> Option<TokenUsage> {
     let value = value.as_object()?;
-    let known_fields = [
-        "input_tokens",
-        "inputTokens",
-        "cached_input_tokens",
-        "cachedInputTokens",
-        "cache_write_input_tokens",
-        "cacheWriteInputTokens",
-        "output_tokens",
-        "outputTokens",
-        "reasoning_output_tokens",
-        "reasoningOutputTokens",
-        "total_tokens",
-        "totalTokens",
-    ];
-    if !known_fields.iter().any(|field| value.contains_key(*field)) {
+    if !TOKEN_USAGE_FIELDS
+        .iter()
+        .any(|field| value.contains_key(*field))
+    {
         return None;
     }
 
@@ -7937,14 +7980,14 @@ fn nonempty_string_field_in<'a>(value: &'a Map<String, Value>, fields: &[&str]) 
     })
 }
 
+fn unsigned_value(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
 fn u64_field_in(value: &Map<String, Value>, fields: &[&str]) -> Option<u64> {
-    fields.iter().find_map(|field| {
-        value.get(*field).and_then(|value| {
-            value
-                .as_u64()
-                .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
-        })
-    })
+    fields
+        .iter()
+        .find_map(|field| value.get(*field).and_then(unsigned_value))
 }
 
 fn i64_field_in(value: &Map<String, Value>, fields: &[&str]) -> Option<i64> {

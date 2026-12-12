@@ -1770,6 +1770,10 @@ impl<'a> DetailParser<'a> {
         {
             return;
         }
+        if record_type == Some("token_usage_record") {
+            self.native_usage(payload, time);
+            return;
+        }
         if self.foreign {
             let explicit_thread = string(payload, &["thread_id", "threadId"]);
             if explicit_thread == Some(self.thread)
@@ -1827,10 +1831,6 @@ impl<'a> DetailParser<'a> {
                 }
                 self.completed_item(item, turn, time);
             }
-            return;
-        }
-        if record_type == Some("token_usage_record") {
-            self.native_usage(payload, turn, time);
             return;
         }
         if kind == "token_count" {
@@ -2447,36 +2447,40 @@ impl<'a> DetailParser<'a> {
         }
     }
 
-    fn native_usage(&mut self, payload: &Value, turn: Option<String>, time: Option<UtcTimestamp>) {
-        if string(payload, &["thread_id", "threadId"]) != Some(self.thread)
-            || !self.accept_turn(turn.as_deref())
-        {
+    fn native_usage(&mut self, payload: &Value, time: Option<UtcTimestamp>) {
+        if string(payload, &["thread_id", "threadId"]) != Some(self.thread) {
             return;
         }
-        let Some(response) = string(payload, &["response_id", "responseId"]) else {
-            return;
-        };
-        if self.native_usage_seen.len() >= MAX_RECORDS
-            || !self.native_usage_seen.insert(response.to_owned())
-        {
-            return;
-        }
-        let Some(tokens) = payload.get("usage").and_then(parse_usage) else {
+        let Some(request) = payload.as_object().and_then(crate::rollout::native_request) else {
             self.result
                 .warn("Invalid native request token breakdown was excluded.");
             return;
         };
-        let (model, tier) = turn
-            .as_ref()
-            .and_then(|turn| self.turn_settings.get(turn))
+        // A valid request establishes ownership even outside the selected
+        // detail range. An invalid one must not expose the next parent message.
+        self.foreign = false;
+        if !self.accept_turn(Some(request.turn_id))
+            || self
+                .starts_at
+                .is_some_and(|start| time.is_none_or(|time| time < start))
+            || self.native_usage_seen.len() >= MAX_RECORDS
+            || !self
+                .native_usage_seen
+                .insert(request.response_id.to_owned())
+        {
+            return;
+        }
+        let (model, tier) = self
+            .turn_settings
+            .get(request.turn_id)
             .cloned()
             .unwrap_or_default();
         self.result.usage.push(DetailUsage {
             timestamp: time,
-            turn_id: turn,
+            turn_id: Some(request.turn_id.to_owned()),
             model,
             service_tier: tier,
-            tokens,
+            tokens: request.usage,
             exact: true,
         });
     }
@@ -4163,6 +4167,38 @@ mod tests {
         let result = parser.finish();
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].text, "own body");
+    }
+
+    #[test]
+    fn session_details_invalid_native_request_cannot_end_inherited_history() {
+        let mut parser = DetailParser::new("child", None, None, SessionDetails::default());
+        parser.record(&record(
+            "session_meta",
+            json!({"id":"child","parent_thread_id":"parent"}),
+        ));
+        let request = |tokens| {
+            record(
+                "token_usage_record",
+                json!({
+                    "threadId":"child", "turn_id":"new", "response_id":"first", "usage":tokens
+                }),
+            )
+        };
+        parser.record(&request(json!({"input_tokens":-100})));
+        parser.record(&record(
+            "event_msg",
+            json!({"type":"user_message","message":"parent body","turn_id":"old"}),
+        ));
+        parser.record(&request(usage(100, 0, 300)));
+        parser.record(&record(
+            "event_msg",
+            json!({"type":"user_message","message":"child body","turn_id":"new"}),
+        ));
+        let details = parser.finish();
+        assert_eq!(details.messages.len(), 1);
+        assert_eq!(details.messages[0].text, "child body");
+        assert_eq!(details.usage.len(), 1);
+        assert_eq!(details.usage[0].tokens.total_tokens, 400);
     }
 
     #[test]

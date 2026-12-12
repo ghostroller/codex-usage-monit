@@ -91,8 +91,7 @@ impl<'a> PendingMirror<'a> {
                 {
                     return;
                 }
-                // A counter within the proven native prefix can be logged
-                // before its request. Pair it once, so a later equal-sized
+                // Pair a preceding counter once, so a later equal-sized
                 // legacy request cannot be mistaken for another copy.
                 if matches!(self.by_turn.remove(owner), Some(Unmatched::Counter(counter))
                     if counter.last_usage == Some(request.usage))
@@ -140,13 +139,41 @@ impl<'a> PendingMirror<'a> {
         timing: &RequestTiming<'_>,
         prefixes: &HashMap<&'a str, usize>,
         index: usize,
+        following: impl Iterator<Item = &'a ParsedEvent>,
     ) -> Option<&'a str> {
         // Quota-only, last-only and repeated samples do not advance usage.
         let total = counter.total_usage?;
         if thread.previous_cumulative == Some(total) {
             return None;
         }
-        if let Some(owner) = self.take_owner(thread, counter, total, timing) {
+        // A thread counter can acknowledge earlier native requests and also
+        // precede the last one. Check this before consuming a same-sized older
+        // request or splitting the last increment into a legacy call.
+        if !thread.incomplete_counter_boundary
+            && !self.unreported_native.is_zero()
+            && let Some(last) = counter.last_usage
+            && last.has_valid_breakdown()
+            && total.has_valid_breakdown()
+            && let Some(baseline) = total.delta_from(last)
+            && baseline.delta_from(thread.previous_cumulative.unwrap_or_default())
+                == Some(self.unreported_native)
+            && let Some(owner) = thread.counter_turn_id(counter.turn_id.as_deref())
+        {
+            if let Some(next) =
+                self.matching_request_owner(thread, owner, counter, timing, following)
+            {
+                self.acknowledge_native();
+                self.by_turn.insert(next, Unmatched::Counter(counter));
+                return Some(next);
+            }
+            // The native record may not be visible yet. Keep the final
+            // increment when a later request is independently established.
+            if self.has_separate_request(thread, owner, counter, timing) {
+                self.acknowledge_native();
+                thread.previous_cumulative = Some(baseline);
+            }
+        }
+        if let Some(owner) = self.take_owner(thread, counter, total) {
             return Some(owner);
         }
         let owner = thread.counter_turn_id(counter.turn_id.as_deref())?;
@@ -164,12 +191,93 @@ impl<'a> PendingMirror<'a> {
         Some(owner)
     }
 
+    fn matching_request_owner(
+        &self,
+        thread: &ThreadBuilder,
+        owner: &str,
+        counter: &TokenCountEvent,
+        timing: &RequestTiming<'_>,
+        mut following: impl Iterator<Item = &'a ParsedEvent>,
+    ) -> Option<&'a str> {
+        // Quota updates can repeat the same counter. They are still replayed
+        // for their rate limits, but cannot introduce another usage increment.
+        let ParsedEvent::RequestUsage(next) = following.find(|event| {
+            !matches!(event, ParsedEvent::TokenCount(sample)
+                if (sample.total_usage.is_none() && sample.last_usage.is_none() && sample.rate_limits.is_some())
+                || (sample.total_usage == counter.total_usage
+                    && sample.last_usage == counter.last_usage
+                    && sample.turn_id == counter.turn_id))
+        })?
+        else {
+            return None;
+        };
+        let delay = next
+            .timestamp
+            .signed_duration_since(counter.timestamp)
+            .num_milliseconds();
+        if counter.last_usage != Some(next.usage)
+            || next.turn_id != owner
+            || !counter.has_explicit_timestamp
+            || !next.has_explicit_timestamp
+            || !(0..=SAME_FLUSH_MS).contains(&delay)
+            || timing.has_seen_response(&next.response_id)
+        {
+            return None;
+        }
+        // Another turn's usage can mask a missing call in the thread total.
+        // Use the previous reported turn total or its visible prefix.
+        if let Some(after) = next.turn_usage {
+            counter.total_usage?.delta_from(after)?;
+            let reported = match self.by_turn.get(owner) {
+                Some(Unmatched::Native(previous)) => previous.turn_usage,
+                _ => None,
+            };
+            let before = reported.unwrap_or(thread.turns.get(owner)?.token_usage);
+            if after.delta_from(before) != Some(next.usage) {
+                return None;
+            }
+        }
+        Some(next.turn_id.as_str())
+    }
+
+    fn has_separate_request(
+        &self,
+        thread: &ThreadBuilder,
+        owner: &str,
+        counter: &TokenCountEvent,
+        timing: &RequestTiming<'_>,
+    ) -> bool {
+        if let Some(pending) = self.by_turn.get(owner) {
+            return matches!(pending, Unmatched::Native(request)
+                if self.unreported_native == request.usage && timing.has_output_after_native(request));
+        }
+        // A newly active inner turn cannot own its caller's native record.
+        // An ended turn or an unrelated context is not such a caller.
+        let Some((current, callers)) = thread.active_turn_ids.split_last() else {
+            return false;
+        };
+        current == owner
+            && timing.is_current_task(owner)
+            && counter.has_explicit_timestamp
+            && callers.iter().any(|caller| {
+                matches!(self.by_turn.get(caller.as_str()), Some(Unmatched::Native(request))
+                    if request.has_explicit_timestamp && request.timestamp <= counter.timestamp
+                        && self.unreported_native == request.usage)
+            })
+    }
+
+    fn acknowledge_native(&mut self) {
+        self.by_turn
+            .retain(|_, pending| matches!(pending, Unmatched::Counter(_)));
+        self.implicit_owner = None;
+        self.unreported_native = TokenUsage::default();
+    }
+
     fn take_owner(
         &mut self,
-        thread: &mut ThreadBuilder,
+        thread: &ThreadBuilder,
         counter: &TokenCountEvent,
         total: TokenUsage,
-        timing: &RequestTiming<'_>,
     ) -> Option<&'a str> {
         let explicit = counter.turn_id.as_deref();
         let owner = explicit.or(self.implicit_owner)?;
@@ -183,17 +291,6 @@ impl<'a> PendingMirror<'a> {
         };
         let last = counter.last_usage?;
         if !total.has_valid_breakdown() || !last.has_valid_breakdown() {
-            return None;
-        }
-        if !thread.incomplete_counter_boundary
-            && self.unreported_native == request.usage
-            && timing.has_output_after_native(request)
-            && let Some(baseline) = total.delta_from(last)
-            && baseline.delta_from(thread.previous_cumulative.unwrap_or_default())
-                == Some(request.usage)
-        {
-            self.unreported_native = TokenUsage::default();
-            thread.previous_cumulative = Some(baseline);
             return None;
         }
         if last != request.usage || total.total_tokens < request.usage.total_tokens {
@@ -222,10 +319,7 @@ impl<'a> PendingMirror<'a> {
         if self.unreported_native != request.usage && delta == Some(self.unreported_native) {
             // A single delayed counter can acknowledge several native requests,
             // including an outer one whose explicit counter has yet to arrive.
-            self.by_turn
-                .retain(|_, pending| matches!(pending, Unmatched::Counter(_)));
-            self.implicit_owner = None;
-            self.unreported_native = TokenUsage::default();
+            self.acknowledge_native();
         } else {
             self.unreported_native = self
                 .unreported_native

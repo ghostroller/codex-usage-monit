@@ -7,7 +7,8 @@ use std::sync::Arc;
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{ParsedEvent, ParsedFile, TurnCausalityEvidence};
+use super::{ParsedEvent, ParsedFile, TokenCountEvent, TurnCausalityEvidence};
+use crate::time::UtcTimestamp;
 
 // Ordinary append copies at most the final incomplete chunk, never the whole
 // historical event buffer. A foreign baseline update copies only its target
@@ -57,33 +58,65 @@ impl ParsedEvents {
     }
 }
 
+impl TokenCountEvent {
+    // Ignored records can shift diagnostics between files. Compare the sample
+    // by reference and handle optional turn attribution separately.
+    fn same_sample(&self, other: &Self) -> bool {
+        let Self {
+            timestamp,
+            has_explicit_timestamp,
+            line_number: _,
+            turn_id: _,
+            total_usage,
+            last_usage,
+            rate_limits,
+        } = self;
+        *timestamp == other.timestamp
+            && *has_explicit_timestamp == other.has_explicit_timestamp
+            && *total_usage == other.total_usage
+            && *last_usage == other.last_usage
+            && rate_limits == &other.rate_limits
+    }
+}
+
 impl ParsedFile {
-    /// Only optional turn attribution can differ between copies. A later
+    /// Keep active file locations when combining turn attribution. A later
     /// mismatch discards the tentative updates and leaves both inputs intact.
     pub(super) fn with_archived_prefix(self: &Arc<Self>, archived: &Self) -> Option<Arc<Self>> {
-        if self.events.len() < archived.events.len() {
-            return None;
-        }
         let mut merged = Arc::clone(self);
-        for (index, (active, copy)) in self.events.iter().zip(&archived.events).enumerate() {
+        let mut current = self.events.iter();
+        let mut copies = archived.events.iter();
+        let mut anchor = None;
+        while let Some(mut copy) = copies.next() {
+            let mut active = current.next()?;
+            if let Some(start) = anchor
+                && (matches!(active, ParsedEvent::Activity { .. })
+                    || matches!(copy, ParsedEvent::Activity { .. }))
+                && active != copy
+            {
+                active = current.align_activity(active, start)?;
+                copy = copies.align_activity(copy, start)?;
+            }
+            anchor = match active {
+                ParsedEvent::Activity { timestamp }
+                    if anchor.is_some_and(|at| at <= *timestamp) =>
+                {
+                    Some(*timestamp)
+                }
+                _ => activity_anchor(active),
+            };
             if active == copy {
                 continue;
             }
             let event = match (active, copy) {
-                (ParsedEvent::TokenCount(a), ParsedEvent::TokenCount(b)) => {
-                    let (plain, tagged) = match (&a.turn_id, &b.turn_id) {
-                        (None, Some(_)) => (a, b),
-                        (Some(_), None) => (b, a),
-                        _ => return None,
-                    };
-                    let mut enriched = plain.clone();
-                    enriched.turn_id.clone_from(&tagged.turn_id);
-                    if &enriched != tagged {
-                        return None;
+                (ParsedEvent::TokenCount(a), ParsedEvent::TokenCount(b)) if a.same_sample(b) => {
+                    match (&a.turn_id, &b.turn_id) {
+                        (Some(left), Some(right)) if left != right => return None,
+                        (None, Some(_)) => {}
+                        _ => continue,
                     }
-                    if a.turn_id.is_some() {
-                        continue;
-                    }
+                    let mut enriched = a.clone();
+                    enriched.turn_id.clone_from(&b.turn_id);
                     ParsedEvent::TokenCount(enriched)
                 }
                 (
@@ -119,7 +152,9 @@ impl ParsedFile {
                 }
                 _ => return None,
             };
-            *Arc::make_mut(&mut merged).events.get_mut(index)? = event;
+            *Arc::make_mut(&mut merged)
+                .events
+                .get_mut(current.front - 1)? = event;
         }
         Some(merged)
     }
@@ -131,10 +166,61 @@ impl PartialEq for ParsedEvents {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ParsedEventsIter<'a> {
     events: &'a ParsedEvents,
     front: usize,
     back: usize,
+}
+
+// These dated events already break same-flush adjacency. Starting after
+// a counter or turn completion could change request pairing during replay.
+fn activity_anchor(event: &ParsedEvent) -> Option<UtcTimestamp> {
+    match event {
+        ParsedEvent::TurnContext {
+            timestamp,
+            has_explicit_timestamp: true,
+            ..
+        }
+        | ParsedEvent::RequestTiming {
+            timestamp: Some(timestamp),
+            ..
+        }
+        | ParsedEvent::AgentCall {
+            requested_at: Some(timestamp),
+            ..
+        } => Some(*timestamp),
+        _ => None,
+    }
+}
+
+impl<'a> ParsedEventsIter<'a> {
+    // Only advance through time-ordered activity between two matching events.
+    // This is a comparison cursor. The active file keeps its original events.
+    fn align_activity(
+        &mut self,
+        mut event: &'a ParsedEvent,
+        mut start: UtcTimestamp,
+    ) -> Option<&'a ParsedEvent> {
+        if !matches!(event, ParsedEvent::Activity { .. }) {
+            return Some(event);
+        }
+        while let ParsedEvent::Activity { timestamp } = event {
+            if *timestamp < start {
+                return None;
+            }
+            start = *timestamp;
+            event = self.next()?;
+        }
+        let end = match event {
+            ParsedEvent::TokenCount(sample) if sample.has_explicit_timestamp => sample.timestamp,
+            ParsedEvent::RequestUsage(request) if request.has_explicit_timestamp => {
+                request.timestamp
+            }
+            _ => activity_anchor(event)?,
+        };
+        (start <= end).then_some(event)
+    }
 }
 
 impl<'a> Iterator for ParsedEventsIter<'a> {
@@ -215,7 +301,6 @@ impl<'de> Deserialize<'de> for ParsedEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::UtcTimestamp;
 
     #[test]
     fn rollout_memory_shared_partial_chunk_append_caps_allocation_and_preserves_prefix() {
