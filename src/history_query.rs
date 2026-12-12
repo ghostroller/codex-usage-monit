@@ -968,17 +968,17 @@ fn load_v2_history_since_inner(
                 );
                 Vec::new()
             }
-            Some(metadata) if !metadata.include_in_aggregates() => {
-                source_selection_status =
-                    HistorySourceSelectionStatus::AppliedExcludedFromAggregates;
-                vec![metadata]
-            }
             Some(metadata) if !query_redaction.can_read(metadata.aggregate_redaction_profile()) => {
                 redaction_skipped_sources.push(metadata.source_id().clone());
                 source_selection_status = HistorySourceSelectionStatus::Unavailable(
                     HistorySourceUnavailableReason::RedactionIncompatible,
                 );
                 Vec::new()
+            }
+            Some(metadata) if !metadata.include_in_aggregates() => {
+                source_selection_status =
+                    HistorySourceSelectionStatus::AppliedExcludedFromAggregates;
+                vec![metadata]
             }
             Some(metadata) => vec![metadata],
         }
@@ -5945,6 +5945,57 @@ mod tests {
         assert!(selected.included_sources.is_empty());
         assert!(selected.history.half_hour_buckets.is_empty());
         assert!(selected.history.quota_points.is_empty());
+    }
+
+    #[test]
+    fn v2_exact_selection_blocks_excluded_preview_before_offering_inspection() {
+        let directory = tempfile::tempdir().unwrap();
+        let (ownership, history) = stores(
+            &directory.path().join("state"),
+            &directory.path().join("codex-home"),
+            RedactionProfile::Redacted,
+        );
+        let mut remote = source(
+            SOURCE_B,
+            "retained-preview",
+            SourceKind::Ssh,
+            RedactionProfile::PreviewEnabled,
+        );
+        remote.set_include_in_aggregates(false);
+        remote.set_detached(true);
+        history.save_source_metadata(&remote).unwrap();
+        let selection = HistorySourceSelection::Remote(remote.source_id().clone());
+        let result = load_unified_history_since_selected(
+            &ownership,
+            &history,
+            &SOURCE_A.parse().unwrap(),
+            &selection,
+            at(2, 0, 0),
+        )
+        .unwrap();
+        assert!(result.included_sources.is_empty());
+        assert_eq!(
+            result.redaction_skipped_sources,
+            vec![remote.source_id().clone()]
+        );
+        let reason = HistorySourceUnavailableReason::RedactionIncompatible;
+        assert_eq!(
+            result.source_selection_status,
+            HistorySourceSelectionStatus::Unavailable(reason)
+        );
+        assert!(
+            result
+                .history
+                .warnings
+                .contains(&source_selection_unavailable_warning(&selection, reason))
+        );
+        assert!(
+            !result
+                .history
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with(SOURCE_SELECTION_EXCLUDED_WARNING))
+        );
     }
 
     #[test]

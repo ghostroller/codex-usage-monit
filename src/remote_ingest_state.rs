@@ -32,9 +32,10 @@ use crate::remote_protocol::{
 use crate::source_history::database;
 use crate::source_history::{
     HistoryProfileId, RedactionProfile, RemoteHistoryGenerationGcOutcome,
-    RemoteHistoryGenerationSweepReport, SessionDigestFingerprint, SourceBucketRecord,
-    SourceHistoryRemoteActiveRef, SourceHistoryRemoteBinding, SourceHistoryRemoteGenerationId,
-    SourceHistoryStore, SourceHistoryWriter, SourceSessionDigest, SourceSessionDigestRecord,
+    RemoteHistoryGenerationSweepReport, RemoteLiveScope, SessionDigestFingerprint,
+    SourceBucketRecord, SourceHistoryRemoteActiveRef, SourceHistoryRemoteBinding,
+    SourceHistoryRemoteGenerationId, SourceHistoryStore, SourceHistoryWriter, SourceSessionDigest,
+    SourceSessionDigestRecord, validate_binding_does_not_roll_back,
 };
 use crate::source_identity::NodeId;
 #[cfg(windows)]
@@ -899,6 +900,133 @@ impl RemoteDeltaIngestSession<'_> {
         }
     }
 
+    /// Only run before sending a request. A different binding may have won
+    /// first publication while this one was paused, leaving no prior active
+    /// generation to trigger cleanup. Never rebase an in-flight response.
+    pub(crate) fn discard_superseded_position(
+        &mut self,
+        writer: &SourceHistoryWriter<'_, '_, '_>,
+    ) -> io::Result<()> {
+        self.validate_history_writer(writer)?;
+        if self.state.pending.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot reset an ingest position with a pending page",
+            ));
+        }
+        let store = &self.store.history_store;
+        let binding = &self.store.binding;
+        let source = &binding.source.node_id;
+        let Some(active) = store.active_remote_history_ref(source, binding.redaction_profile)?
+        else {
+            if binding.redaction_profile == RedactionProfile::PreviewEnabled {
+                self.finish_interrupted_preview_retirement(writer)?;
+            }
+            return Ok(());
+        };
+        validate_binding_does_not_roll_back(active.binding(), &source_history_binding(binding)?)?;
+        let mut roots = BTreeSet::new();
+        collect_state_history_generations(&self.state, &mut roots)?;
+        if roots.is_empty() || roots.contains(active.generation()) {
+            return Ok(());
+        }
+        // Reuse the immutable binding anchor. The normal bounded sweep below
+        // reclaims any abandoned generations after the reset is durable.
+        let next = StoredRemoteDeltaIngestState::new(binding.clone());
+        let prepared = self.store.prepare_state(&next)?;
+        store.sqlite_database().write(|connection| {
+            if store
+                .active_remote_history_ref_on(connection, source, binding.redaction_profile)?
+                .as_ref()
+                != Some(&active)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "remote active history changed before ingest recovery",
+                ));
+            }
+            prepared.publish(connection)?;
+            self.validate_fence()?;
+            writer.validate()
+        })?;
+        self.state = next;
+        Ok(())
+    }
+
+    // A crash after publishing redacted metadata can leave preview cursors
+    // behind. The durable marker alone is insufficient: a later, legitimate
+    // preview bootstrap may already have committed pages in its namespace.
+    fn finish_interrupted_preview_retirement(
+        &mut self,
+        writer: &SourceHistoryWriter<'_, '_, '_>,
+    ) -> io::Result<()> {
+        let store = &self.store.history_store;
+        let binding = &self.store.binding;
+        let source = &binding.source.node_id;
+        let profile = store.profile_id();
+        let next = StoredRemoteDeltaIngestState::new(binding.clone());
+        let reset = store.sqlite_database().write(|connection| {
+            let key = sqlite_ingest_retirement_key(profile, source);
+            let Some(marker) =
+                database::state::<StoredRemoteIngestProfileRetirement>(connection, &key)?
+            else {
+                return Ok(false);
+            };
+            marker.validate(profile, source)?;
+            if !store.preview_retired_on(connection, source)? {
+                return Ok(false);
+            }
+            sqlite_remove_ingest_namespace(
+                connection,
+                profile,
+                source,
+                RedactionProfile::PreviewEnabled,
+            )?;
+            database::set_state(
+                connection,
+                &self.store.sqlite_anchor_key(),
+                &StoredRemoteDeltaIngestAnchor {
+                    format_version: INGEST_ANCHOR_FORMAT_VERSION,
+                    binding: binding.clone(),
+                },
+            )?;
+            self.store.prepare_state(&next)?.publish(connection)?;
+            self.validate_fence()?;
+            writer.validate()?;
+            Ok(true)
+        })?;
+        if reset {
+            self.state = next;
+        }
+        Ok(())
+    }
+
+    /// Recover only before transport. A different catalog's interrupted
+    /// bootstrap may have replaced the shared live journal while leaving this
+    /// cursor valid for historical records. Only a fresh first page may
+    /// replace that journal. A missing live snapshot can resume normally.
+    pub(crate) fn preflight_position(
+        &mut self,
+        writer: &SourceHistoryWriter<'_, '_, '_>,
+    ) -> io::Result<RemoteDeltaNextRequestPosition> {
+        self.validate_history_writer(writer)?;
+        let position = self.next_request_position()?;
+        let binding = &self.store.binding;
+        if binding.range_policy.include_live()
+            && position.known_live_revision.is_none()
+            && let Some(cursor) = position.delta_cursor
+            && self
+                .store
+                .history_store
+                .remote_ingest_live_journal(&binding.source.node_id, binding.redaction_profile)?
+                .is_some_and(|journal| journal != cursor.generation)
+        {
+            self.create_fresh_bootstrap(writer)?;
+            return self.next_request_position();
+        }
+        Ok(position)
+    }
+
     /// Returns both the cursor and any exact multi-page range fence.  The
     /// range is durable so pagination can resume after a process restart even
     /// though the ordinary rolling range has advanced with wall-clock time.
@@ -912,11 +1040,12 @@ impl RemoteDeltaIngestSession<'_> {
                 .as_ref()
                 .map(|active| active.cursor.generation),
         };
-        let known_live_revision = self.store.history_store.remote_live_revision_for_binding(
+        let known_live_revision = self.store.history_store.remote_live_revision_in_scope(
             &self.store.binding.source,
             &self.store.binding.revisions,
             self.store.binding.redaction_profile,
             journal_generation,
+            RemoteLiveScope::Ingest,
         )?;
         if self.state.pending.is_some() {
             return Err(io::Error::new(
@@ -1390,6 +1519,14 @@ fn apply_remote_delta_records(
                     "remote bootstrap active history changed before page apply",
                 ));
             }
+            // Live data is shared with readers before the later activation
+            // transaction. Apply the same downgrade fence while still in the
+            // page transaction, including for requests already in flight.
+            if session.store.binding.range_policy.include_live()
+                && let Some(active) = &expected
+            {
+                validate_binding_does_not_roll_back(active.binding(), &binding)?;
+            }
             let generation = source_history_generation(generation)?;
             store.ensure_remote_history_generation_on(
                 connection,
@@ -1466,6 +1603,7 @@ fn apply_remote_live_state(
         &session.store.binding.source,
         &session.store.binding.revisions,
         session.store.binding.redaction_profile,
+        RemoteLiveScope::Ingest,
         delta_page.generation,
         matches!(&pending.request.request, RemoteExportRequestBody::Delta(delta) if delta.delta_cursor.is_none()),
         live,
@@ -2606,6 +2744,7 @@ mod tests {
         RemoteSessionDigestChange, RemoteSessionDigestFingerprint, RemoteSessionUsageMetrics,
         RemoteTiming, RemoteTokenUsage, RemoteU128, RemoteUsageBucketChange,
     };
+    use crate::remote_sync::{RemoteDeltaLocalPhases, SqliteRemoteDeltaLocalPhases};
     use crate::source_history::{
         SourceBucketChange, SourceHistoryWriter, SourceKind, SourceMetadata,
         SourceSessionDigestChange,
@@ -2922,6 +3061,239 @@ mod tests {
             binding,
         )
         .unwrap()
+    }
+
+    fn live_sync_stores(root: &Path) -> (HistoryOwnershipStore, SourceHistoryStore) {
+        let ownership = HistoryOwnershipStore::new(
+            root.join("history"),
+            PROFILE.parse().unwrap(),
+            RedactionProfile::Redacted,
+        );
+        let (_, history) =
+            crate::sqlite_history_initialization::initialize_for_test(&ownership).unwrap();
+        history
+            .save_source_metadata(
+                &SourceMetadata::new(source(1).node_id, SourceKind::Ssh, "remote").unwrap(),
+            )
+            .unwrap();
+        (ownership, history)
+    }
+
+    fn commit_live_page(
+        phases: &mut SqliteRemoteDeltaLocalPhases<'_>,
+        binding: &RemoteDeltaIngestBinding,
+        position: &RemoteDeltaNextRequestPosition,
+        journal: u64,
+    ) -> io::Result<RemoteDeltaNextRequestPosition> {
+        commit_live_delta(phases, binding, position, empty_page(journal, 0))
+    }
+
+    fn commit_live_delta(
+        phases: &mut SqliteRemoteDeltaLocalPhases<'_>,
+        binding: &RemoteDeltaIngestBinding,
+        position: &RemoteDeltaNextRequestPosition,
+        page: DeltaPage,
+    ) -> io::Result<RemoteDeltaNextRequestPosition> {
+        let range = export_range(at(30, 3, 0), 60);
+        let mut req = request(binding, position.delta_cursor, range.clone());
+        let RemoteExportRequestBody::Delta(delta) = &mut req.request else {
+            unreachable!()
+        };
+        delta.known_live_revision = position.known_live_revision;
+        let changes = if page.has_more {
+            vec![bucket_change(binding, 1, range.from, 100)]
+        } else {
+            vec![]
+        };
+        let mut payload = payload_for(range.clone(), changes, vec![]);
+        payload.live = Some(RemoteLiveState {
+            live_revision: nonzero64(1),
+            snapshot: position
+                .known_live_revision
+                .is_none()
+                .then_some(RemoteLiveSnapshot {
+                    captured_at: at(30, 3, 59),
+                    tasks: vec![],
+                    turns: vec![],
+                }),
+        });
+        let res = response(binding, range, page, payload);
+        let prepared = phases.prepare_page(binding, &req, &res, res.observed_at)?;
+        phases.commit_page(binding, &req, &res, prepared, at(30, 4, 2))
+    }
+
+    #[test]
+    fn interrupted_catalog_switch_recovers_displaced_live_journal_before_transport() {
+        let root = tempdir().unwrap();
+        let (ownership, history) = live_sync_stores(root.path());
+        let mut phases = SqliteRemoteDeltaLocalPhases::new(&ownership, &history);
+        let a = live_binding_with(1, 10);
+        let mut b = a.clone();
+        b.revisions.model_catalog_fingerprint =
+            crate::remote_protocol::test_model_catalog_fingerprint(2);
+        let first = phases.recover_and_position(&a, at(30, 4, 1)).unwrap();
+        let active = commit_live_page(&mut phases, &a, &first, 11).unwrap();
+        let start = phases.recover_and_position(&b, at(30, 4, 1)).unwrap();
+        let partial =
+            commit_live_delta(&mut phases, &b, &start, one_change_page(22, 1, true)).unwrap();
+        assert_eq!(
+            phases.recover_and_position(&b, at(30, 4, 3)).unwrap(),
+            partial
+        );
+        let restored = phases.recover_and_position(&a, at(30, 4, 3)).unwrap();
+        assert_eq!(restored, first);
+        assert_eq!(
+            commit_live_page(&mut phases, &a, &restored, 11).unwrap(),
+            active
+        );
+        assert_eq!(
+            commit_live_page(&mut phases, &a, &active, 11).unwrap(),
+            active
+        );
+    }
+
+    #[test]
+    fn interrupted_preview_retirement_recovers_without_resetting_new_pages() {
+        let root = tempdir().unwrap();
+        let profile = RedactionProfile::PreviewEnabled;
+        let ownership = HistoryOwnershipStore::new(
+            root.path().join("history"),
+            PROFILE.parse().unwrap(),
+            profile,
+        );
+        let (_, history) =
+            crate::sqlite_history_initialization::initialize_for_test(&ownership).unwrap();
+        let mut binding = live_binding_with(1, 10);
+        binding.redaction_profile = profile;
+        let source = &binding.source.node_id;
+        history
+            .save_source_metadata(
+                &SourceMetadata::new_with_redaction_profile(
+                    source.clone(),
+                    SourceKind::Ssh,
+                    "remote",
+                    profile,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut phases = SqliteRemoteDeltaLocalPhases::new(&ownership, &history);
+        let first = phases.recover_and_position(&binding, at(30, 4, 1)).unwrap();
+        commit_live_page(&mut phases, &binding, &first, 11).unwrap();
+        // Stop between retiring the visible history and deleting its cursors.
+        with_sqlite_history_writer(
+            &root.path().join("history"),
+            RedactionProfile::Redacted,
+            |history, writer| {
+                queue_remote_preview_ingest_retirement(history, source, writer).unwrap();
+                writer
+                    .publish_remote_source_redaction_profile(source, RedactionProfile::Redacted)
+                    .unwrap();
+            },
+        );
+        let restarted = phases.recover_and_position(&binding, at(30, 4, 3)).unwrap();
+        assert_eq!(restarted, first);
+        let partial = commit_live_delta(
+            &mut phases,
+            &binding,
+            &restarted,
+            one_change_page(22, 1, true),
+        )
+        .unwrap();
+        assert_eq!(
+            phases.recover_and_position(&binding, at(30, 4, 4)).unwrap(),
+            partial
+        );
+        assert!(history.load_remote_live_state(source).unwrap().is_none());
+    }
+
+    #[test]
+    fn reentering_abandoned_bootstrap_recovers_only_before_transport() {
+        let root = tempdir().unwrap();
+        let (ownership, history) = live_sync_stores(root.path());
+        let mut phases = SqliteRemoteDeltaLocalPhases::new(&ownership, &history);
+        let a = live_binding_with(1, 10);
+        let mut b = a.clone();
+        b.revisions.model_catalog_fingerprint =
+            crate::remote_protocol::test_model_catalog_fingerprint(2);
+        let pending = phases.recover_and_position(&a, at(30, 4, 1)).unwrap();
+        let first = phases.recover_and_position(&b, at(30, 4, 1)).unwrap();
+        let active = commit_live_page(&mut phases, &b, &first, 22).unwrap();
+
+        // A response from before B's first activation cannot replace B.
+        let late = commit_live_page(&mut phases, &a, &pending, 11).unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            history
+                .load_remote_live_state(&a.source.node_id)
+                .unwrap()
+                .unwrap()
+                .journal_generation,
+            Some(nonzero64(22))
+        );
+
+        // Recover A immediately, before B has another chance to sweep.
+        let restarted = phases.recover_and_position(&a, at(30, 4, 3)).unwrap();
+        assert_eq!(restarted.delta_cursor, None);
+        let resumed = commit_live_page(&mut phases, &a, &restarted, 11).unwrap();
+        assert_ne!(resumed.delta_cursor, active.delta_cursor);
+        assert_eq!(
+            commit_live_page(&mut phases, &a, &resumed, 11).unwrap(),
+            resumed
+        );
+    }
+
+    #[test]
+    fn rejected_catalog_rollback_preserves_live_snapshot_and_incremental_sync() {
+        let root = tempdir().unwrap();
+        let (ownership, history) = live_sync_stores(root.path());
+        let mut phases = SqliteRemoteDeltaLocalPhases::new(&ownership, &history);
+        let a = live_binding_with(1, 10);
+        let mut b = live_binding_with(1, 11);
+        b.revisions.api_pricing_catalog = nonzero32(7);
+        b.revisions.model_catalog_fingerprint =
+            crate::remote_protocol::test_model_catalog_fingerprint(2);
+        let first = phases.recover_and_position(&a, at(30, 4, 1)).unwrap();
+        commit_live_page(&mut phases, &a, &first, 11).unwrap();
+        let upgrade = phases.recover_and_position(&b, at(30, 4, 1)).unwrap();
+        let current = commit_live_page(&mut phases, &b, &upgrade, 22).unwrap();
+        let before = history
+            .load_remote_live_state(&a.source.node_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.journal_generation, Some(nonzero64(22)));
+        let rollback = phases.recover_and_position(&a, at(30, 4, 1)).unwrap_err();
+        assert!(rollback.to_string().contains("roll back"));
+
+        // A cursorless candidate already prepared by an older binary still
+        // needs the same protection inside the page transaction.
+        {
+            let lease = ownership.acquire_writer_lease().unwrap();
+            let crate::history_ownership::OwnershipManifestStatus::Initialized(manifest) =
+                ownership.load_manifest().unwrap()
+            else {
+                unreachable!()
+            };
+            let authority = ownership.authorize_v2_write(&lease, &manifest).unwrap();
+            let writer = history.writer(&authority).unwrap();
+            let ingest = RemoteDeltaIngestStateStore::new(history.clone(), a.clone()).unwrap();
+            let mut session = ingest.try_begin().unwrap();
+            session.start_bootstrap(&writer).unwrap();
+        }
+        let rejected = commit_live_page(&mut phases, &a, &first, 11).unwrap_err();
+        assert!(rejected.to_string().contains("roll back"));
+        assert_eq!(
+            history.load_remote_live_state(&a.source.node_id).unwrap(),
+            Some(before)
+        );
+        assert_eq!(
+            phases.recover_and_position(&b, at(30, 4, 3)).unwrap(),
+            current
+        );
+        assert_eq!(
+            commit_live_page(&mut phases, &b, &current, 22).unwrap(),
+            current
+        );
     }
 
     fn stage_catalog_bootstrap<'a>(

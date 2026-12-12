@@ -37,7 +37,7 @@ use request_timing::{RequestTiming, RequestTimingEvidence, TimingEvidenceKind, U
 const TURN_MESSAGE_PREVIEW_CHARS: usize = 72;
 const ROLLOUT_CACHE_FORMAT_VERSION: u32 = 3;
 // Bump when the projected event schema or replay semantics change.
-const ROLLOUT_PARSER_REVISION: u32 = 20;
+const ROLLOUT_PARSER_REVISION: u32 = 21;
 // Keep the historical flat namespace as a read-only migration source. The
 // active cache lives below a format/parser generation so an incompatible old
 // entry can neither shadow a current entry nor consume the current budget.
@@ -497,6 +497,8 @@ struct CachedOwnerProbe {
 
 #[derive(Debug, Default)]
 struct ReplayPlan {
+    subsumed_archives: HashSet<PathBuf>,
+    enriched_active: HashMap<PathBuf, Arc<ParsedFile>>,
     incomplete_counter_threads: HashSet<String>,
     replay_order_warnings: HashMap<PathBuf, Vec<String>>,
     ambiguous_replay_orders: HashMap<PathBuf, usize>,
@@ -1009,6 +1011,13 @@ enum TurnCausalityEvidence {
 }
 
 impl TurnCausalityEvidence {
+    fn parent_turn_id(&self) -> Option<&str> {
+        match self {
+            Self::Observed(value) => value.parent_turn_id.as_deref(),
+            Self::Unobserved | Self::RootOnly(_) | Self::Conflicting => None,
+        }
+    }
+
     fn root_turn_id(&self) -> Option<&str> {
         match self {
             Self::RootOnly(root) => Some(root),
@@ -1020,24 +1029,27 @@ impl TurnCausalityEvidence {
     fn observe(&mut self, turn_id: &str, causality: &Self) {
         match (&*self, causality) {
             (_, Self::Unobserved) | (Self::Conflicting, _) => {}
-            (Self::Unobserved, _) => self.clone_from(causality),
-            // Copies can omit turn_attribution but still provide a root.
-            // A matching root neither establishes nor erases a parent link.
-            (Self::RootOnly(root), Self::Observed(value))
-            | (Self::Observed(value), Self::RootOnly(root)) => {
-                *self = if value.root_turn_id.as_ref().is_some_and(|id| id != root)
-                    || (value.parent_turn_id.is_some() && root == turn_id)
+            (Self::Unobserved, _) | (_, Self::Conflicting) => self.clone_from(causality),
+            _ if *self == *causality => {}
+            _ => {
+                // Copies may supply the parent and root separately. Replaying
+                // a partial copy must preserve both known fields.
+                let (parent, next_parent) = (self.parent_turn_id(), causality.parent_turn_id());
+                let (root, next_root) = (self.root_turn_id(), causality.root_turn_id());
+                let parent_turn_id = parent.or(next_parent);
+                let root_turn_id = root.or(next_root);
+                *self = if parent.zip(next_parent).is_some_and(|(a, b)| a != b)
+                    || root.zip(next_root).is_some_and(|(a, b)| a != b)
+                    || (parent_turn_id.is_some() && root_turn_id == Some(turn_id))
                 {
                     Self::Conflicting
                 } else {
                     Self::Observed(TurnCausality {
-                        parent_turn_id: value.parent_turn_id.clone(),
-                        root_turn_id: Some(root.clone()),
+                        parent_turn_id: parent_turn_id.map(str::to_owned),
+                        root_turn_id: root_turn_id.map(str::to_owned),
                     })
                 };
             }
-            _ if *self != *causality => *self = Self::Conflicting,
-            _ => {}
         }
     }
 }
@@ -4169,7 +4181,7 @@ fn build_replay_plan(
             selected_owner_uncertain = true;
             continue;
         };
-        if archived_rollout_is_subsumed_by_active_as_of(file, parsed, files, cache, config, as_of) {
+        if plan.merge_archive(file, parsed, files, cache, config, as_of) {
             continue;
         }
         if let Some(thread_id) = parsed.owner_thread_id.as_ref() {
@@ -4486,13 +4498,9 @@ fn reduce_cached_files_inner(
         ..ReducedRollouts::default()
     };
     for file in files {
-        let Some(cached) = cache.get(&file.path) else {
+        let Some(parsed) = replay_plan.file_for_replay(&file.path, cache) else {
             continue;
         };
-        let parsed = &cached.parsed;
-        if archived_rollout_is_subsumed_by_active_as_of(file, parsed, files, cache, config, as_of) {
-            continue;
-        }
         replay_file_into_reduced(&mut reduced, file, parsed, config, as_of);
     }
     rebuild_reduced_metadata(&mut reduced, files, cache);
@@ -4592,17 +4600,14 @@ fn incrementally_reduce_cached_files(
     reduced.replay_order_suppressed_warnings = replay_plan.suppressed_warnings;
 
     for file in files {
-        let Some(cached) = cache.get(&file.path) else {
+        let Some(parsed) = replay_plan.file_for_replay(&file.path, cache) else {
             continue;
         };
-        let parsed = &cached.parsed;
         let owner_changed = parsed
             .owner_thread_id
             .as_ref()
             .is_some_and(|thread_id| changed_thread_ids.contains(thread_id));
-        if (!changed_paths.contains(&file.path) && !owner_changed)
-            || archived_rollout_is_subsumed_by_active(file, parsed, files, cache, config)
-        {
+        if !changed_paths.contains(&file.path) && !owner_changed {
             continue;
         }
         replay_file_into_reduced(reduced, file, parsed, config, None);
@@ -4745,45 +4750,67 @@ fn push_bounded_rollout_warning(
     }
 }
 
-fn archived_rollout_is_subsumed_by_active(
-    file: &RolloutFile,
-    parsed: &ParsedFile,
-    files: &[RolloutFile],
-    cache: &HashMap<PathBuf, CachedFile>,
-    config: &CollectConfig,
-) -> bool {
-    archived_rollout_is_subsumed_by_active_as_of(file, parsed, files, cache, config, None)
-}
-
-fn archived_rollout_is_subsumed_by_active_as_of(
-    file: &RolloutFile,
-    parsed: &ParsedFile,
-    files: &[RolloutFile],
-    cache: &HashMap<PathBuf, CachedFile>,
-    config: &CollectConfig,
-    as_of: Option<UtcTimestamp>,
-) -> bool {
-    if !parsed.complete
-        || !file
-            .path
-            .starts_with(config.codex_home.join("archived_sessions"))
-    {
-        return false;
+impl ReplayPlan {
+    fn file_for_replay<'a>(
+        &'a self,
+        path: &Path,
+        cache: &'a HashMap<PathBuf, CachedFile>,
+    ) -> Option<&'a ParsedFile> {
+        if self.subsumed_archives.contains(path) {
+            return None;
+        }
+        self.enriched_active
+            .get(path)
+            .or_else(|| cache.get(path).map(|file| &file.parsed))
+            .map(Arc::as_ref)
     }
-    let Some(owner_thread_id) = parsed.owner_thread_id.as_deref() else {
-        return false;
-    };
-    let active_root = config.codex_home.join("sessions");
 
-    files.iter().any(|candidate| {
-        candidate.path.starts_with(&active_root)
-            && cache.get(&candidate.path).is_some_and(|candidate| {
-                candidate.parsed.complete
-                    && candidate.parsed.owner_thread_id.as_deref() == Some(owner_thread_id)
-                    && replay_range(&candidate.parsed, as_of).is_some()
-                    && candidate.parsed.events.starts_with(&parsed.events)
-            })
-    })
+    // Merge before deciding replay order. Extra evidence belongs only to this
+    // selection, never to the cached file or a later scan without the archive.
+    fn merge_archive(
+        &mut self,
+        file: &RolloutFile,
+        archived: &ParsedFile,
+        files: &[RolloutFile],
+        cache: &HashMap<PathBuf, CachedFile>,
+        config: &CollectConfig,
+        as_of: Option<UtcTimestamp>,
+    ) -> bool {
+        if !archived.complete
+            || archived.owner_thread_id.is_none()
+            || !file
+                .path
+                .starts_with(config.codex_home.join("archived_sessions"))
+        {
+            return false;
+        }
+        let root = config.codex_home.join("sessions");
+        for candidate in files.iter().filter(|entry| entry.path.starts_with(&root)) {
+            let path = &candidate.path;
+            let Some(active) = self
+                .enriched_active
+                .get(path)
+                .or_else(|| cache.get(path).map(|file| &file.parsed))
+            else {
+                continue;
+            };
+            if !active.complete
+                || active.owner_thread_id != archived.owner_thread_id
+                || replay_range(active, as_of).is_none()
+            {
+                continue;
+            }
+            let Some(merged) = active.with_archived_prefix(archived) else {
+                continue;
+            };
+            if !Arc::ptr_eq(active, &merged) {
+                self.enriched_active.insert(path.clone(), merged);
+            }
+            self.subsumed_archives.insert(file.path.clone());
+            return true;
+        }
+        false
+    }
 }
 
 fn materialize_dataset(
@@ -5673,14 +5700,21 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
         let payload = object_at(&record, &["payload"]);
         let foreign_owner = matches!(
             record_type,
-            Some("event_msg" | "turn_context" | "response_item")
+            Some("event_msg" | "turn_context" | "response_item" | "token_usage_record")
         ) && payload
             .is_some_and(|payload| record_has_foreign_thread(payload, thread_id));
-        if replaying_foreign_history {
-            if (record_type == Some("token_usage_record")
-                && string_field(&record, &["payload", "thread_id"]) == Some(thread_id))
-                || (!foreign_owner
-                    && starts_owning_segment(record_type, payload, thread_id, owning_created_at))
+        // A native request can be the first record produced by a fork. Use
+        // the same payload owner for both the boundary and the request itself.
+        if record_type == Some("token_usage_record")
+            && (foreign_owner
+                || payload.and_then(|fields| string_field_in(fields, &["thread_id", "threadId"]))
+                    != Some(thread_id))
+        {
+            continue;
+        }
+        if replaying_foreign_history && record_type != Some("token_usage_record") {
+            if !foreign_owner
+                && starts_owning_segment(record_type, payload, thread_id, owning_created_at)
             {
                 replaying_foreign_history = false;
             } else {
@@ -5738,12 +5772,9 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                 request_timing::push_gap(&mut parsed.events, explicit_timestamp);
             }
             Some("token_usage_record") => {
-                let Some(payload) = object_at(&record, &["payload"]) else {
+                let Some(payload) = payload else {
                     continue;
                 };
-                if string_field_in(payload, &["thread_id"]) != Some(thread_id) {
-                    continue;
-                }
                 let request = (|| {
                     let turn_id = string_field_in(payload, &["turn_id"])?;
                     let response_id = string_field_in(payload, &["response_id"])?;
@@ -5766,6 +5797,9 @@ fn parse_rollout_reader_with_limit<R: BufRead>(
                     })
                 })();
                 if let Some(request) = request {
+                    // A malformed request cannot end the inherited segment.
+                    // Its following unscoped messages may still be the parent's.
+                    replaying_foreign_history = false;
                     parsed.events.push(request);
                 } else {
                     parsed.skipped_lines += 1;
@@ -6597,18 +6631,20 @@ fn replay_rollout_file(
                     last_usage,
                     rate_limits,
                 } = counter.as_ref();
-                let mirror_owner = pending_mirror.take_owner(thread, counter);
-                let owner = mirror_owner.or(turn_id.as_deref());
-                let covered = mirror_owner.is_some()
-                    || thread
-                        .counter_turn_id(owner)
-                        .and_then(|id| covered_prefixes.get(id))
-                        .is_some_and(|end| event_index <= *end);
+                let covered_owner = pending_mirror.reconcile_counter(
+                    thread,
+                    counter,
+                    &timing,
+                    &covered_prefixes,
+                    event_index,
+                );
+                let owner = covered_owner.or(turn_id.as_deref());
+                let covered = covered_owner.is_some();
                 let observed_at = has_explicit_timestamp.then_some(*timestamp);
                 let previous_cumulative = thread.previous_cumulative;
                 if *total_usage != previous_cumulative
                     && let Some(response_id) =
-                        timing.conflicting_mirror(observed_at, *total_usage, *last_usage)
+                        timing.conflicting_mirror(owner, observed_at, *total_usage, *last_usage)
                 {
                     request_timing::insert_evidence(
                         &mut thread.request_timing,
@@ -6648,7 +6684,7 @@ fn replay_rollout_file(
                 } else if !covered && total_usage.is_some() && *total_usage != previous_cumulative {
                     // A partial/reset sample may be another completed request.
                     // Its missing denominator cannot be borrowed by the next one.
-                    timing.observe(None, TimingEvidenceKind::Gap, observed_at);
+                    timing.observe(owner, TimingEvidenceKind::Gap, observed_at);
                 }
             }
         }

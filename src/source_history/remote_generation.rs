@@ -1310,7 +1310,7 @@ fn require_ssh_source(source: &SourceMetadata) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_binding_does_not_roll_back(
+pub(crate) fn validate_binding_does_not_roll_back(
     active: &SourceHistoryRemoteBinding,
     candidate: &SourceHistoryRemoteBinding,
 ) -> io::Result<()> {

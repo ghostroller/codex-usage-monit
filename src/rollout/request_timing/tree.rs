@@ -81,16 +81,13 @@ pub(super) fn aggregate_turns(
     parents: &HashMap<&str, &str>,
     samples_by_turn: &HashMap<TurnKey<'_>, &[Sample]>,
 ) -> HashMap<(String, String), EstimatedOutputSpeed> {
-    let mut children = HashMap::<TurnKey<'_>, Vec<TurnKey<'_>>>::new();
+    let mut turn_parents = HashMap::<TurnKey<'_>, TurnKey<'_>>::new();
     for &child in parents.keys() {
         let Some(thread) = threads.get(child) else {
             continue;
         };
         for turn in thread.turns.values() {
-            let TurnCausalityEvidence::Observed(causality) = &turn.causality else {
-                continue;
-            };
-            let Some(parent_id) = causality.parent_turn_id.as_deref() else {
+            let Some(parent_id) = turn.causality.parent_turn_id() else {
                 continue;
             };
             let Some((parent_thread_id, parent_turn)) =
@@ -98,20 +95,34 @@ pub(super) fn aggregate_turns(
             else {
                 continue;
             };
-            if matches!(parent_turn.causality, TurnCausalityEvidence::Conflicting)
-                || causality
-                    .root_turn_id
-                    .as_deref()
-                    .zip(parent_turn.causality.root_turn_id())
-                    .is_some_and(|(child, parent)| child != parent)
-            {
-                continue;
+            if !matches!(parent_turn.causality, TurnCausalityEvidence::Conflicting) {
+                turn_parents.insert(
+                    (child, turn.turn_id.as_str()),
+                    (parent_thread_id, parent_turn.turn_id.as_str()),
+                );
             }
-            children
-                .entry((parent_thread_id, parent_turn.turn_id.as_str()))
-                .or_default()
-                .push((child, turn.turn_id.as_str()));
         }
+    }
+    // Each link goes to a strict local ancestor. A turn that omits its
+    // root inherits the nearest declaration along these explicit links.
+    let declared_root = |(thread, turn): TurnKey<'_>| {
+        threads
+            .get(thread)?
+            .turns
+            .get(turn)?
+            .causality
+            .root_turn_id()
+    };
+    let mut children = HashMap::<TurnKey<'_>, Vec<TurnKey<'_>>>::new();
+    for (&child, &parent) in &turn_parents {
+        if let Some(root) = declared_root(child)
+            && std::iter::successors(Some(parent), |key| turn_parents.get(key).copied())
+                .find_map(declared_root)
+                .is_some_and(|ancestor| ancestor != root)
+        {
+            continue;
+        }
+        children.entry(parent).or_default().push(child);
     }
     children
         .keys()
@@ -197,7 +208,128 @@ fn covered_duration(mut windows: impl Iterator<Item = RequestWindow>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rollout::TurnCausality;
     use crate::time::{Duration, UtcTimestamp};
+
+    fn attribution(parent: Option<&str>, root: Option<&str>) -> TurnCausalityEvidence {
+        TurnCausalityEvidence::Observed(TurnCausality {
+            parent_turn_id: parent.map(str::to_owned),
+            root_turn_id: root.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn repeated_partial_turn_attribution_merges_in_any_order() {
+        let parent = attribution(Some("a"), None);
+        let full = attribution(Some("a"), Some("a"));
+        for root in [
+            TurnCausalityEvidence::RootOnly("a".into()),
+            attribution(None, Some("a")),
+        ] {
+            for copies in [
+                [&root, &parent, &parent],
+                [&parent, &root, &parent],
+                [&parent, &parent, &root],
+            ] {
+                let mut evidence = TurnCausalityEvidence::default();
+                for copy in copies {
+                    evidence.observe("b", copy);
+                }
+                assert_eq!(evidence, full);
+                evidence.observe("b", &root);
+                assert_eq!(evidence, full);
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_partial_turn_attribution_cannot_be_repaired_by_replay() {
+        let parent = attribution(Some("a"), None);
+        for conflict in [
+            attribution(Some("other"), None),
+            TurnCausalityEvidence::RootOnly("b".into()),
+        ] {
+            for (first, next) in [(&parent, &conflict), (&conflict, &parent)] {
+                let mut evidence = first.clone();
+                evidence.observe("b", next);
+                evidence.observe("b", &parent);
+                assert_eq!(evidence, TurnCausalityEvidence::Conflicting);
+            }
+        }
+    }
+
+    fn sample(output_tokens: u64) -> Sample {
+        let started_at = UtcTimestamp::from_utc(2026, 10, 2, 0, 0, 0).unwrap();
+        Sample {
+            window: RequestWindow {
+                started_at,
+                ended_at: started_at + Duration::seconds(1),
+            },
+            output_tokens,
+            duration_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn turn_speed_checks_roots_across_missing_intermediate_declarations() {
+        for (middle_root, leaf_root, compatible) in [
+            (None, Some("other"), false),
+            (Some("a"), Some("other"), false),
+            (None, Some("a"), true),
+            (None, None, true),
+        ] {
+            let mut threads = HashMap::new();
+            let mut samples = HashMap::new();
+            let window = [sample(300)];
+            for (thread, turn, parent, causality) in [
+                (
+                    "root",
+                    "a",
+                    None,
+                    TurnCausalityEvidence::RootOnly("a".into()),
+                ),
+                (
+                    "middle",
+                    "b",
+                    Some("root"),
+                    attribution(Some("a"), middle_root),
+                ),
+                (
+                    "leaf",
+                    "c",
+                    Some("middle"),
+                    attribution(Some("b"), leaf_root),
+                ),
+            ] {
+                let record = TurnBuilder {
+                    turn_id: turn.into(),
+                    causality,
+                    ..TurnBuilder::default()
+                };
+                threads.insert(
+                    thread.to_owned(),
+                    ThreadBuilder {
+                        parent_thread_id: parent.map(str::to_owned),
+                        turns: HashMap::from([(turn.to_owned(), record)]),
+                        ..ThreadBuilder::default()
+                    },
+                );
+                samples.insert((thread, turn), window.as_slice());
+            }
+            let parents = local_parents(&threads, &[]);
+            let estimates = aggregate_turns(&threads, &parents, &samples);
+            let output = |thread: &str, turn: &str| {
+                estimates
+                    .get(&(thread.to_owned(), turn.to_owned()))
+                    .map(|speed| speed.output_tokens)
+            };
+            assert_eq!(
+                output("root", "a"),
+                Some(if compatible { 900 } else { 600 })
+            );
+            assert_eq!(output("middle", "b"), compatible.then_some(600));
+        }
+    }
 
     #[test]
     fn combined_output_speed_drops_cycle_edges_and_keeps_valid_child_samples() {
@@ -214,22 +346,9 @@ mod tests {
             })
             .collect();
         let parents = local_parents(&threads, &[]);
-        let started_at = UtcTimestamp::from_utc(2026, 10, 2, 0, 0, 0).unwrap();
         let samples = [("a", 200), ("b", 500), ("child", 300), ("self", 400)]
             .into_iter()
-            .map(|(id, output_tokens)| {
-                (
-                    id,
-                    vec![Sample {
-                        window: RequestWindow {
-                            started_at,
-                            ended_at: started_at + Duration::seconds(1),
-                        },
-                        output_tokens,
-                        duration_ms: 1_000,
-                    }],
-                )
-            })
+            .map(|(id, output_tokens)| (id, vec![sample(output_tokens)]))
             .collect();
         let estimates = aggregate_sessions(&parents, &samples);
         assert_eq!(parents, HashMap::from([("child", "a")]));

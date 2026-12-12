@@ -10,7 +10,10 @@ use crate::domain::{AgentInteraction, EstimatedOutputSpeed, TokenUsage, UsageCal
 use crate::time::UtcTimestamp;
 
 use super::parsed_events::ParsedEvents;
-use super::{NATIVE_USAGE_EVENT_ID_PREFIX, ParsedEvent, ThreadBuilder, nonempty_string_field_in};
+use super::{
+    NATIVE_USAGE_EVENT_ID_PREFIX, ParsedEvent, RequestUsageEvent, ThreadBuilder,
+    nonempty_string_field_in,
+};
 
 mod tree;
 
@@ -200,8 +203,18 @@ impl<'a> RequestTiming<'a> {
         window
     }
 
+    /// A tool result alone can precede a delayed mirror. A fresh input followed
+    /// by model output establishes that another request has actually started.
+    pub(super) fn has_output_after_native(&self, request: &RequestUsageEvent) -> bool {
+        self.turn_id.as_deref() == Some(request.turn_id.as_str())
+            && self.pending_mirror.is_some_and(|(id, completed, _)| {
+                id == request.response_id && self.started_at.is_some_and(|start| start >= completed)
+            })
+    }
+
     pub(super) fn conflicting_mirror(
         &self,
+        owner: Option<&str>,
         at: Option<UtcTimestamp>,
         total: Option<TokenUsage>,
         last: Option<TokenUsage>,
@@ -210,7 +223,8 @@ impl<'a> RequestTiming<'a> {
         let delay = at?.signed_duration_since(completed_at).num_milliseconds();
         // A nonzero counter written in the same flush with different usage
         // cannot independently establish a separate >=1s request.
-        (self.ready_at.is_none()
+        (owner.is_none_or(|id| self.turn_id.as_deref() == Some(id))
+            && self.ready_at.is_none()
             && (0..=SAME_FLUSH_MS).contains(&delay)
             && total.is_some_and(|total| total.has_valid_breakdown())
             && last
@@ -223,8 +237,11 @@ impl<'a> RequestTiming<'a> {
         at: Option<UtcTimestamp>,
         turn_id: Option<&str>,
     ) -> Option<RequestWindow> {
-        let window = self.finish_request(at, true)?;
-        (self.turn_id.is_some() && self.turn_id.as_deref() == turn_id).then_some(window)
+        // An interleaved counter cannot close another turn's open request.
+        if self.turn_id.is_none() || self.turn_id.as_deref() != turn_id {
+            return None;
+        }
+        self.finish_request(at, true)
     }
 
     fn clear_request(&mut self) {

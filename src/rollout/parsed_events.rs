@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::ParsedEvent;
+use super::{ParsedEvent, ParsedFile, TurnCausalityEvidence};
 
 // Ordinary append copies at most the final incomplete chunk, never the whole
 // historical event buffer. A foreign baseline update copies only its target
@@ -55,13 +55,73 @@ impl ParsedEvents {
             back: self.len,
         }
     }
+}
 
-    pub(super) fn starts_with(&self, prefix: &Self) -> bool {
-        self.len >= prefix.len
-            && self
-                .iter()
-                .zip(prefix.iter())
-                .all(|(left, right)| left == right)
+impl ParsedFile {
+    /// Only optional turn attribution can differ between copies. A later
+    /// mismatch discards the tentative updates and leaves both inputs intact.
+    pub(super) fn with_archived_prefix(self: &Arc<Self>, archived: &Self) -> Option<Arc<Self>> {
+        if self.events.len() < archived.events.len() {
+            return None;
+        }
+        let mut merged = Arc::clone(self);
+        for (index, (active, copy)) in self.events.iter().zip(&archived.events).enumerate() {
+            if active == copy {
+                continue;
+            }
+            let event = match (active, copy) {
+                (ParsedEvent::TokenCount(a), ParsedEvent::TokenCount(b)) => {
+                    let (plain, tagged) = match (&a.turn_id, &b.turn_id) {
+                        (None, Some(_)) => (a, b),
+                        (Some(_), None) => (b, a),
+                        _ => return None,
+                    };
+                    let mut enriched = plain.clone();
+                    enriched.turn_id.clone_from(&tagged.turn_id);
+                    if &enriched != tagged {
+                        return None;
+                    }
+                    if a.turn_id.is_some() {
+                        continue;
+                    }
+                    ParsedEvent::TokenCount(enriched)
+                }
+                (
+                    ParsedEvent::TaskStarted {
+                        timestamp,
+                        turn_id,
+                        started_at,
+                        causality,
+                    },
+                    ParsedEvent::TaskStarted {
+                        timestamp: at,
+                        turn_id: id,
+                        started_at: start,
+                        causality: extra,
+                    },
+                ) if timestamp == at && turn_id == id && started_at == start => {
+                    let mut evidence = causality.as_deref().cloned().unwrap_or_default();
+                    if let Some(extra) = extra {
+                        evidence.observe(turn_id, extra);
+                    }
+                    if evidence == TurnCausalityEvidence::Conflicting {
+                        return None;
+                    }
+                    if causality.as_deref() == Some(&evidence) {
+                        continue;
+                    }
+                    ParsedEvent::TaskStarted {
+                        timestamp: *timestamp,
+                        turn_id: turn_id.clone(),
+                        started_at: *started_at,
+                        causality: Some(Box::new(evidence)),
+                    }
+                }
+                _ => return None,
+            };
+            *Arc::make_mut(&mut merged).events.get_mut(index)? = event;
+        }
+        Some(merged)
     }
 }
 

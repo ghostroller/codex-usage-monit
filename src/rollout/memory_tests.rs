@@ -448,10 +448,22 @@ fn rollout_memory_shared_prefix_comparison_retains_float_value_semantics() {
     })));
     let shared = events.clone();
     assert_ne!(events, shared, "PartialEq must also retain NaN != NaN");
+    let active = Arc::new(ParsedFile {
+        events,
+        ..ParsedFile::default()
+    });
+    let archived = ParsedFile {
+        events: shared,
+        ..ParsedFile::default()
+    };
     assert!(
-        !events.starts_with(&shared),
+        active.with_archived_prefix(&archived).is_none(),
         "shared identity must not hide NaN != NaN"
     );
-    assert!(events.starts_with(&ParsedEvents::default()));
-    assert!(!ParsedEvents::default().starts_with(&events));
+    let empty = Arc::new(ParsedFile::default());
+    assert!(Arc::ptr_eq(
+        &active,
+        &active.with_archived_prefix(&empty).unwrap()
+    ));
+    assert!(empty.with_archived_prefix(&active).is_none());
 }

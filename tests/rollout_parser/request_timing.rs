@@ -121,6 +121,229 @@ fn counter(ms: i64, owner: Option<&str>) -> Value {
     row(ms, "event_msg", payload)
 }
 
+#[test]
+fn equal_legacy_request_survives_with_or_without_a_preceding_counter() {
+    for (owner, preceding) in [
+        (None, true),
+        (Some("outer"), true),
+        (None, false),
+        (Some("outer"), false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut native = request(2_000, "first", 300);
+        native["payload"]["turn_token_usage"] = usage(100, 0, 300, 0, 400);
+        let mut second = counter(8_001, owner);
+        second["payload"]["info"]["total_token_usage"] = usage(200, 0, 600, 0, 800);
+        let mut rows = vec![
+            row(0, "session_meta", json!({"id":"owner"})),
+            task(0, "task_started", "outer"),
+            row(0, "turn_context", json!({"turn_id":"outer"})),
+        ];
+        if preceding {
+            rows.push(counter(1_999, owner));
+        }
+        rows.extend([
+            native,
+            row(
+                2_001,
+                "event_msg",
+                json!({"type":"token_count","rate_limits":{
+                    "limit_id":"codex","primary":{"used_percent":10,"window_minutes":300}
+                }}),
+            ),
+            output(5_000),
+            row(
+                8_000,
+                "response_item",
+                json!({"type":"message","role":"assistant","turn_id":"outer"}),
+            ),
+            second,
+        ]);
+        write_jsonl(
+            &dir.path().join("sessions/rollout-request.jsonl"),
+            &rows,
+            false,
+        );
+        let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 800);
+        assert_eq!(dataset.calls.len(), 2);
+        assert_eq!(dataset.rate_observations.len(), 1);
+        let speed = dataset.turns[0].estimated_output_speed.unwrap();
+        assert_eq!((speed.request_count, speed.output_tokens), (2, 600));
+    }
+}
+
+#[test]
+fn delayed_counter_covering_two_native_requests_cannot_be_split_again() {
+    for second_turn in ["outer", "inner"] {
+        let dir = TempDir::new().unwrap();
+        let mut first = request(2_000, "first", 300);
+        first["payload"]["turn_token_usage"] = usage(100, 0, 300, 0, 400);
+        let mut rows = vec![
+            row(0, "session_meta", json!({"id":"owner"})),
+            task(0, "task_started", "outer"),
+            row(0, "turn_context", json!({"turn_id":"outer"})),
+            first,
+        ];
+        if second_turn == "inner" {
+            rows.push(task(2_001, "task_started", "inner"));
+        }
+        let mut second = turn_request(4_000, second_turn, "second", 300);
+        second["payload"]["turn_token_usage"] = if second_turn == "outer" {
+            usage(200, 0, 600, 0, 800)
+        } else {
+            usage(100, 0, 300, 0, 400)
+        };
+        let mut delayed = counter(8_001, Some(second_turn));
+        delayed["payload"]["info"]["total_token_usage"] = usage(200, 0, 600, 0, 800);
+        rows.extend([
+            second,
+            row(
+                5_000,
+                "response_item",
+                json!({"type":"function_call_output","turn_id":second_turn}),
+            ),
+            row(
+                8_000,
+                "response_item",
+                json!({"type":"message","role":"assistant","turn_id":second_turn}),
+            ),
+            delayed,
+        ]);
+        if second_turn == "inner" {
+            rows.push(task(8_002, "task_complete", "inner"));
+        }
+        let mut last = counter(8_003, Some("outer"));
+        last["payload"]["info"]["total_token_usage"] = usage(300, 0, 900, 0, 1_200);
+        rows.push(last);
+        write_jsonl(
+            &dir.path().join("sessions/rollout-request.jsonl"),
+            &rows,
+            false,
+        );
+        let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+        assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1_200);
+        assert_eq!(dataset.calls.len(), 3);
+        assert_eq!(dataset.calls[2].turn_id.as_deref(), Some("outer"));
+        assert_eq!(
+            dataset.calls[2].timestamp.to_rfc3339_millis_z(),
+            timestamp(at(8_003))
+        );
+    }
+}
+
+#[test]
+fn interleaved_preceding_counters_are_paired_by_owner_once() {
+    let dir = TempDir::new().unwrap();
+    let mut rows = vec![
+        row(0, "session_meta", json!({"id":"owner"})),
+        task(0, "task_started", "outer"),
+        task(1, "task_started", "inner"),
+    ];
+    let sample = |ms, turn, n: u64| {
+        let mut count = counter(ms, Some(turn));
+        count["payload"]["info"]["total_token_usage"] = usage(100 * n, 0, 300 * n, 0, 400 * n);
+        count
+    };
+    rows.extend([sample(1_998, "outer", 1), sample(1_999, "inner", 2)]);
+    for turn in ["outer", "inner"] {
+        let mut native = turn_request(2_000, turn, turn, 300);
+        native["payload"]["turn_token_usage"] = usage(100, 0, 300, 0, 400);
+        rows.push(native);
+    }
+    rows.extend([sample(4_000, "outer", 3), sample(6_000, "inner", 4)]);
+    write_jsonl(
+        &dir.path().join("sessions/rollout-request.jsonl"),
+        &rows,
+        false,
+    );
+    let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+    assert_eq!(dataset.calls.len(), 4);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 1_600);
+    assert!(
+        dataset
+            .turns
+            .iter()
+            .all(|turn| turn.token_usage.total_tokens == 800)
+    );
+}
+
+#[test]
+fn explicit_inner_mirror_survives_interleaved_outer_evidence() {
+    for end in ["task_complete", "turn_aborted"] {
+        for repeat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut rows = nested_request();
+            let mut outer = counter(500, Some("outer"));
+            let tokens = usage(100, 0, 400, 0, 500);
+            outer["payload"]["info"] =
+                json!({"total_token_usage":tokens,"last_token_usage":tokens});
+            rows.insert(2, outer.clone());
+            rows.push(task(2_001, end, "inner"));
+            if repeat {
+                outer["timestamp"] = json!(timestamp(at(2_002)));
+                rows.push(outer);
+            } else {
+                rows.push(row(2_002, "turn_context", json!({"turn_id":"outer"})));
+            }
+            let mut inner = counter(2_003, Some("inner"));
+            inner["payload"]["info"]["total_token_usage"] = usage(200, 0, 700, 0, 900);
+            rows.push(inner);
+            write_jsonl(
+                &dir.path().join("sessions/rollout-request.jsonl"),
+                &rows,
+                false,
+            );
+            let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+            assert_eq!(dataset.tasks[0].token_usage.total_tokens, 900);
+            assert_eq!(dataset.calls.len(), 2);
+            assert_eq!(dataset.calls[1].turn_id.as_deref(), Some("inner"));
+        }
+    }
+}
+
+#[test]
+fn interleaved_explicit_counters_only_consume_their_own_native_request() {
+    let dir = TempDir::new().unwrap();
+    let mut rows = nested_request();
+    let mut outer = counter(2_004, Some("outer"));
+    outer["payload"]["info"]["total_token_usage"] = usage(200, 0, 600, 0, 800);
+    rows.extend([
+        task(2_001, "task_complete", "inner"),
+        request(2_002, "outer-request", 300),
+        counter(2_003, Some("inner")),
+        outer,
+    ]);
+    write_jsonl(
+        &dir.path().join("sessions/rollout-request.jsonl"),
+        &rows,
+        false,
+    );
+    let dataset = scan_rollouts(&config(dir.path()), at(60_000)).unwrap();
+    assert_eq!(dataset.calls.len(), 2);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 800);
+}
+
+#[test]
+fn explicit_outer_counter_cannot_end_or_invalidate_inner_timing() {
+    for counter_at in [1_500, 3_002] {
+        let mut outer = counter(counter_at, Some("outer"));
+        let tokens = usage(100, 0, 400, 0, 500);
+        outer["payload"]["info"] = json!({"total_token_usage":tokens,"last_token_usage":tokens});
+        let mut rows = vec![
+            row(0, "session_meta", json!({"id":"owner"})),
+            task(0, "task_started", "outer"),
+            task(1_000, "task_started", "inner"),
+            row(1_000, "turn_context", json!({"turn_id":"inner"})),
+            turn_request(3_000, "inner", "native", 300),
+            task(3_003, "task_complete", "inner"),
+        ];
+        rows.insert(if counter_at < 3_000 { 4 } else { 5 }, outer);
+        let speed = speed_in_turn(&rows, "inner", false).unwrap();
+        assert_eq!((speed.duration_ms, speed.output_tokens), (2_000, 300));
+    }
+}
+
 fn assert_single_mirrored_request(intervening: Value, owner: Option<&str>) {
     let dir = TempDir::new().unwrap();
     let mut rows = nested_request();

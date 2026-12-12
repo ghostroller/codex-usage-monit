@@ -21,6 +21,22 @@ const REMOTE_LIVE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_QUALITY_REASONS: usize = 128;
 const MAX_QUALITY_REASON_BYTES: usize = 128;
 
+/// During a profile switch the ingest writer owns the target namespace,
+/// while readers and direct publishers still follow the old source metadata
+/// until the new history generation is activated and its policy is published.
+#[derive(Clone, Copy)]
+pub(crate) enum RemoteLiveScope {
+    Published,
+    Ingest,
+}
+
+impl RemoteLiveScope {
+    fn permits(self, metadata: &SourceMetadata, profile: RedactionProfile) -> bool {
+        metadata.kind() == SourceKind::Ssh
+            && (matches!(self, Self::Ingest) || metadata.aggregate_redaction_profile() == profile)
+    }
+}
+
 /// One center-owned, source-bound live replacement suitable for cross-process
 /// readers. The SSH source metadata is returned alongside the wire snapshot so
 /// presentation can preserve a stable origin label without persisting remote
@@ -146,6 +162,7 @@ impl SourceHistoryWriter<'_, '_, '_> {
                 source_generation,
                 revisions,
                 redaction_profile,
+                RemoteLiveScope::Published,
                 journal_generation,
                 allow_journal_replacement,
                 live,
@@ -168,21 +185,57 @@ impl SourceHistoryStore {
         redaction_profile: RedactionProfile,
         journal_generation: Option<NonZeroU64>,
     ) -> io::Result<Option<NonZeroU64>> {
+        self.remote_live_revision_in_scope(
+            source_generation,
+            revisions,
+            redaction_profile,
+            journal_generation,
+            RemoteLiveScope::Published,
+        )
+    }
+
+    pub(crate) fn remote_live_revision_in_scope(
+        &self,
+        source_generation: &SourceGeneration,
+        revisions: &ProtocolRevisions,
+        redaction_profile: RedactionProfile,
+        journal_generation: Option<NonZeroU64>,
+        scope: RemoteLiveScope,
+    ) -> io::Result<Option<NonZeroU64>> {
         self.read_snapshot(|reader| {
             let metadata =
                 self.sqlite_source_metadata(reader.connection, &source_generation.node_id, None)?;
-            if metadata.aggregate_redaction_profile() != redaction_profile {
+            if !scope.permits(&metadata, redaction_profile) || journal_generation.is_none() {
                 return Ok(None);
             }
             Ok(self
-                .remote_live_state_on(reader.connection, metadata)?
+                .stored_remote_live_on(
+                    reader.connection,
+                    &source_generation.node_id,
+                    redaction_profile,
+                )?
                 .filter(|state| {
                     state.source_generation == *source_generation
                         && state.revisions == *revisions
-                        && journal_generation.is_some()
                         && state.journal_generation == journal_generation
                 })
                 .map(|state| state.live_revision))
+        })
+    }
+
+    pub(crate) fn remote_ingest_live_journal(
+        &self,
+        source: &NodeId,
+        profile: RedactionProfile,
+    ) -> io::Result<Option<NonZeroU64>> {
+        self.read_snapshot(|reader| {
+            let metadata = self.sqlite_source_metadata(reader.connection, source, None)?;
+            if !RemoteLiveScope::Ingest.permits(&metadata, profile) {
+                return Ok(None);
+            }
+            Ok(self
+                .stored_remote_live_on(reader.connection, source, profile)?
+                .and_then(|live| live.journal_generation))
         })
     }
 
@@ -204,8 +257,20 @@ impl SourceHistoryStore {
         if metadata.kind() != SourceKind::Ssh {
             return Ok(None);
         }
-        let source_id = metadata.source_id();
-        let profile = metadata.aggregate_redaction_profile();
+        let stored = self.stored_remote_live_on(
+            connection,
+            metadata.source_id(),
+            metadata.aggregate_redaction_profile(),
+        )?;
+        Ok(stored.map(|state| state.into_public(metadata)))
+    }
+
+    fn stored_remote_live_on(
+        &self,
+        connection: &rusqlite::Connection,
+        source_id: &NodeId,
+        profile: RedactionProfile,
+    ) -> io::Result<Option<StoredRemoteLiveSnapshot>> {
         let path = self.remote_live_path(source_id, profile);
         let key = self.sqlite_database().namespace(&path)?;
         let Some(stored): Option<StoredRemoteLiveSnapshot> =
@@ -214,7 +279,7 @@ impl SourceHistoryStore {
             return Ok(None);
         };
         stored.validate(&self.profile_id, source_id, profile)?;
-        Ok(Some(stored.into_public(metadata)))
+        Ok(Some(stored))
     }
 
     /// Only open namespaces permitted by the caller's current privacy policy.
@@ -258,6 +323,7 @@ impl SourceHistoryStore {
         source_generation: &SourceGeneration,
         revisions: &ProtocolRevisions,
         redaction_profile: RedactionProfile,
+        scope: RemoteLiveScope,
         journal_generation: NonZeroU64,
         allow_journal_replacement: bool,
         live: &RemoteLiveState,
@@ -359,9 +425,7 @@ impl SourceHistoryStore {
         let database = self.sqlite_database();
 
         let metadata = self.sqlite_source_metadata(connection, source_id, None)?;
-        if metadata.kind() != SourceKind::Ssh
-            || metadata.aggregate_redaction_profile() != redaction_profile
-        {
+        if !scope.permits(&metadata, redaction_profile) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "remote live publication raced a source profile change",
@@ -405,6 +469,7 @@ impl SourceHistoryStore {
                 source_generation,
                 revisions,
                 redaction_profile,
+                RemoteLiveScope::Published,
                 journal_generation,
                 allow_journal_replacement,
                 live,

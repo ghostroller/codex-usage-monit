@@ -797,12 +797,13 @@ impl RemoteDeltaLocalPhases for SqliteRemoteDeltaLocalPhases<'_> {
         observed_at: UtcTimestamp,
     ) -> io::Result<RemoteDeltaNextRequestPosition> {
         self.with_session(binding, |session, writer| {
+            session.discard_superseded_position(writer)?;
             Self::recover_locked(session, writer, observed_at)?;
             let status = session.status();
             if status.active_generation.is_none() && status.bootstrap_generation.is_none() {
                 session.start_bootstrap(writer)?;
             }
-            session.next_request_position()
+            session.preflight_position(writer)
         })
     }
 
@@ -1396,6 +1397,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::history_runtime::HistoryRuntime;
     use crate::project_mapping::SourceObservedProject;
     use crate::remote_protocol::{
         BinaryVersion, DeltaCursor, DeltaPage, ProtocolRevisions, RemoteApiCostAmount,
@@ -1404,9 +1406,14 @@ mod tests {
         RemoteTokenUsage, RemoteU128, RemoteUsageBucket, RemoteUsageBucketChange,
         RemoteUsageBucketMutation, SourceGeneration,
     };
+    use crate::remote_source_metadata::{
+        RemoteSourceMetadataFinalizeOutcome, finalize_remote_source_metadata,
+        prepare_remote_source_metadata,
+    };
     use crate::remotes_config::{
         RemoteHostConfig, RemoteHostEdit, RemotesConfigMutation, RemotesConfigStore,
     };
+    use crate::source_history::{SourceKind, SourceMetadata};
 
     const PROFILE: &str = "0123456789abcdef";
     const SOURCE: &str = "node-0123456789abcdef0123456789abcdef";
@@ -1954,6 +1961,129 @@ mod tests {
         assert!(crate::remote_sync_attempt::remote_sync_error_proves_transport_not_started(&error));
         assert!(transport.requests.is_empty());
         assert_eq!(local.recoveries, 0);
+    }
+
+    #[test]
+    fn profile_switch_keeps_live_baseline_private_until_matching_history_is_published() {
+        use RedactionProfile::{PreviewEnabled, Redacted};
+
+        for (previous, target) in [(PreviewEnabled, Redacted), (Redacted, PreviewEnabled)] {
+            let temp = TempDir::new().unwrap();
+            let (store, config, _, mut selected) = paired_config(&temp);
+            if target == PreviewEnabled {
+                let config = store
+                    .update(
+                        config.config_revision(),
+                        RemotesConfigMutation::edit_host(
+                            "dev",
+                            RemoteHostEdit {
+                                ssh_host: None,
+                                agent_executable: None,
+                                redact_content: Some(false),
+                            },
+                        ),
+                    )
+                    .unwrap();
+                selected =
+                    RemoteSyncHostSnapshot::capture_manual(&config, config.host("dev").unwrap())
+                        .unwrap();
+            }
+            let home = temp.path().join("codex-home");
+            fs::create_dir(&home).unwrap();
+            let mut runtime = HistoryRuntime::new(
+                temp.path().join("state/history-v1"),
+                &home,
+                target == Redacted,
+            )
+            .unwrap();
+            runtime.ensure_v2_active().unwrap();
+            let history = runtime.source_history();
+            let source = source(SOURCE);
+            history
+                .save_source_metadata(
+                    &SourceMetadata::new_with_redaction_profile(
+                        source.node_id.clone(),
+                        SourceKind::Ssh,
+                        "dev",
+                        previous,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut transport = FakeTransport::new(
+                Rc::new(Cell::new(false)),
+                [
+                    FakeReply::Delta {
+                        sequence: 1,
+                        has_more: true,
+                    },
+                    FakeReply::EmptyDelta,
+                ],
+            );
+            for page in 0..2 {
+                prepare_remote_source_metadata(&store, &selected, &runtime).unwrap();
+                let mut local = SqliteRemoteDeltaLocalPhases::new(runtime.ownership(), history);
+                let report = sync_remote_delta_bounded(
+                    &store,
+                    &selected,
+                    runtime.profile_id().clone(),
+                    &mut local,
+                    &mut transport,
+                    at(30, 12),
+                    limits(1),
+                )
+                .unwrap();
+                assert_eq!(report.pages_committed, 1);
+                let request = delta_request(&transport.requests[page]).unwrap();
+                assert_eq!(
+                    request.known_live_revision,
+                    (page == 1).then(|| NonZeroU64::new(1).unwrap())
+                );
+                // Only ingestion may use the new baseline until policy publication.
+                assert!(
+                    history
+                        .load_remote_live_state(&source.node_id)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    history
+                        .remote_live_revision_for_binding(
+                            &source,
+                            &current_revisions(),
+                            target,
+                            NonZeroU64::new(11),
+                        )
+                        .unwrap(),
+                    None
+                );
+                let outcome = finalize_remote_source_metadata(&store, &selected, &runtime).unwrap();
+                if page == 0 {
+                    assert_eq!(
+                        outcome,
+                        RemoteSourceMetadataFinalizeOutcome::DeferredUntilMatchingActiveGeneration
+                    );
+                } else {
+                    assert!(matches!(
+                        outcome,
+                        RemoteSourceMetadataFinalizeOutcome::Published(_)
+                    ));
+                }
+            }
+            let live = history
+                .load_remote_live_state(&source.node_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(live.redaction_profile, target);
+            assert_eq!(live.live_revision.get(), 1);
+            assert_eq!(
+                history
+                    .load_included_remote_live_states(Redacted)
+                    .unwrap()
+                    .len(),
+                usize::from(target == Redacted)
+            );
+        }
     }
 
     #[test]

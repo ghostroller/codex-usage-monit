@@ -3064,6 +3064,58 @@ fn task_record_parent_id_is_optional_in_legacy_json_and_uses_camel_case() {
 }
 
 #[test]
+fn child_native_usage_starts_own_history_without_a_task_started_event() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |seconds| timestamp(now - SignedDuration::seconds(seconds));
+    let request = |seconds, owner: &str| {
+        json!({
+            "type": "token_usage_record", "timestamp": at(seconds),
+            "payload": {"thread_id": owner, "turn_id": owner, "response_id": owner,
+                        "usage": usage(100, 0, 300, 0, 400)}
+        })
+    };
+    let mut foreign = request(4, "parent");
+    foreign["thread_id"] = json!("child");
+    let mut contradictory = request(3, "child");
+    contradictory["payload"]["threadId"] = json!("parent");
+    write_jsonl(
+        &temp.path().join("sessions/rollout-child.jsonl"),
+        &[
+            json!({"type": "session_meta", "timestamp": at(5), "payload": {
+                "id": "child", "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}
+            }}),
+            foreign,
+            contradictory,
+            json!({"type": "token_usage_record", "timestamp": at(3), "payload": {
+                "thread_id": "child", "turn_id": "incomplete"
+            }}),
+            json!({"type": "event_msg", "timestamp": at(2), "payload": {
+                "type": "user_message", "message": "inherited parent prompt"
+            }}),
+            json!({"type": "event_msg", "timestamp": at(2), "payload": {
+                "type": "token_count", "info": {"total_token_usage": usage(100, 0, 400, 0, 500)}
+            }}),
+            request(1, "child"),
+            json!({"type": "event_msg", "timestamp": at(0), "payload": {
+                "type": "task_complete", "turn_id": "child"
+            }}),
+        ],
+        false,
+    );
+    let dataset = scan_rollouts(&config(temp.path()), now).unwrap();
+    assert_eq!(dataset.stats.skipped_lines, 1);
+    assert_eq!(dataset.stats.ambiguous_token_resets, 0);
+    assert_eq!(dataset.calls.len(), 1);
+    assert_eq!(dataset.calls[0].thread_id, "child");
+    assert_eq!(dataset.calls[0].timestamp.to_rfc3339_millis_z(), at(1));
+    assert_eq!(dataset.turns.len(), 1);
+    assert_eq!(dataset.turns[0].token_usage.total_tokens, 400);
+    assert!(dataset.turns[0].message_preview.is_none());
+    assert_ne!(dataset.tasks[0].title, "inherited parent prompt");
+}
+
+#[test]
 fn ignores_embedded_parent_history_but_uses_its_cumulative_token_baseline() {
     let temp = TempDir::new().unwrap();
     let now = UtcTimestamp::now();
@@ -3727,6 +3779,65 @@ fn active_rollout_copy_wins_over_an_archived_copy_for_resume_eligibility() {
     assert_eq!(dataset.tasks[0].token_usage.total_tokens, 20);
     assert_eq!(dataset.calls.len(), 2);
     assert_eq!(dataset.stats.ambiguous_token_resets, 0);
+}
+
+#[test]
+fn archived_prefix_combines_optional_turn_evidence_only_for_the_current_scan() {
+    let temp = TempDir::new().unwrap();
+    let now = UtcTimestamp::now();
+    let at = |seconds| timestamp(now - SignedDuration::seconds(seconds));
+    let config = config(temp.path());
+    let active = temp.path().join("sessions/rollout-active.jsonl");
+    let archived = temp.path().join("archived_sessions/rollout-copy.jsonl");
+    let mut records = vec![
+        json!({"timestamp": at(5), "type":"session_meta", "payload":{"id":"owner"}}),
+        json!({"timestamp": at(5), "type":"event_msg", "payload":{"type":"task_started","turn_id":"outer"}}),
+        json!({"timestamp": at(4), "type":"event_msg", "payload":{"type":"token_count","info":{
+            "total_token_usage":usage(100,0,300,0,400), "last_token_usage":usage(100,0,300,0,400)
+        }}}),
+        json!({"timestamp": at(3), "type":"event_msg", "payload":{"type":"task_started","turn_id":"inner"}}),
+        json!({"timestamp": at(2), "type":"event_msg", "payload":{"type":"token_count","info":{
+            "total_token_usage":usage(200,0,700,0,900), "last_token_usage":usage(100,0,400,0,500)
+        }}}),
+    ];
+    let mut copy = records.clone();
+    records[1]["payload"]["root_turn_id"] = json!("outer");
+    copy[4]["payload"]["turn_id"] = json!("outer");
+    records.push(json!({"timestamp": at(1), "type":"event_msg", "payload":{"type":"task_complete","turn_id":"inner"}}));
+    write_jsonl(&active, &records, false);
+    write_jsonl(&archived, &copy, false);
+    let mut cache = RolloutCache::new();
+    let dataset = cache.scan(&config, now).unwrap();
+    assert_eq!(dataset.stats.ambiguous_token_resets, 0);
+    assert_eq!(dataset.tasks[0].token_usage.total_tokens, 900);
+    assert!(!dataset.tasks[0].archived);
+    assert_eq!(dataset.calls.len(), 2);
+    assert_eq!(dataset.calls[1].turn_id.as_deref(), Some("outer"));
+
+    // Reusing the active cache entry must not retain the archive's extra ID.
+    fs::remove_file(&archived).unwrap();
+    let alone = cache
+        .scan(&config, now + SignedDuration::minutes(1))
+        .unwrap();
+    assert_eq!(alone.calls.len(), 2);
+    assert_eq!(alone.calls[1].turn_id.as_deref(), Some("inner"));
+
+    // Explicit disagreements must still trigger the overlap diagnostic.
+    for field in ["root_turn_id", "turn_id"] {
+        let mut conflict = records.clone();
+        let index = if field == "root_turn_id" { 1 } else { 4 };
+        records[index]["payload"][field] = json!("outer");
+        conflict[index]["payload"][field] = json!("inner");
+        write_jsonl(&active, &records, false);
+        write_jsonl(&archived, &conflict, false);
+        let divergent = scan_rollouts(&config, now).unwrap();
+        assert!(
+            divergent
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("non-overlapping content timestamp order"))
+        );
+    }
 }
 
 #[test]
