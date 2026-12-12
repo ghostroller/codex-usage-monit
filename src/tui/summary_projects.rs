@@ -71,6 +71,12 @@ impl SummaryProjectView {
         }
         let settings = SummaryProjectViewSettings::current(app);
         let colors = &mut app.summary_project_colors;
+        // Change the tree palette together with the cached bars and plot. A theme
+        // round trip in another view must leave all three on the same assignment.
+        if app.summary_project_color_theme != settings.theme {
+            colors.clear();
+            app.summary_project_color_theme = settings.theme;
+        }
         if colors.is_empty() {
             extend_summary_project_colors_from_history(colors, &app.history, app.theme);
         }

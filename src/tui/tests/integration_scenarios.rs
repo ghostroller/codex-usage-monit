@@ -1576,6 +1576,48 @@ fn summary_project_colors_stay_stable_across_range_subsets() {
         refreshed.app.summary_project_colors[recent_project],
         color_before_refresh
     );
+
+    // Reassigning the palette from the expanded history would now change this
+    // project's color, even though the cached chart still has its original one.
+    refreshed.key(KeyCode::Char('1'));
+    refreshed.key(KeyCode::Char('t'));
+    refreshed.key(KeyCode::Char('t'));
+    refreshed.key(KeyCode::Char('U'));
+    assert_eq!(
+        refreshed.app.summary_project_colors[recent_project],
+        color_before_refresh
+    );
+    for theme in [Theme::Dark, Theme::Light] {
+        if refreshed.app.theme != theme {
+            refreshed.key(KeyCode::Char('t'));
+        }
+        assert_eq!(refreshed.app.theme, theme);
+        let color = refreshed.app.summary_project_colors[recent_project];
+        let tree = refreshed.app.summary_table_hitbox.unwrap();
+        assert!((tree.rows.x..tree.rows.right()).any(|x| {
+            let (symbol, fg, _) = refreshed.cell_style(x, tree.rows.y);
+            symbol == "■" && fg == color
+        }));
+        let bar = refreshed
+            .app
+            .summary_bar_hitboxes
+            .iter()
+            .find(|bar| bar.project_key == recent_project)
+            .unwrap();
+        assert_eq!(refreshed.cell_style(bar.area.x, bar.area.y).1, color);
+        let series = &refreshed
+            .app
+            .summary_cache
+            .as_ref()
+            .unwrap()
+            .projects
+            .series;
+        let project = series
+            .iter()
+            .find(|series| series.project_key.as_deref() == Some(recent_project))
+            .unwrap();
+        assert_eq!(project.color, color);
+    }
 }
 
 #[test]

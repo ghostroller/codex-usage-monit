@@ -2610,6 +2610,69 @@ fn collapsed_overview_usage_is_prepared_once_and_tracks_settings_and_delivery() 
 }
 
 #[test]
+fn overview_navigation_reuses_visible_task_rows_for_keys_clicks_and_scrolling() {
+    for (width, height) in [(80, 24), (120, 40)] {
+        let mut app = interaction_test_app(128, 1);
+        set_task_parent(&mut app, 1, 0);
+        app.task_list_mode = TaskListMode::Tree;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let before = TASK_ROW_BUILDS.get();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let prepared = TASK_ROW_BUILDS.get();
+        assert!(prepared > before);
+
+        // Task 1 is hidden under the collapsed root. Row positions and task
+        // indices differ throughout the rest of the viewport.
+        for (key, expected) in [
+            (KeyCode::Down, 2),
+            (KeyCode::Up, 0),
+            (KeyCode::End, 127),
+            (KeyCode::Home, 0),
+        ] {
+            handle_key_event(&mut app, key_event(key));
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            assert_eq!(app.selected_task, expected);
+            let table = app.task_table_hitbox.unwrap();
+            let position = expected.saturating_sub(1);
+            assert!((table.offset..table.offset + table.capacity).contains(&position));
+        }
+        let rows = app.task_table_hitbox.unwrap().rows;
+        for (kind, offset, selected) in [
+            (MouseEventKind::ScrollDown, MOUSE_SCROLL_LINES, 0),
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                MOUSE_SCROLL_LINES,
+                MOUSE_SCROLL_LINES + 1,
+            ),
+            (MouseEventKind::ScrollUp, 0, MOUSE_SCROLL_LINES + 1),
+        ] {
+            assert!(handle_mouse_event(
+                &mut app,
+                mouse_event(kind, rows.x, rows.y)
+            ));
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            assert_eq!(app.task_table_offset, offset);
+            assert_eq!(app.selected_task, selected);
+        }
+        assert_eq!(TASK_ROW_BUILDS.get(), prepared);
+    }
+}
+
+#[test]
+fn overview_navigation_before_draw_respects_changed_and_empty_filters() {
+    let mut app = interaction_test_app(5, 1);
+    handle_key_event(&mut app, key_event(KeyCode::End));
+    assert_eq!(app.selected_task, 4);
+    app.task_search = "task 2".into();
+    handle_key_event(&mut app, key_event(KeyCode::Home));
+    assert_eq!(app.selected_task, 2);
+    app.task_search = "no matching tasks".into();
+    handle_key_event(&mut app, key_event(KeyCode::End));
+    assert_eq!(app.selected_task, 2);
+    assert!(!app.select_task(0, true));
+}
+
+#[test]
 fn overview_redraw_does_not_reclassify_offscreen_tasks_for_the_status_count() {
     let task_count = 128;
     let mut app = interaction_test_app(task_count, 1);

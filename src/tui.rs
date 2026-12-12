@@ -1224,6 +1224,7 @@ fn aggregate_task_row_usage(
 #[cfg(test)]
 thread_local! {
     static ROLLED_UP_TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TASK_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn rollup_task_row(
@@ -2568,8 +2569,9 @@ struct App {
     summary_selected_id: Option<String>,
     summary_offset: usize,
     summary_cache: Option<SummaryCache>,
-    // Run-local registry: existing project colors never move when refreshed
-    // history discovers another key. It is cleared only when the theme flips.
+    // Keep existing assignments across history updates until Summary renders
+    // in a different theme.
+    summary_project_color_theme: Theme,
     summary_project_colors: HashMap<String, Color>,
     summary_controls_hitbox: Option<SummaryControlsHitbox>,
     summary_table_hitbox: Option<TableHitbox>,
@@ -2728,6 +2730,7 @@ impl App {
             summary_selected_id: None,
             summary_offset: 0,
             summary_cache: None,
+            summary_project_color_theme: theme,
             summary_project_colors: HashMap::new(),
             summary_controls_hitbox: None,
             summary_table_hitbox: None,
@@ -3315,6 +3318,8 @@ impl App {
         &self,
         expanded_task_threads: Option<&HashSet<String>>,
     ) -> (Vec<TaskListRow>, usize) {
+        #[cfg(test)]
+        TASK_ROW_BUILDS.set(TASK_ROW_BUILDS.get() + 1);
         let query = self.task_search.to_lowercase();
         let mut ordinary_task_count = 0;
         let mut filtered = Vec::new();
@@ -5559,7 +5564,7 @@ impl App {
                 self.startup_progress = tracker.snapshot();
             }
             self.event_log
-                .record(LogLevel::Error, "tui.refresh.refresh_stopped", &warning);
+                .record(LogLevel::Error, "tui.refresh_stopped", &warning);
             return true;
         }
         self.refresh.refresh_retry_not_before =
@@ -5619,45 +5624,42 @@ impl App {
     }
 
     fn select_next(&mut self) {
-        let filtered = self.filtered_task_indices();
-        let Some(position) = filtered
-            .iter()
-            .position(|index| *index == self.selected_task)
-        else {
-            return;
-        };
-        let target = filtered[(position + 1).min(filtered.len() - 1)];
-        self.select_task(target, true);
+        let view = self.prepare_overview_rows();
+        if let Some(&position) = view.positions.get(&self.selected_task) {
+            self.select_task_row(&view, (position + 1).min(view.rows.len() - 1), true);
+        }
     }
 
     fn select_previous(&mut self) {
-        let filtered = self.filtered_task_indices();
-        let Some(position) = filtered
-            .iter()
-            .position(|index| *index == self.selected_task)
-        else {
-            return;
-        };
-        self.select_task(filtered[position.saturating_sub(1)], true);
+        let view = self.prepare_overview_rows();
+        if let Some(&position) = view.positions.get(&self.selected_task) {
+            self.select_task_row(&view, position.saturating_sub(1), true);
+        }
     }
 
     fn select_first_task(&mut self) {
-        if let Some(index) = self.filtered_task_indices().first().copied() {
-            self.select_task(index, true);
-        }
+        let view = self.prepare_overview_rows();
+        self.select_task_row(&view, 0, true);
     }
 
     fn select_last_task(&mut self) {
-        if let Some(index) = self.filtered_task_indices().last().copied() {
-            self.select_task(index, true);
-        }
+        let view = self.prepare_overview_rows();
+        self.select_task_row(&view, view.rows.len().saturating_sub(1), true);
     }
 
     fn select_task(&mut self, index: usize, reveal: bool) -> bool {
-        let filtered = self.filtered_task_indices();
-        let Some(position) = filtered.iter().position(|candidate| *candidate == index) else {
+        let view = self.prepare_overview_rows();
+        let Some(&position) = view.positions.get(&index) else {
             return false;
         };
+        self.select_task_row(&view, position, reveal)
+    }
+
+    fn select_task_row(&mut self, view: &PreparedOverview, position: usize, reveal: bool) -> bool {
+        let Some(row) = view.rows.get(position) else {
+            return false;
+        };
+        let index = row.index;
         if self.selected_task != index {
             self.selected_task = index;
             self.reset_turn_selection();
@@ -5670,7 +5672,7 @@ impl App {
                 self.task_table_offset = reveal_offset(
                     self.task_table_offset,
                     position,
-                    filtered.len(),
+                    view.rows.len(),
                     hitbox.capacity,
                 );
                 self.task_reveal_pending = false;
@@ -5687,14 +5689,10 @@ impl App {
         let Some(hitbox) = self.task_table_hitbox else {
             return;
         };
+        let count = self.prepare_overview_rows().rows.len();
         self.task_reveal_pending = false;
-        self.task_table_offset = scroll_offset(
-            self.task_table_offset,
-            self.filtered_task_indices().len(),
-            hitbox.capacity,
-            down,
-            lines,
-        );
+        self.task_table_offset =
+            scroll_offset(self.task_table_offset, count, hitbox.capacity, down, lines);
     }
 
     fn select_next_turn(&mut self) {
@@ -5815,12 +5813,6 @@ impl App {
 
     fn toggle_theme(&mut self) {
         self.theme = self.theme.toggle();
-        self.summary_project_colors.clear();
-        extend_summary_project_colors_from_history(
-            &mut self.summary_project_colors,
-            &self.history,
-            self.theme,
-        );
     }
 
     fn select_task_at(&mut self, column: u16, row: u16) -> bool {
@@ -5830,10 +5822,8 @@ impl App {
         else {
             return false;
         };
-        let Some(index) = self.filtered_task_indices().get(position).copied() else {
-            return false;
-        };
-        self.select_task(index, false)
+        let view = self.prepare_overview_rows();
+        self.select_task_row(&view, position, false)
     }
 
     fn activate_task_tree_marker_at(&mut self, column: u16, row: u16) -> bool {
@@ -9400,7 +9390,7 @@ fn start_refresh_if_due(
     if let Some(failure) = poisoned_refresh_state(rollout_cache, history_store) {
         return app.record_refresh_worker_failure(failure, now, UtcTimestamp::now());
     }
-    if app.session_delete_visible() || app.session_delete_busy() {
+    if app.session_delete_blocks_refresh() {
         return false;
     }
     if app.session_management.force_local_refresh {
@@ -9668,14 +9658,18 @@ fn mouse_event_requests_redraw(kind: MouseEventKind, handled: bool) -> bool {
 }
 
 fn next_run_loop_poll_timeout(app: &App, now: Instant, account_refresh_enabled: bool) -> Duration {
-    let mut timeout = app
-        .refresh
-        .next_wake(now, account_refresh_enabled, BACKGROUND_CHANNEL_POLL);
+    // A due collection cannot start until the dialog closes or deletion finishes.
+    // Keep polling worker completions and honor earlier, unrelated UI deadlines.
+    let mut timeout = if app.session_delete_blocks_refresh() {
+        BACKGROUND_CHANNEL_POLL
+    } else {
+        app.refresh
+            .next_wake(now, account_refresh_enabled, BACKGROUND_CHANNEL_POLL)
+    };
     if !app.launching_threads.is_empty()
         || app.remote_action_running.is_some()
         || app.settings_io.busy()
         || app.entity_detail_loading()
-        || app.session_delete_busy()
     {
         timeout = timeout.min(BACKGROUND_CHANNEL_POLL);
     }

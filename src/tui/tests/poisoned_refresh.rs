@@ -164,7 +164,7 @@ fn poisoned_initial_history_worker_stops_refresh_and_preserves_displayed_data() 
     assert!(
         std::fs::read_to_string(events)
             .unwrap()
-            .contains("tui.refresh.refresh_stopped")
+            .contains("tui.refresh_stopped")
     );
 
     let failed = collect_initial_refresh_completion(

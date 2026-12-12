@@ -395,6 +395,10 @@ impl App {
                 })
     }
 
+    pub(super) fn session_delete_blocks_refresh(&self) -> bool {
+        self.session_delete_visible() || self.session_delete_busy()
+    }
+
     pub(super) fn entity_delete_available(&self) -> bool {
         !self.refresh.refresh_stopped
             && self

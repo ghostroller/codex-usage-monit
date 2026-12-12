@@ -487,6 +487,34 @@ fn ready_confirmation(harness: &mut TuiHarness) {
 }
 
 #[test]
+fn session_delete_dialog_ignores_due_collections_but_preserves_other_deadlines() {
+    let mut harness = harness(120, 40, Theme::Dark);
+    ready_confirmation(&mut harness);
+    let app = &mut harness.app;
+    let now = Instant::now();
+    app.refresh.last_local_refresh = now - LOCAL_REFRESH;
+    app.refresh.next_account_refresh = now;
+    assert!(!app.refresh.worker_running);
+    assert!(!app.session_delete_busy());
+    assert_eq!(
+        next_run_loop_poll_timeout(app, now, true),
+        BACKGROUND_CHANNEL_POLL
+    );
+
+    app.session_management.dialog.as_mut().unwrap().phase = DeletePhase::Failed("fixture".into());
+    assert_eq!(
+        next_run_loop_poll_timeout(app, now, false),
+        BACKGROUND_CHANNEL_POLL
+    );
+    let retry = BACKGROUND_CHANNEL_POLL / 2;
+    app.settings_io.mapping_retry_at = Some(now + retry);
+    assert_eq!(next_run_loop_poll_timeout(app, now, true), retry);
+
+    app.cancel_session_delete();
+    assert_eq!(next_run_loop_poll_timeout(app, now, true), Duration::ZERO);
+}
+
+#[test]
 fn session_management_deleted_root_sorts_by_latest_deletion_time() {
     for mode in [TaskListMode::Flat, TaskListMode::Tree] {
         for (offset_minutes, expected) in [

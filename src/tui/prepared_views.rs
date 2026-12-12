@@ -338,29 +338,38 @@ impl App {
             .filter(|view| view.matches(self))
     }
 
+    // Input can arrive before the first draw or after a filter change. Navigation
+    // and drawing must agree on the visible order, including collapsed groups.
+    pub(super) fn prepare_overview_rows(&mut self) -> Arc<PreparedOverview> {
+        let scope = self.window_scope;
+        let long_context = self.api_long_context_multiplier;
+        if self
+            .overview_window
+            .as_ref()
+            .is_some_and(|window| window.scope != scope || window.long_context != long_context)
+        {
+            self.overview_window = None;
+            self.invalidate_overview_rows();
+        }
+        if let Some(view) = &self.prepared_overview
+            && view.matches(self)
+        {
+            return Arc::clone(view);
+        }
+        let window = self.overview_window.get_or_insert_with(|| {
+            Arc::new(OverviewWindow::new(&self.snapshot, scope, long_context))
+        });
+        let window = Arc::clone(window);
+        let view = Arc::new(PreparedOverview::new(self, window));
+        self.prepared_overview = Some(Arc::clone(&view));
+        self.prepared_turns = None;
+        view
+    }
+
     pub(super) fn prepare_view(&mut self, now: UtcTimestamp) {
         match self.view {
             View::Overview => {
-                let scope = self.window_scope;
-                let long_context = self.api_long_context_multiplier;
-                if self.overview_window.as_ref().is_some_and(|window| {
-                    window.scope != scope || window.long_context != long_context
-                }) {
-                    self.overview_window = None;
-                    self.invalidate_overview_rows();
-                }
-                let window = self.overview_window.get_or_insert_with(|| {
-                    Arc::new(OverviewWindow::new(&self.snapshot, scope, long_context))
-                });
-                let window = Arc::clone(window);
-                if self
-                    .prepared_overview
-                    .as_ref()
-                    .is_none_or(|view| !view.matches(self))
-                {
-                    self.prepared_overview = Some(Arc::new(PreparedOverview::new(self, window)));
-                    self.prepared_turns = None;
-                }
+                self.prepare_overview_rows();
                 if self.current_turns().is_none() {
                     self.prepared_turns = Some(PreparedTurns::new(self));
                 }
