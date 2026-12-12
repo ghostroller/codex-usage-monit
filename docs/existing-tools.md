@@ -1,6 +1,6 @@
 # 现有开源工具调研
 
-更新日期：2026-11-18
+更新日期：2026-12-12
 
 ## 结论
 
@@ -37,7 +37,11 @@
 2. CodexBar 的只读 App Server 额度读取；
 3. codex-ops/ccusage 的 rollout token 重建。
 
-本项目增加的核心能力是把三条链路放进同一个 snapshot model，并把 exact/partial local token、账户级 `codex` gauge、Low-confidence estimated quota share、confidence 和 external risk 分开表达。`TOKEN%` 是原始非 Spark token share，`EST.Q` 才使用 `codex usedPercent × 模型/服务层 Codex token credit 费率加权用量占比`。2026-11-18 核对的内置目录包含 GPT-6.2 Astra/Sol、GPT-6.1 Sol/Terra、GPT-6 Astra/Sol/Luna 的精确 ID。GPT-6.2 Astra/Sol 的内含用量 Fast 倍率为 `2x`，GPT-6.1 Sol/Terra 和 GPT-6 Astra/Sol/Luna 为 `2.5x`。Ultrafast 的内含用量倍率对 GPT-6.2 Astra/Sol 为 `6x`，对 GPT-6 Astra 和 GPT-6.1 Sol 为 `8x`。目录保留 GPT-5.6 Sol 的调价、Daybreak Blue/Red aliases 和旧模型的 rollout 兼容权重。EST 展示每个 task/turn 的额度估算。见[Codex 费率表与速度倍率](https://learn.chatgpt.com/docs/pricing)。
+本项目在同一个快照中展示本地 token、账户级 `codex` 额度和每个 task/turn 的额度估算。`TOKEN%` 只看非 Spark token 的原始占比。`EST.Q` 按模型和服务层的 Codex credit 费率加权，再将加权占比乘以账户的 `usedPercent`。快照还会说明本地数据是否完整、估算置信度及外部活动的影响。
+
+[2026-12-12 核对的内置目录](model-catalog-maintenance.md#pricing-audit-on-december-12-2026)使用 estimator revision 11 和 API catalog revision 8。按每百万输入、缓存输入、输出 token 计算，GPT-6.3 Astra 的 Standard 为 `(200,10,1000)` credits，GPT-6 Cyber 仅支持 Standard，为 `(500,50,2500)`。GPT-5.6 Sol 和 Daybreak Blue 的兼容别名在促销结束后使用 `(125,12.5,750)`。Daybreak Red 的兼容别名仍指向 GPT-5.6 Cyber。
+
+EST 使用[订阅内含用量倍率](https://learn.chatgpt.com/docs/pricing#speed-multipliers)。GPT-6.3 Astra 和 GPT-6.2 Astra/Sol 的 Fast 为 `2x`，GPT-6.1 Sol/Terra 和 GPT-6 Astra/Sol/Luna 为 `2.5x`。Ultrafast 对 GPT-6.2 Astra/Sol 为 `6x`，对 GPT-6 Astra 和 GPT-6.1 Sol 为 `8x`。缺少对应费率时，EST 采用后备费率并标 partial，API 等价费用保留未计价状态。
 
 ## Idle 后是否精确
 

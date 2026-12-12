@@ -665,6 +665,7 @@ mod tests {
             total_tokens: 999,
         };
         let cases = [
+            ("gpt-6.3-astra", 32_240, 64_480),
             ("gpt-6.2-astra", 32_240, 64_480),
             ("gpt-6.2-sol", 8_060, 16_120),
             ("gpt-6-astra", 40_600, 101_500),
@@ -672,10 +673,10 @@ mod tests {
             ("gpt-6.1-terra", 4_030, 10_075),
             ("gpt-6-sol", 8_120, 20_300),
             ("gpt-6-luna", 406, 1_015),
-            ("gpt-5.6-sol", 16_240, 40_600),
-            ("gpt-5.6", 16_240, 40_600),
-            ("daybreak-blue-latest", 16_240, 40_600),
-            ("gpt-daybreak-blue-latest", 16_240, 40_600),
+            ("gpt-5.6-sol", 22_300, 55_750),
+            ("gpt-5.6", 22_300, 55_750),
+            ("daybreak-blue-latest", 22_300, 55_750),
+            ("gpt-daybreak-blue-latest", 22_300, 55_750),
             ("gpt-5.6-terra", 8_920, 22_300),
             ("gpt-5.6-luna", 892, 2_230),
             ("gpt-5.5", 22_300, 55_750),
@@ -831,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn gpt_6_family_profiles_preserve_fractional_credits_with_optional_long_context() {
+    fn model_profiles_preserve_fractional_credits_with_optional_long_context() {
         let tokens = TokenUsage {
             input_tokens: 272_001,
             cached_input_tokens: 200_000,
@@ -844,6 +845,8 @@ mod tests {
         // eighth-credit units, including Luna Fast's 0.625 cached rate and
         // its optional long-context 46.875 output rate.
         for (model, fast, base, with_long) in [
+            ("gpt-6.3-astra", false, 131_209_600, 262_415_200),
+            ("gpt-6.3-astra", true, 262_419_200, 524_830_400),
             ("gpt-6.2-astra", false, 131_209_600, 262_415_200),
             ("gpt-6.2-astra", true, 262_419_200, 524_830_400),
             ("gpt-6.2-sol", false, 32_802_400, 65_603_800),
@@ -856,6 +859,9 @@ mod tests {
             ("gpt-6-sol", true, 92_006_000, 184_009_500),
             ("gpt-6-luna", false, 1_840_120, 3_680_190),
             ("gpt-6-luna", true, 4_600_300, 9_200_475),
+            ("gpt-6-cyber", false, 368_024_000, 736_038_000),
+            ("gpt-5.6-sol", false, 92_007_000, 184_011_000),
+            ("gpt-5.6-sol", true, 230_017_500, 460_027_500),
         ] {
             let weight = estimate_call_weight(&rated_call(model, fast, tokens));
             assert_eq!(weight.units, base, "{model} fast={fast}");
@@ -875,6 +881,7 @@ mod tests {
             ..TokenUsage::default()
         };
         for (model, standard, fast) in [
+            (" GPT-6.3-ASTRA ", 80, 160),
             (" GPT-6.2-ASTRA ", 80, 160),
             (" GPT-6.2-SOL ", 20, 40),
             (" GPT-6.1-SOL ", 20, 50),
@@ -894,6 +901,9 @@ mod tests {
             }
         }
         for model in [
+            "gpt-6.3",
+            "gpt-6.3-astra-latest",
+            "gpt-6-cyber-latest",
             "gpt-6.2",
             "gpt-6.2-astra-latest",
             "gpt-6.2-sol-latest",
@@ -948,29 +958,52 @@ mod tests {
     }
 
     #[test]
-    fn missing_ultrafast_credit_rates_use_the_partial_standard_fallback() {
+    fn unsupported_credit_tiers_use_the_partial_luna_fallback_without_long_context() {
         let tokens = TokenUsage {
             input_tokens: 300_000,
             total_tokens: 300_000,
             ..TokenUsage::default()
         };
-        let fallback = estimate_call_weight(&rated_call("gpt-5.6-luna", false, tokens));
-        for model in ["gpt-6.1-terra", "gpt-6.2-sol-latest"] {
+        let standard = estimate_call_weight(&rated_call("gpt-5.6-luna", false, tokens));
+        let fast = estimate_call_weight(&rated_call("gpt-5.6-luna", true, tokens));
+        for (model, tier, fallback) in [
+            ("gpt-6.3-astra", "ultrafast", standard.units),
+            ("gpt-6.1-terra", "ultrafast", standard.units),
+            ("gpt-6.2-sol-latest", "ultrafast", standard.units),
+            ("gpt-6-cyber", "ultrafast", standard.units),
+            ("gpt-6-cyber", "fast", fast.units),
+            ("gpt-6-cyber", "priority", fast.units),
+            ("gpt-5.6-sol", "ultrafast", standard.units),
+        ] {
             let mut call = rated_call(model, false, tokens);
-            call.service_tier = Some("ultrafast".to_owned());
-            let ultrafast = estimate_call_weight(&call);
-            assert_eq!(ultrafast.units, fallback.units, "{model}");
-            assert!(ultrafast.used_model_fallback, "{model}");
-            assert!(!ultrafast.used_long_context_pricing, "{model}");
-            assert!(!ultrafast.used_long_context_detection_fallback, "{model}");
+            call.service_tier = Some(tier.to_owned());
+            let weight = estimate_call_weight(&call);
+            assert_eq!(weight.units, fallback, "{model} {tier}");
+            assert!(weight.used_model_fallback, "{model} {tier}");
+            assert!(!weight.used_long_context_pricing, "{model} {tier}");
+            assert!(
+                !weight.used_long_context_detection_fallback,
+                "{model} {tier}"
+            );
         }
     }
 
     #[test]
-    fn gpt_6_1_sol_long_context_requires_exact_request_above_the_strict_threshold() {
-        for (fast, at_boundary, above_boundary, with_long) in [
-            (false, 5_440_000, 5_440_020, 10_880_040),
-            (true, 13_600_000, 13_600_050, 27_200_100),
+    fn cached_long_context_requires_exact_request_above_the_strict_threshold() {
+        for (model, fast, at_boundary, above_boundary, with_long) in [
+            ("gpt-6.3-astra", false, 21_760_000, 21_760_080, 43_520_160),
+            ("gpt-6.3-astra", true, 43_520_000, 43_520_160, 87_040_320),
+            ("gpt-6.1-sol", false, 5_440_000, 5_440_020, 10_880_040),
+            ("gpt-6.1-sol", true, 13_600_000, 13_600_050, 27_200_100),
+            (
+                " GPT-6-CYBER ",
+                false,
+                108_800_000,
+                108_800_400,
+                217_600_800,
+            ),
+            ("gpt-5.6-sol", false, 27_200_000, 27_200_100, 54_400_200),
+            ("gpt-5.6-sol", true, 68_000_000, 68_000_250, 136_000_500),
         ] {
             let tokens = |input_tokens| TokenUsage {
                 input_tokens,
@@ -978,10 +1011,10 @@ mod tests {
                 total_tokens: input_tokens,
                 ..TokenUsage::default()
             };
-            let boundary = estimate_call_weight(&rated_call("gpt-6.1-sol", fast, tokens(272_000)));
-            assert_eq!(boundary.units, at_boundary);
+            let boundary = estimate_call_weight(&rated_call(model, fast, tokens(272_000)));
+            assert_eq!(boundary.units, at_boundary, "{model} fast={fast}");
             assert!(!boundary.used_long_context_pricing);
-            let mut above = rated_call("gpt-6.1-sol", fast, tokens(272_001));
+            let mut above = rated_call(model, fast, tokens(272_001));
             let exact = estimate_call_weight(&above);
             assert_eq!(exact.units, above_boundary);
             assert_eq!(exact.units_with_api_long_context(), with_long);
@@ -1041,6 +1074,7 @@ mod tests {
         };
 
         for model in [
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6-astra",
@@ -1048,6 +1082,7 @@ mod tests {
             "gpt-6.1-terra",
             "gpt-6-sol",
             "gpt-6-luna",
+            "gpt-6-cyber",
             "gpt-5.6",
             "gpt-5.6-sol",
             "daybreak-blue-latest",

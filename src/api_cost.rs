@@ -472,13 +472,20 @@ mod tests {
         let priced = price_call(&call("gpt-5.6-sol", None, MIXED_SHORT_TOKENS));
 
         // 70k regular input + 20k cached + 10k cache write + 5k output.
-        assert_eq!(priced.minimum_pico_usd, 438_000_000_000);
+        assert_eq!(priced.minimum_pico_usd, 572_500_000_000);
         assert_eq!(priced.maximum_pico_usd, priced.minimum_pico_usd);
     }
 
     #[test]
     fn current_models_short_and_long_prices_match_the_published_matrix() {
         let cases = [
+            (
+                "gpt-6.3-astra",
+                868_000_000_000,
+                1_736_000_000_000,
+                4_680_000_000_000,
+                9_360_000_000_000,
+            ),
             (
                 "gpt-6.2-astra",
                 868_000_000_000,
@@ -530,10 +537,10 @@ mod tests {
             ),
             (
                 "gpt-5.6-sol",
-                438_000_000_000,
-                876_000_000_000,
-                2_380_000_000_000,
-                4_760_000_000_000,
+                572_500_000_000,
+                1_145_000_000_000,
+                3_125_000_000_000,
+                6_250_000_000_000,
             ),
             (
                 "gpt-5.6-terra",
@@ -669,6 +676,17 @@ mod tests {
 
     #[test]
     fn cache_write_support_and_cyber_profiles_follow_the_public_rows() {
+        assert_exact_price(" GPT-6-CYBER ", None, MIXED_SHORT_TOKENS, 2_190_000_000_000);
+        assert_exact_price("gpt-6-cyber", None, MIXED_LONG_TOKENS, 11_900_000_000_000);
+        for tier in ["fast", "priority", "ultrafast"] {
+            assert_unpriced_price(
+                "gpt-6-cyber",
+                Some(tier),
+                MIXED_SHORT_TOKENS,
+                SERVICE_TIER_UNAVAILABLE,
+            );
+        }
+
         let with_cache_write = TokenUsage {
             input_tokens: 250_000,
             cached_input_tokens: 100_000,
@@ -732,8 +750,8 @@ mod tests {
             "  DAYBREAK-BLUE-LATEST  ",
             "  GPT-DAYBREAK-BLUE-LATEST  ",
         ] {
-            assert_exact_price(alias, None, sol_tokens, 438_000_000_000);
-            assert_exact_price(alias, Some("FAST"), sol_tokens, 876_000_000_000);
+            assert_exact_price(alias, None, sol_tokens, 572_500_000_000);
+            assert_exact_price(alias, Some("FAST"), sol_tokens, 1_145_000_000_000);
         }
 
         let cyber_tokens = TokenUsage {
@@ -773,6 +791,18 @@ mod tests {
         };
         for (model, short_price, long_price, ambiguous_min) in [
             (
+                "gpt-6.3-astra",
+                2_176_000_000_000,
+                4_352_016_000_000,
+                2_176_008_000_000,
+            ),
+            (
+                "gpt-6-cyber",
+                5_440_000_000_000,
+                10_880_040_000_000,
+                5_440_020_000_000,
+            ),
+            (
                 "gpt-6.2-astra",
                 2_176_000_000_000,
                 4_352_016_000_000,
@@ -792,9 +822,9 @@ mod tests {
             ),
             (
                 "gpt-5.6-sol",
-                1_088_000_000_000,
-                2_176_008_000_000,
-                1_088_004_000_000,
+                1_360_000_000_000,
+                2_720_010_000_000,
+                1_360_005_000_000,
             ),
             (
                 "gpt-6-sol",
@@ -868,6 +898,7 @@ mod tests {
             ..TokenUsage::default()
         };
         for (model, standard, fast) in [
+            (" GPT-6.3-ASTRA ", 400_000, 800_000),
             (" GPT-6.2-ASTRA ", 400_000, 800_000),
             (" GPT-6.2-SOL ", 100_000, 200_000),
             (" GPT-6.1-SOL ", 100_000, 200_000),
@@ -877,14 +908,19 @@ mod tests {
             assert_exact_price(model, Some("priority"), cached, fast);
         }
         for model in [
+            "gpt-6.3-astra",
             "gpt-6.1-terra",
             "gpt-6-sol",
             "gpt-6-luna",
+            "gpt-5.6-sol",
             "codex-auto-review",
         ] {
             assert_unpriced_price(model, Some("ultrafast"), cached, SERVICE_TIER_UNAVAILABLE);
         }
         for model in [
+            "gpt-6.3",
+            "gpt-6.3-astra-latest",
+            "gpt-6-cyber-latest",
             "gpt-6.2",
             "gpt-6.2-astra-latest",
             "gpt-6.2-sol-latest",

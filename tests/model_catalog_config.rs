@@ -311,17 +311,20 @@ fn missing_catalog_uses_the_bundled_metadata() {
     let output = monitor_command(&config_dir, &codex_home).output().unwrap();
     assert!(output.status.success() || output.status.code() == Some(2));
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(document["apiPricing"]["catalogRevision"], 7);
-    assert_eq!(document["apiPricing"]["ratesAsOf"], "2026-11-18");
+    assert_eq!(document["apiPricing"]["catalogRevision"], 8);
+    assert_eq!(document["apiPricing"]["ratesAsOf"], "2026-12-12");
 }
 
 #[test]
-fn bundled_gpt_6_models_are_priced_in_a_fresh_process_without_guessing_aliases() {
+fn bundled_models_are_priced_in_a_fresh_process_without_guessing_aliases() {
     for (model, cached_credit_rate, long_cached_pico_usd) in [
+        ("gpt-6.3-astra", 10.0, "800000000000"),
         ("gpt-6.2-astra", 10.0, "800000000000"),
         ("gpt-6.2-sol", 2.5, "200000000000"),
         ("gpt-6.1-sol", 2.5, "200000000000"),
         ("gpt-6.1-terra", 1.25, "100000000000"),
+        ("gpt-6-cyber", 50.0, "4000000000000"),
+        ("gpt-5.6-sol", 12.5, "1000000000000"),
     ] {
         assert_bundled_model_pricing(model, "default", cached_credit_rate, long_cached_pico_usd);
     }
@@ -364,7 +367,7 @@ fn assert_bundled_model_pricing(
         .iter()
         .find(|analysis| analysis["durationMins"] == 300)
         .expect("fixture must produce a five-hour analysis");
-    assert_eq!(five_hour["apiPricing"]["catalogRevision"], 7);
+    assert_eq!(five_hour["apiPricing"]["catalogRevision"], 8);
     let turns = five_hour["turns"].as_array().unwrap();
     let usage_for = |turn_id: &str| {
         &turns

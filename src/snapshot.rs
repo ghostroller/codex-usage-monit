@@ -1798,14 +1798,14 @@ mod tests {
                 now - Duration::minutes(2),
                 "a",
                 "a-turn",
-                "gpt-5.6-sol",
+                "gpt-6.3-astra",
                 300_000,
             ),
             usage_call(
                 now - Duration::minutes(1),
                 "b",
                 "b-turn",
-                "gpt-5.5",
+                "gpt-5.6-sol",
                 300_000,
             ),
         ];
@@ -1868,19 +1868,18 @@ mod tests {
                 long_context.threads[0].usage.estimated_quota_percent
                     > base.threads[0].usage.estimated_quota_percent
             );
-            // The bundled input/output credit rates are 800/6000; Longx
-            // doubles only the first request's input weight to 1600.
-            for (analysis, first_weight) in [(base, 800.0), (long_context, 1600.0)] {
+            // Longx doubles Astra's input rate. Sol's output rate stays at 750 credits per 1M.
+            for (analysis, astra_rate) in [(base, 200.0), (long_context, 400.0)] {
                 assert!(!analysis.partial);
                 assert!(analysis.threads[0].usage.estimated_quota_percent < 10.0);
                 let a = analysis.threads[0].usage.estimated_quota_percent;
                 let b = analysis.threads[1].usage.estimated_quota_percent;
-                assert_close(a, 20.0 * first_weight / (first_weight + 6000.0));
+                assert_close(a, 20.0 * astra_rate / (astra_rate + 750.0));
                 assert_close(a + b, 20.0);
                 for (turn, expected) in analysis.turns.iter().zip([a, b]) {
                     assert_close(turn.usage.estimated_quota_percent, expected);
                 }
-                for (model, expected) in [("gpt-5.6-sol", a), ("gpt-5.5", b)] {
+                for (model, expected) in [("gpt-6.3-astra", a), ("gpt-5.6-sol", b)] {
                     let model = analysis
                         .models
                         .iter()
@@ -2847,8 +2846,14 @@ mod tests {
         let reset = now + Duration::days(2);
         let limits = vec![weekly_limit(now, reset, "codex", 40.0)];
         let calls = vec![
-            usage_call(now - Duration::hours(2), "a", "a-turn", "gpt-5.6-sol", 100),
-            usage_call(now - Duration::hours(1), "b", "b-turn", "gpt-5.5", 300),
+            usage_call(
+                now - Duration::hours(2),
+                "a",
+                "a-turn",
+                "gpt-6.3-astra",
+                100,
+            ),
+            usage_call(now - Duration::hours(1), "b", "b-turn", "gpt-5.6-sol", 300),
         ];
         let mut analyses = analyze_windows(&[], &[], &calls, &[], &limits, now);
 
@@ -2860,14 +2865,15 @@ mod tests {
             "current_codex_gauge_credit_rate_weighted_proxy"
         );
         assert_eq!(analysis.attribution.confidence, Confidence::Low);
+        let astra_weight = 100.0 * 200.0;
+        let sol_weight = 300.0 * 125.0;
+        let astra_quota = 40.0 * astra_weight / (astra_weight + sol_weight);
+        let sol_quota = 40.0 * sol_weight / (astra_weight + sol_weight);
         assert_close(
             analysis.threads[0].usage.estimated_quota_percent,
-            8.421052631578947,
+            astra_quota,
         );
-        assert_close(
-            analysis.threads[1].usage.estimated_quota_percent,
-            31.57894736842105,
-        );
+        assert_close(analysis.threads[1].usage.estimated_quota_percent, sol_quota);
 
         let mut stale_limits = limits;
         stale_limits[0].provenance = Provenance::Stale;
@@ -2888,12 +2894,9 @@ mod tests {
         );
         assert_close(
             analysis.threads[0].usage.estimated_quota_percent,
-            8.421052631578947,
+            astra_quota,
         );
-        assert_close(
-            analysis.threads[1].usage.estimated_quota_percent,
-            31.57894736842105,
-        );
+        assert_close(analysis.threads[1].usage.estimated_quota_percent, sol_quota);
         assert_eq!(analysis.attribution.confidence, Confidence::Low);
     }
 
