@@ -1748,6 +1748,8 @@ mod tests {
 
     #[test]
     fn sync_attempt_rejects_changed_host_before_recovery_or_transport() {
+        use crate::source_history::database;
+
         let directory = tempdir().unwrap();
         let state_root = directory.path().join("state");
         let codex_home = directory.path().join("codex-home");
@@ -1777,6 +1779,18 @@ mod tests {
             binding,
         )
         .unwrap();
+        let ingest_key_counts = || {
+            runtime
+                .source_history()
+                .sqlite_database()
+                .read(|connection| {
+                    let cursors = database::state_keys(connection, "remote-ingest/")?;
+                    let anchors = database::state_keys(connection, "remote-ingest-anchor/")?;
+                    Ok((cursors.len(), anchors.len()))
+                })
+                .unwrap()
+        };
+        assert_eq!(ingest_key_counts(), (0, 0));
         let profile_lease =
             crate::history_application::acquire_runtime_profile_lease(&runtime).unwrap();
         let budget = RemoteBandwidthBudgetStore::new(state_root.clone());
@@ -1825,8 +1839,11 @@ mod tests {
                 matches!(error, RemoteAttemptError::Preflight(RemoteSyncError::PreTransportConfigurationChanged { ref host_id }) if host_id == "dev")
             );
             assert_eq!(transport.calls, 0);
-            assert!(!ingest.namespace_directory().exists());
+            assert_eq!(ingest_key_counts(), (0, 0));
         }
+        // A real recovery on the same store must be visible to both queries.
+        drop(ingest.try_begin().unwrap());
+        assert_eq!(ingest_key_counts(), (1, 1));
     }
 
     #[test]

@@ -69,10 +69,30 @@ pub(crate) fn safe_diagnostic(bytes: &[u8]) -> String {
         .take(1200)
         .collect()
 }
+
+// SSH can prepend warnings. Extract the final error prefix before flattening
+// and truncating the display text. The caller checks the stage's allowed codes.
+fn final_error_code(stderr: &[u8]) -> Option<&str> {
+    let line = stderr
+        .rsplit(|byte| *byte == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .find(|line| !line.is_empty())?;
+    let line = line.strip_prefix(b"error: ").unwrap_or(line);
+    let code = &line[..line.iter().position(|byte| *byte == b':')?];
+    if code.is_empty()
+        || code.len() > 64
+        || !code.iter().all(|b| b.is_ascii_lowercase() || *b == b'_')
+    {
+        return None;
+    }
+    std::str::from_utf8(code).ok()
+}
+
 #[derive(Debug)]
 pub(crate) struct CommandFailure {
     pub(crate) stage: &'static str,
-    pub(crate) diagnostic: String,
+    pub(crate) nested_code: Option<String>,
+    diagnostic: String,
     exit_code: Option<i32>,
 }
 
@@ -95,6 +115,7 @@ pub(crate) fn successful(output: &Output, stage: &'static str) -> Result<()> {
     Err(CommandFailure {
         stage,
         exit_code: output.status.code(),
+        nested_code: final_error_code(&output.stderr).map(str::to_owned),
         diagnostic: safe_diagnostic(&output.stderr),
     }
     .into())

@@ -1220,6 +1220,54 @@ mod tests {
     }
 
     #[test]
+    fn deployment_failure_uses_only_the_final_stage_specific_code_after_ssh_warnings() {
+        use crate::remote_helper_result::RemoteHelperFailure;
+
+        let prepare = "agent_release_prepare_failed";
+        let update = "agent_node_update_failed";
+        for (stage, stderr, expected) in [
+            (
+                prepare,
+                "Warning: SSH banner\nagent_release_unavailable: 404\n",
+                "agent_release_unavailable",
+            ),
+            (
+                update,
+                "Warning: SSH banner\r\nerror: update_external_install: managed by package manager\r\n \r\n",
+                "update_external_install",
+            ),
+            (
+                prepare,
+                "error: update_external_install: wrong stage",
+                prepare,
+            ),
+            (
+                prepare,
+                "agent_release_invalid: banner\nunknown failure",
+                prepare,
+            ),
+            (
+                prepare,
+                "Warning: agent_release_invalid: text only",
+                prepare,
+            ),
+            (prepare, "agent_release_unknown: unsupported", prepare),
+        ] {
+            let error = successful(&output(1, b"", stderr.as_bytes()), stage).unwrap_err();
+            assert_eq!(
+                RemoteHelperFailure::from_error(&error).kind(),
+                expected,
+                "{stderr:?}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .ends_with(&safe_diagnostic(stderr.as_bytes()))
+            );
+        }
+    }
+
+    #[test]
     fn official_release_deployment_uses_ssh_only_and_never_falls_back_to_upload() {
         for target in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
             for failure in [

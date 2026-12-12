@@ -102,12 +102,7 @@ impl RemoteHelperFailure {
         } else if let Some(failure) =
             error.downcast_ref::<crate::release::preparation::CommandFailure>()
         {
-            let diagnostic = failure
-                .diagnostic
-                .strip_prefix("error: ")
-                .unwrap_or(&failure.diagnostic);
-            let nested = diagnostic.split_once(':').map(|(code, _)| code);
-            match (failure.stage, nested) {
+            match (failure.stage, failure.nested_code.as_deref()) {
                 ("agent_release_prepare_failed", Some(code))
                     if code.starts_with("agent_release_") || code == "agent_checksum_mismatch" =>
                 {
@@ -177,6 +172,7 @@ fn transport_kind(error: &RemoteTransportError) -> &'static str {
     }
     match error {
         RemoteTransportError::Timeout { .. } => "ssh_timeout",
+        RemoteTransportError::Remote(_) => "remote",
         error if error.agent_command_missing() => "agent_executable_missing",
         RemoteTransportError::Protocol(_) | RemoteTransportError::UnexpectedResponse => "protocol",
         _ => "transport",
@@ -208,6 +204,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn probe_and_sync_agree_on_remote_identity_and_version_failures() {
+        use crate::remote_protocol::{RemoteFailure, RemoteFailureKind};
+
+        for (kind, expected) in [
+            (RemoteFailureKind::IdentityMismatch, "remote"),
+            (RemoteFailureKind::VersionMismatch, "agent_version_mismatch"),
+        ] {
+            let failure = RemoteFailure {
+                kind,
+                message: "private probe diagnostic".into(),
+                retry_after_seconds: None,
+            };
+            let probe = anyhow::Error::new(RemoteTransportError::Remote(failure.clone()));
+            let sync = anyhow::Error::new(RemoteSyncError::Remote(failure));
+            assert_eq!(RemoteHelperFailure::from_error(&probe).kind(), expected);
+            assert_eq!(RemoteHelperFailure::from_error(&sync).kind(), expected);
+        }
     }
 
     #[test]
