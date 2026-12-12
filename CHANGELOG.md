@@ -4,14 +4,34 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
 ### Added
 
+- Show estimated output tokens per second for individual turns and combined throughput for linked subagents. Overlapping requests count once toward elapsed time.
+- Mark Fast and Ultrafast turns with distinct colors and `F` and `U` suffixes. The Turns filter accepts `fast`, `ultrafast`, and `ultra`.
 - Add Standard and Fast rates for GPT-6.3 Astra and Standard rates for GPT-6 Cyber, including long-context API prices and 30-minute cache writes.
 
 ### Changed
 
 - Use post-promotion API prices and Codex credit weights for GPT-5.6 Sol and Daybreak Blue. Rebuilt estimates for older rollouts may differ from promotional charges. See the [December pricing audit](docs/model-catalog-maintenance.md#pricing-audit-on-december-12-2026).
+- Reuse prepared TUI rows and history queries during navigation. Limit SQLite scans to the relevant records and keep readable token totals available when quota data is damaged.
+- Stream executable checksums to reduce memory use during managed startup.
+
+### Fixed
+
+- Keep inherited counters and request timing with the correct session when resuming turns or delegating work.
+- Preserve remote sync failure details, reject stale deliveries and keep Linux terminal input responsive during resizing.
+- Recover interrupted recorder upgrades and protect Windows recorder registrations and executables still in use.
+
+### Security
+
+- Update `serde_json` to 1.0.157 and replace the withdrawn `pin-project-lite` 0.2.17 with 0.2.19.
+
+### Compatibility
+
 - Advance the bundled estimator and API catalog revisions to 11 and 8. The complete override example uses 12 and 9.
+- Use matching catalog revisions and fingerprints across synchronized hosts. The remote protocol remains at version 5.
 
 ## [0.7.4] - 2026-11-23
 
@@ -437,7 +457,8 @@ All notable changes to this project are documented in this file.
 
 - JSON schema remains version 1. Existing confidence and preferred five-hour fields keep their prior meaning; reset-credit fields are additive and backward compatible.
 
-[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.1...v0.7.2
