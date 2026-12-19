@@ -856,6 +856,54 @@ pub fn registered_status(fallback: &ServiceOptions) -> Result<ServiceStatus> {
     }
 }
 
+/// Windows binds a heartbeat to the installed command and environment. Only
+/// use that definition when it serves the history opened by this report.
+pub(crate) fn status_for_history(
+    requested: &ServiceOptions,
+    namespace: &str,
+) -> Result<ServiceStatus> {
+    if current_platform() != Platform::Windows {
+        return super::status(requested);
+    }
+    let registration = read_registration()?;
+    let registered = registration.as_ref().map(|entry| &entry.options);
+    super::status(history_status_options(requested, namespace, registered)?)
+}
+
+fn history_status_options<'a>(
+    requested: &'a ServiceOptions,
+    namespace: &str,
+    registered: Option<&'a ServiceOptions>,
+) -> Result<&'a ServiceOptions> {
+    let Some(registered) = registered else {
+        return Ok(requested);
+    };
+    if !matches_history_path(&registered.history_dir, &requested.history_dir)
+        || !matches_history_path(&registered.status_file, &requested.status_file)
+    {
+        bail!("registered recorder targets a different history directory or status file");
+    }
+    let registered_namespace = super::expected_history_namespace(registered);
+    if registered_namespace != namespace {
+        bail!(
+            "registered recorder targets history namespace {registered_namespace}, expected {namespace}"
+        );
+    }
+    Ok(registered)
+}
+
+// HistoryRuntime canonicalizes the state root. Neither the staging directory
+// nor the status file needs to exist yet, so resolve only their parent.
+fn matches_history_path(registered: &Path, requested: &Path) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Some(parent), Some(name)) = (registered.parent(), registered.file_name()) else {
+        return false;
+    };
+    fs::canonicalize(parent).is_ok_and(|root| root.join(name) == requested)
+}
+
 /// Installer recovery can claim a task only after both its full definition and
 /// immutable business executable match, even if its first heartbeat failed.
 pub(crate) fn trusted_registration_identity(
@@ -1352,6 +1400,54 @@ mod tests {
         status.service_definition_id = Some(journal.target.service_definition_id());
         status.record_success(UtcTimestamp::now());
         status
+    }
+
+    #[test]
+    fn windows_health_uses_installed_identity_only_for_the_requested_history() {
+        use super::super::{expected_history_namespace, recorder_matches_service_definition};
+
+        let (temp, mut journal) = fixture();
+        let installed = &mut journal.target;
+        installed.offline = false;
+        installed.codex_bin = Some(temp.path().join("bin/codex.cmd"));
+        installed.status_file = recorder_coordination::default_status_file(&installed.history_dir);
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let mut requested = installed.clone();
+        requested.history_dir = root.join("history-v1");
+        requested.status_file = recorder_coordination::default_status_file(&requested.history_dir);
+        requested.environment_path = Some("different shell PATH".into());
+        requested.codex_bin = None;
+        requested.executable = root.join("current.exe");
+        let namespace = expected_history_namespace(&requested);
+        let mut writer = heartbeat(&journal);
+        writer.history_namespace = Some(namespace.clone());
+        let installed = &journal.target;
+        let selected = history_status_options(&requested, &namespace, Some(installed)).unwrap();
+        assert!(!recorder_matches_service_definition(&requested, &writer));
+        assert!(recorder_matches_service_definition(selected, &writer));
+        writer.service_definition_id = Some(requested.service_definition_id());
+        assert!(!recorder_matches_service_definition(selected, &writer));
+        assert_eq!(
+            history_status_options(&requested, &namespace, None).unwrap(),
+            &requested
+        );
+
+        let other_root = tempfile::tempdir().unwrap();
+        let mut other = installed.clone();
+        other.history_dir = other_root.path().join("history-v1");
+        other.status_file = recorder_coordination::default_status_file(&other.history_dir);
+        assert!(history_status_options(&requested, &namespace, Some(&other)).is_err());
+
+        for change in [
+            |options: &mut ServiceOptions| options.history_dir.set_file_name("other-history"),
+            |options: &mut ServiceOptions| options.status_file.set_file_name("other-status.json"),
+            |options: &mut ServiceOptions| options.codex_home.set_file_name("other-home"),
+            |options: &mut ServiceOptions| options.redact_content = !options.redact_content,
+        ] {
+            let mut other = installed.clone();
+            change(&mut other);
+            assert!(history_status_options(&requested, &namespace, Some(&other)).is_err());
+        }
     }
 
     #[test]

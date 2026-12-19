@@ -4,8 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-20
+
 ### Fixed
 
+- Check Windows recorder heartbeats against the registered task for the requested history and privacy profile. A different shell PATH or Codex executable no longer makes a healthy task appear to be waiting for a heartbeat.
 - Count each request once when its usage counter arrives just after a nested turn ends or after an intervening quota update. Exclude subagent turns with conflicting root IDs from combined output speed.
 - Keep remote title and message previews out of the TUI when restarting with `--redact-content`.
 - Reclaim superseded remote history after catalog changes and honor the recorder service's configured project mapping file during sync.
@@ -465,7 +468,8 @@ All notable changes to this project are documented in this file.
 
 - JSON schema remains version 1. Existing confidence and preferred five-hour fields keep their prior meaning; reset-credit fields are additive and backward compatible.
 
-[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.2...v0.7.3

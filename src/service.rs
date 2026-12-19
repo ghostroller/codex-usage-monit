@@ -52,7 +52,6 @@ pub(crate) use recorder_coordination::{
 use recorder_coordination::{
     prepare_recorder_lock_state_root, recorder_windows_attributes_are_reparse,
 };
-pub(crate) use upgrade::recorder_stop_requested;
 pub use upgrade::registered_status;
 #[cfg(windows)]
 pub(crate) use upgrade::request_foreground_recorder_stop;
@@ -60,6 +59,7 @@ pub(crate) use upgrade::trusted_registration_identity;
 pub(crate) use upgrade::with_update_references;
 pub use upgrade::{ServiceUpgradeReport, upgrade_registered_recorder};
 pub(crate) use upgrade::{inspect_update_recorder, upgrade_registered_recorder_for_update};
+pub(crate) use upgrade::{recorder_stop_requested, status_for_history};
 pub use upgrade::{repair_registered, restart_registered, start_registered, stop_registered};
 pub use windows_host::WindowsRecorderHost;
 pub(crate) use windows_host::remove_windows_version_components;
