@@ -1,5 +1,5 @@
-//! Create application directories with a private ACL from the first instant.
-//! Existing directories are validated, never silently re-permissioned.
+//! Create application directories and files with an explicit user owner and
+//! private ACL. An existing object's permissions are never silently changed.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -8,12 +8,18 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{
+    GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_CREATION_DISPOSITION,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_ALWAYS,
+};
 
 use crate::source_identity::{
     reject_windows_reparse_components, validate_windows_private_directory, windows_current_user_sid,
@@ -79,16 +85,18 @@ impl SecurityDescriptor {
     }
 }
 
-/// Open a diagnostic file with a protected DACL at creation time. Existing
-/// files must already be private; never change another file's permissions.
-pub(crate) fn open_private_file(path: &Path) -> io::Result<fs::File> {
+// Inheriting a directory's DACL does not inherit its owner. An elevated
+// install may otherwise publish files owned by Administrators that the
+// same user's ordinary launcher must reject. OpenOptions cannot supply
+// a creation security descriptor.
+fn open_with_private_descriptor(
+    path: &Path,
+    access: u32,
+    share: FILE_SHARE_MODE,
+    disposition: FILE_CREATION_DISPOSITION,
+) -> io::Result<fs::File> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        GetFileInformationByHandle, OPEN_ALWAYS,
-    };
-    reject_windows_reparse_components(path, "diagnostic log")?;
+
     let descriptor = SecurityDescriptor::private()?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -100,10 +108,10 @@ pub(crate) fn open_private_file(path: &Path) -> io::Result<fs::File> {
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ,
+            access,
+            share,
             &attributes,
-            OPEN_ALWAYS,
+            disposition,
             FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
         )
@@ -112,11 +120,48 @@ pub(crate) fn open_private_file(path: &Path) -> io::Result<fs::File> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: CreateFileW returned a valid, owned file handle.
-    let file = unsafe { fs::File::from_raw_handle(handle) };
+    Ok(unsafe { fs::File::from_raw_handle(handle) })
+}
+
+/// Create a staging file without overwriting a concurrent creator's file.
+pub(crate) fn create_new_file(path: &Path) -> io::Result<fs::File> {
+    open_with_private_descriptor(
+        path,
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        CREATE_NEW,
+    )
+}
+
+/// Keep the lock name stable while open. OPEN_ALWAYS ignores the descriptor
+/// on an existing file, so callers must still validate the returned handle.
+pub(crate) fn open_or_create_lock(path: &Path) -> io::Result<fs::File> {
+    open_with_private_descriptor(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        crate::private_state_store::stable_lock_share_mode(),
+        OPEN_ALWAYS,
+    )
+}
+
+/// Open a diagnostic file with a protected DACL at creation time. Existing
+/// files must already be private; never change another file's permissions.
+pub(crate) fn open_private_file(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    reject_windows_reparse_components(path, "diagnostic log")?;
+    let file = open_with_private_descriptor(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        OPEN_ALWAYS,
+    )?;
     crate::source_identity::validate_windows_private_file(path, &file, "diagnostic log")?;
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the file owns handle and information is a valid output pointer.
-    if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
+    // SAFETY: the file owns the handle and information is a valid output pointer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
         return Err(io::Error::last_os_error());
     }
     if information.nNumberOfLinks != 1 {
@@ -194,6 +239,53 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
     validate_windows_private_directory(&path, "private directory")
 }
 
+/// Check the creation policy even on a non-elevated test host, where an
+/// inherited DACL would otherwise pass validation with the same user SID.
+#[cfg(test)]
+pub(crate) fn assert_user_owned_private_file(path: &Path) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorControl,
+        OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+    };
+
+    let file = fs::File::open(path).unwrap();
+    crate::source_identity::validate_windows_private_file(path, &file, "installed file").unwrap();
+    let mut owner = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: the file stays open, both outputs are writable, and the guard
+    // below takes ownership of the returned LocalAlloc descriptor.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(status, ERROR_SUCCESS);
+    let descriptor = SecurityDescriptor(descriptor);
+    assert!(!descriptor.0.is_null() && !owner.is_null());
+    let user = windows_current_user_sid().unwrap();
+    // SAFETY: the returned owner SID and token SID both have live backing storage.
+    assert_ne!(unsafe { EqualSid(owner, user.as_psid()) }, 0, "{path:?}");
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: the descriptor is live and both output parameters are writable.
+    let ok = unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) };
+    assert_ne!(ok, 0);
+    assert_ne!(
+        control & SE_DACL_PROTECTED,
+        0,
+        "{path:?} inherited its DACL"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +299,27 @@ mod tests {
         ))
         .unwrap();
         create_with_descriptor(path, &descriptor).unwrap();
+    }
+
+    #[test]
+    fn windows_private_file_creation_preserves_existing_files_and_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("public");
+        public_parent(&parent);
+        let path = parent.join("existing");
+        fs::write(&path, b"unchanged").unwrap();
+        assert_eq!(
+            create_new_file(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let lock = open_or_create_lock(&path).unwrap();
+        assert_eq!(
+            validate_windows_private_file(&path, &lock, "existing lock")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(path).unwrap(), b"unchanged");
     }
 
     #[test]

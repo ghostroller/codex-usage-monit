@@ -105,7 +105,7 @@ use crate::service::{
     TryRecorderInstanceLock, current_user_service_definition_observation, default_status_file,
     ensure_no_recorder_cutover_blocker_at, ensure_service_definition_is_trusted_at,
     incompatible_recorder_for_cutover, install as install_service, read_recorder_status,
-    service_coordination_root, status as service_status, try_acquire_recorder_instance_lock,
+    service_coordination_root, status_for_history, try_acquire_recorder_instance_lock,
     try_acquire_service_cutover_shared_at, uninstall as uninstall_service,
     validate_service_definition_id, write_recorder_status,
 };
@@ -3242,7 +3242,7 @@ fn service_status_for_history(
     let history_dir = absolute_path(history_root.to_path_buf());
     let status_file = default_status_file(&history_dir);
     let status = build_service_options(config, history_dir, status_file, perf_log, trace_log)
-        .and_then(|options| service_status(&options));
+        .and_then(|options| status_for_history(&options, store.namespace()));
     match status {
         Ok(status) => (Some(status), None),
         Err(error) => (None, Some(format!("service status failed: {error:#}"))),

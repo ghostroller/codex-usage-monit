@@ -1294,7 +1294,10 @@ fn publish_entry(path: &Path, bytes: &[u8], expected: Option<&str>) -> Result<()
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("update_staging_failed: {e}"))?;
     let temporary = directory.join(format!(".codex-usage-monit-{}.tmp", checksum(&random)));
-    let result = (|| -> Result<()> {
+    #[cfg(windows)]
+    let mut file = crate::windows_private_directory::create_new_file(&temporary)?;
+    #[cfg(not(windows))]
+    let mut file = {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1302,7 +1305,9 @@ fn publish_entry(path: &Path, bytes: &[u8], expected: Option<&str>) -> Result<()
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o700).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = options.open(&temporary)?;
+        options.open(&temporary)?
+    };
+    let result = (|| -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);

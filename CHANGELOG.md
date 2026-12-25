@@ -12,6 +12,21 @@ All notable changes to this project are documented in this file.
 - Keep remote previews out of the TUI after restarting with `--redact-content` and mark incompatible retained sources as unavailable.
 - Resume interrupted SSH syncs after catalog switches, protect live data from rejected downgrades, and allow sync to finish when changing the content redaction setting.
 - Restart a preview sync from the first page if interrupted redaction cleanup removed the history behind its saved cursor.
+
+## [0.8.2] - 2026-12-25
+
+### Fixed
+
+- Keep Windows installations usable from a normal terminal after installing or updating as administrator under the same account. New launchers, version files, installation records and locks explicitly belong to the current user.
+- Repair existing Windows installation permissions without requesting audit privileges. If the launcher rejects the owner of `installation.json`, follow the [backup and repair instructions](docs/windows-permissions.md#repair-an-existing-installation) before updating.
+
+## [0.8.1] - 2026-12-20
+
+### Fixed
+
+- Check Windows recorder heartbeats against the registered task for the requested history and privacy profile. A different shell PATH or Codex executable no longer makes a healthy task appear to be waiting for a heartbeat.
+- Count each request once when its usage counter arrives just after a nested turn ends or after an intervening quota update. Exclude subagent turns with conflicting root IDs from combined output speed.
+- Keep remote title and message previews out of the TUI when restarting with `--redact-content`.
 - Reclaim superseded remote history after catalog changes and honor the recorder service's configured project mapping file during sync.
 - Refresh Summary and Trends after concurrent recorder writes and update the source picker when retained SSH sources change.
 - Keep complete API cost totals marked as complete when only account quota history is unavailable.
@@ -469,7 +484,9 @@ All notable changes to this project are documented in this file.
 
 - JSON schema remains version 1. Existing confidence and preferred five-hour fields keep their prior meaning; reset-credit fields are additive and backward compatible.
 
-[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.2...v0.7.3

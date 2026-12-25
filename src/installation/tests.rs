@@ -251,6 +251,19 @@ fn receipt_is_separate_and_foreign_identity_or_owner_is_rejected() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_install_receipt_and_lock_use_explicit_user_ownership() {
+    let (_temp, receipt) = fixture();
+    let _lock = STORE
+        .open_lock(&receipt.root, LockMode::Exclusive, LockFilePolicy::Create)
+        .unwrap();
+    write_receipt(&receipt).unwrap();
+    for name in [RECEIPT, STORE.lock_file_name] {
+        crate::windows_private_directory::assert_user_owned_private_file(&receipt.root.join(name));
+    }
+}
+
 #[test]
 fn uninstall_passes_exact_task_identity_and_keeps_it_when_unregister_fails() {
     let (_temp, mut receipt) = fixture();
