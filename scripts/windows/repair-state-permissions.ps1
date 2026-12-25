@@ -145,8 +145,23 @@ foreach ($entry in $entries) {
     }
     $flags = if ($entry.directory) { 'OICI' } else { '' }
     $sddl = "O:$($userSid.Value)D:P(A;${flags};FA;;;$($userSid.Value))(A;${flags};FA;;;SY)(A;${flags};FA;;;BA)"
-    $acl.SetSecurityDescriptorSddlForm($sddl, $sections)
-    Set-Acl -LiteralPath $entry.path -AclObject $acl
+    # Set-Acl can request SeSecurityPrivilege for audit data. Persist only
+    # the owner and DACL, leaving the group and SACL untouched.
+    $replacement = if ($entry.directory) {
+        [Security.AccessControl.DirectorySecurity]::new()
+    } else {
+        [Security.AccessControl.FileSecurity]::new()
+    }
+    $replacement.SetSecurityDescriptorSddlForm($sddl, $sections)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        if ($entry.directory) {
+            [IO.Directory]::SetAccessControl($entry.path, $replacement)
+        } else {
+            [IO.File]::SetAccessControl($entry.path, $replacement)
+        }
+    } else {
+        [IO.FileSystemAclExtensions]::SetAccessControl($item, $replacement)
+    }
 }
 foreach ($entry in $entries) {
     $acl = Get-Acl -LiteralPath $entry.path

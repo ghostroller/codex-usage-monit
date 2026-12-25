@@ -17,20 +17,25 @@ if ($temporaryParent.Equals($systemDirectory, [StringComparison]::OrdinalIgnoreC
 if ([string]::IsNullOrWhiteSpace($temporaryParent)) { throw 'No safe test temporary parent is available.' }
 $temporaryParent = [IO.Path]::GetFullPath($temporaryParent).TrimEnd('\', '/')
 $root = Join-Path $temporaryParent ('monit-acl-contracts-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $root | Out-Null
 $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$rootAcl = Get-Acl -LiteralPath $root
-$rootAcl.SetSecurityDescriptorSddlForm("O:${userSid}D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-Set-Acl -LiteralPath $root -AclObject $rootAcl
+$privateSddl = "O:${userSid}D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+function New-FixtureDirectory([string]$Path, [string]$Sddl) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm($Sddl,
+        [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [IO.Directory]::CreateDirectory($Path, $acl) | Out-Null
+    } else {
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $acl)
+    }
+}
+New-FixtureDirectory $root $privateSddl
 Write-Host "Permission-repair fixture root: $root; user $userSid"
 $count = 0
 
 function New-Fixture([string]$Name) {
     $path = Join-Path $root $Name
-    New-Item -ItemType Directory -Path $path | Out-Null
-    $acl = Get-Acl -LiteralPath $path
-    $acl.SetSecurityDescriptorSddlForm("O:${userSid}D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GR;;;WD)")
-    Set-Acl -LiteralPath $path -AclObject $acl
+    New-FixtureDirectory $path ($privateSddl + '(A;OICI;GR;;;WD)')
     [IO.File]::WriteAllText((Join-Path $path 'tui-state.json'), '{"keep":"unchanged"}')
     return $path
 }
@@ -60,6 +65,10 @@ try {
     [IO.File]::WriteAllText((Join-Path $nested 'history.json'), '{"history":"preserved"}')
     [IO.File]::WriteAllText((Join-Path $fixture 'source-identity.json'), '{"identity":"preserved"}')
     [IO.File]::WriteAllText((Join-Path $fixture 'source-identity.anchor'), 'anchor-preserved')
+    $originalGroups = @{}
+    foreach ($item in @(Get-Item -LiteralPath $fixture) + @(Get-ChildItem -LiteralPath $fixture -Recurse)) {
+        $originalGroups[$item.FullName] = (Get-Acl -LiteralPath $item.FullName).GetGroup([Security.Principal.SecurityIdentifier]).Value
+    }
     $backup = Join-Path $root 'original-acls.json'
     $result = (& $RepairScript -Path $fixture -Repair -BackupPath $backup | Out-String) | ConvertFrom-Json
     Assert ($result.contentsUnchanged -and $result.entries -eq 6) 'Repair did not verify all original files.'
@@ -69,6 +78,7 @@ try {
         $acl = Get-Acl -LiteralPath $entry.path
         Assert $acl.AreAccessRulesProtected "Inheritance remains enabled: $($entry.path)"
         Assert ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $userSid) 'Owner mismatch.'
+        Assert ($acl.GetGroup([Security.Principal.SecurityIdentifier]).Value -eq $originalGroups[$entry.path]) 'Repair changed the primary group.'
         $expectedSids = @($userSid, 'S-1-5-18', 'S-1-5-32-544' | Sort-Object -Unique)
         $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
         $actualSids = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)

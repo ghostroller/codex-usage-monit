@@ -4028,14 +4028,7 @@ fn create_temporary_file(parent: &Path, file_name: &OsStr) -> io::Result<(PathBu
             std::process::id(),
             sequence
         ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temporary) {
+        match crate::private_state_store::create_staging_file(&temporary) {
             Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),

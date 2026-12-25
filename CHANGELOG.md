@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-25
+
+### Fixed
+
+- Keep Windows installations usable from a normal terminal after installing or updating as administrator under the same account. New launchers, version files, installation records and locks explicitly belong to the current user.
+- Repair existing Windows installation permissions without requesting audit privileges. If the launcher rejects the owner of `installation.json`, follow the [backup and repair instructions](docs/windows-permissions.md#repair-an-existing-installation) before updating.
+
 ## [0.8.1] - 2026-12-20
 
 ### Fixed
@@ -468,7 +475,8 @@ All notable changes to this project are documented in this file.
 
 - JSON schema remains version 1. Existing confidence and preferred five-hour fields keep their prior meaning; reset-credit fields are additive and backward compatible.
 
-[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/ghostroller/codex-usage-monit/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/ghostroller/codex-usage-monit/compare/v0.7.3...v0.7.4

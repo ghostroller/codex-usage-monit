@@ -121,6 +121,11 @@ still take precedence; the shell commands above show the actual resolution.
 Repair restores the owned command/PATH registration without replacing unrelated
 PATH entries. It does not rewrite the complete user PATH from a process environment.
 
+If the launcher rejects the Windows owner of `installation.json`, follow the
+[permission inspection and repair steps](windows-permissions.md#repair-an-existing-installation)
+under the account that runs the monitor. The launcher checks that file before
+it can run `doctor` or `install repair`.
+
 Updates use the same executor locally and over SSH. The default node update also
 updates an existing recorder and verifies its fresh heartbeat. It preserves the
 recorder's collection options, data locations, and enabled state. It does not

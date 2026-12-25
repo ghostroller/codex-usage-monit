@@ -52,6 +52,37 @@ fn immutable_install_rejects_tampering_and_retains_other_versions() {
     validate_version(&root, &second).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_install_files_use_explicit_user_ownership() {
+    let (_temp, root, target) = fixture();
+    let directory = root.join("bin");
+    apply_at(
+        &root,
+        target.clone(),
+        &options(UpdateScope::Node, false),
+        &directory,
+        None,
+        || Ok(absent(&target)),
+    )
+    .unwrap();
+    let entry = directory.join(BINARY_NAME);
+    for path in [
+        root.join(REGISTRATION),
+        root.join(JOURNAL),
+        root.join(STORE.lock_file_name),
+        target.executable.with_file_name(VERSION_METADATA),
+        target.executable.clone(),
+        entry.clone(),
+    ] {
+        crate::windows_private_directory::assert_user_owned_private_file(&path);
+    }
+    assert_eq!(
+        proxy_target(&root, &entry).unwrap(),
+        Some(target.executable)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn immutable_install_retry_restores_execute_permission_after_publication() {

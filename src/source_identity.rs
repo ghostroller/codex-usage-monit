@@ -1155,7 +1155,7 @@ fn validate_windows_private_acl_policy(
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{subject} must be owned by the current Windows user or its default Administrators owner"
+                "{subject} must be owned by the current Windows user or its default Administrators owner. Inspect this application's directory with scripts/windows/repair-state-permissions.ps1"
             ),
         ));
     }
@@ -2358,6 +2358,12 @@ mod tests {
             WindowsAclTrustee::Administrators,
             false,
         ));
+        let error =
+            validate_windows_private_acl_policy(false, true, &[], "installation.json").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(message.contains("installation.json"));
+        assert!(message.contains("scripts/windows/repair-state-permissions.ps1"));
     }
 
     #[test]

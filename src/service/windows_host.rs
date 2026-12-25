@@ -545,6 +545,12 @@ mod tests {
     #[test]
     fn component_inventory_rejects_partial_or_changed_images_before_pruning() {
         let (directory, identity) = fixture();
+        #[cfg(windows)]
+        for name in [HOST_NAME, COMPONENTS_NAME] {
+            crate::windows_private_directory::assert_user_owned_private_file(
+                &directory.path().join(name),
+            );
+        }
         assert!(validate_windows_version_components(directory.path(), &"a".repeat(64)).unwrap());
         assert!(validate_windows_version_components(directory.path(), &"b".repeat(64)).is_err());
         validate_host(&directory.path().join("codex-usage-monit.exe"), &identity).unwrap();

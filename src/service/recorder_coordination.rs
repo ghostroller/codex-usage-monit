@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -19,6 +19,7 @@ use super::{
     Platform, ServiceOptions, current_platform, stable_current_user_home,
     stable_windows_local_app_data, windows_current_user_sid, write_private_atomically,
 };
+use crate::private_state_store::{self, LockFilePolicy};
 #[cfg(windows)]
 use crate::source_identity::{validate_windows_private_directory, validate_windows_private_file};
 use crate::time::UtcTimestamp;
@@ -359,26 +360,8 @@ fn open_recorder_lock_file(state_root: &Path, file_name: &str) -> io::Result<Fil
         Err(error) => return Err(error),
     }
 
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        options
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(&path).map_err(map_recorder_nofollow_error)?;
+    let file = private_state_store::open_lock_file(&path, LockFilePolicy::Create)
+        .map_err(map_recorder_nofollow_error)?;
     validate_recorder_lock_metadata(&file.metadata()?)?;
     #[cfg(windows)]
     validate_windows_private_file(&path, &file, "recorder instance lock")?;
@@ -403,24 +386,8 @@ fn validate_opened_recorder_lock(
 
     let path = state_root.join(file_name);
     validate_recorder_lock_metadata(&fs::symlink_metadata(&path)?)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        options
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let current = options.open(&path).map_err(map_recorder_nofollow_error)?;
+    let current = private_state_store::open_lock_file(&path, LockFilePolicy::Existing)
+        .map_err(map_recorder_nofollow_error)?;
     validate_recorder_lock_metadata(&current.metadata()?)?;
     #[cfg(windows)]
     {
@@ -752,6 +719,7 @@ pub fn write_recorder_status(path: &Path, status: &RecorderStatusFile) -> io::Re
 #[cfg(test)]
 mod poison_tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     #[test]
     fn recorder_validation_releases_registry_and_rejects_concurrent_poison() {
@@ -978,6 +946,7 @@ mod windows_tests {
             validate_windows_private_directory(&state, "recorder state root").unwrap();
             validate_windows_private_file(recorder.path(), &recorder.file, "recorder lock")
                 .unwrap();
+            crate::windows_private_directory::assert_user_owned_private_file(recorder.path());
             assert!(matches!(
                 try_acquire_recorder_instance_lock(&state.join("history-v1")).unwrap(),
                 TryRecorderInstanceLock::Busy
@@ -1002,6 +971,7 @@ mod windows_tests {
                 validate_windows_private_directory(&coordination, "service coordination root")
                     .unwrap();
                 validate_windows_private_file(gate.path(), &gate.file, "service gate").unwrap();
+                crate::windows_private_directory::assert_user_owned_private_file(gate.path());
                 drop(gate);
             }
             assert_eq!(

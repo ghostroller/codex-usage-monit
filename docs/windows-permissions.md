@@ -12,12 +12,20 @@ Administrators. An extra allow entry, even read-only or inherited, fails this
 policy. Ownership must match the running user, or the process's default
 Administrators owner. Running elevated does not bypass the ACL check.
 
-New application directories are created with an explicit current-user owner and
-a protected DACL granting full control to those three principals. Child files
-inherit those grants. Existing directories are never silently re-permissioned.
-This avoids inheriting unrelated groups from a parent directory during first use.
+The monitor creates application directories with the current user as owner and
+a protected DACL granting full control to those three principals. The installer
+and updater also set that owner and DACL when creating the launcher, version
+files, metadata and locks. This keeps an installation created in an elevated
+shell usable from an ordinary shell under the same account. Opening an existing
+lock leaves its permissions intact and still requires validation.
 
 ## Repair an existing installation
+
+Older installations can have a user-owned directory but Administrators-owned
+files. If startup rejects `installation.json` with "must be owned by the current
+Windows user", the launcher cannot reach `install repair` or `doctor`. Inspect
+the whole application directory below. Other files such as `build.json` and
+`update.lock` may have the same owner.
 
 Close every monitor TUI and stop its recorder first. Run the following from this
 repository in PowerShell **as the Windows account that normally runs the monitor**.
@@ -39,7 +47,8 @@ $backupPath = Join-Path $PWD ('monit-acl-backup-' + [Guid]::NewGuid().ToString('
 ```
 
 The script saves original owner/DACL information and SHA-256 hashes before any
-ACL mutation. It sets the owner to the current user and protects every state
+ACL mutation. It leaves the primary group and audit settings alone. It sets
+the owner to the current user and protects every state
 directory/file from parent ACL inheritance, retaining only user/SYSTEM/admin
 grants. It verifies permissions and unchanged file contents afterwards. It
 refuses profile/system roots, unrecognized application directories, links
@@ -55,6 +64,8 @@ reported problem. Do not delete or regenerate `source-identity.json` or
 to local history and remote pairing. Only application directory ACLs are repaired;
 the parent profile and SSH configuration are not edited.
 
+From an ordinary PowerShell window, run `codex-usage-monit -V` and
+`codex-usage-monit doctor --format json` to check the launcher and registration.
 Restart the monitor and check Diagnostics and Remote Sources. If a diagnostic
 still names an untrusted SID, inspect the reported path: custom config and state
 roots may be different directories.

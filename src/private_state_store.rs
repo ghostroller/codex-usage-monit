@@ -187,28 +187,7 @@ impl PrivateStoreLayout {
             Err(error) => return Err(error),
         }
 
-        let mut options = OpenOptions::new();
-        match policy {
-            LockFilePolicy::Create => {
-                options.read(true).write(true).create(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-            }
-            LockFilePolicy::Existing => {
-                options.read(true);
-            }
-        }
-        add_nofollow_flags(&mut options);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(stable_lock_share_mode());
-        }
-        let file = options
-            .open(&path)
+        let file = open_lock_file(&path, policy)
             .map_err(|error| map_nofollow_error(error, self.lock_subject))?;
         validate_opened_private_file(&path, &file, self.lock_subject)?;
 
@@ -345,15 +324,7 @@ impl PrivateStoreLayout {
                 std::process::id(),
                 sequence
             ));
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            add_nofollow_flags(&mut options);
-            match options.open(&path) {
+            match create_staging_file(&path) {
                 Ok(file) => {
                     validate_opened_private_file(&path, &file, self.temporary_subject)?;
                     return Ok((path, file));
@@ -367,6 +338,49 @@ impl PrivateStoreLayout {
             format!("could not allocate a {} temporary file", self.store_name),
         ))
     }
+}
+
+#[cfg(windows)]
+pub(crate) use crate::windows_private_directory::create_new_file as create_staging_file;
+
+/// Exclusively create a private staging file for atomic publication.
+#[cfg(not(windows))]
+pub(crate) fn create_staging_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    add_nofollow_flags(&mut options);
+    options.open(path)
+}
+
+/// Open a stable lock without acquiring it. The caller must validate both the
+/// opened file and its directory entry before using it for coordination.
+pub(crate) fn open_lock_file(path: &Path, policy: LockFilePolicy) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if matches!(policy, LockFilePolicy::Create) {
+            return crate::windows_private_directory::open_or_create_lock(path);
+        }
+        options.share_mode(stable_lock_share_mode());
+    }
+    #[cfg(not(windows))]
+    if matches!(policy, LockFilePolicy::Create) {
+        options.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+    }
+    add_nofollow_flags(&mut options);
+    options.open(path)
 }
 
 /// Publishes an already safely allocated private file in the target directory.
